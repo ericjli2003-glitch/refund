@@ -1,5 +1,6 @@
 {%- capture refund_app_origin -%}{%- render 'refund-app-origin' -%}{%- endcapture -%}
-{%- assign refund_app_origin = refund_app_origin | strip | default: 'https://gooper.io' -%}
+{%- comment -%}Shopify can wrap rendered app snippets in HTML comments in preview. Remove them from the captured origin before constructing URLs.{%- endcomment -%}
+{%- assign refund_app_origin = refund_app_origin | strip_html | strip | default: 'https://gooper.io' -%}
 {%- assign refund_merchant = shop.permanent_domain | url_encode -%}
 {%- assign refund_start_url = refund_app_origin | append: '/start-return?merchant=' | append: refund_merchant -%}
 <div

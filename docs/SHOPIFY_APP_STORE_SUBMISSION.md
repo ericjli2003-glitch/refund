@@ -176,7 +176,10 @@ that either check passed on Shopify.
    setting to refresh the preview and check that the launcher still opens.
 2. Open that storefront outside the editor in a fresh browser session. **Start a
    return** should open the same panel; the panel's sign-in link should open the
-   Gooper return portal for the intended store. Also confirm the storefront link
+   Gooper return portal for the intended store. Check the destination is on the
+   configured Gooper app origin, not a path on the storefront: Shopify's
+   Theme Editor can wrap the app-origin snippet in HTML comments, which must
+   not appear in the fallback link or the dialog link. Also confirm the storefront link
    can take a customer to that portal when the script or modal is unavailable.
 3. Open the exact dedicated reviewer inbox and customer account in a clean
    session. The reviewer must not have to use a personal inbox, rely on a saved

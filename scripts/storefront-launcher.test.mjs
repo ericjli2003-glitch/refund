@@ -76,6 +76,12 @@ function load(initialRoot) {
   return { first, makeBlock, click };
 }
 
+test("the captured app origin strips Shopify's preview snippet comments before building URLs", () => {
+  assert.match(block, /capture refund_app_origin[\s\S]*?render 'refund-app-origin'[\s\S]*?endcapture/);
+  assert.match(block, /assign refund_app_origin = refund_app_origin \| strip_html \| strip \| default: 'https:\/\/gooper\.io'/);
+  assert.match(block, /assign refund_start_url = refund_app_origin \| append:/);
+});
+
 test("the rendered launcher is a link to the same return entry point as the dialog", () => {
   assert.match(block, /assign refund_start_url = refund_app_origin \| append: '\/start-return\?merchant=' \| append: refund_merchant/);
   assert.match(block, /<a\s+href="{{ refund_start_url \| escape }}"\s+class="refund-site-tools__launcher"[\s\S]*?data-refund-launcher/);
