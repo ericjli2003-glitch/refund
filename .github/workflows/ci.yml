@@ -45,6 +45,7 @@ jobs:
       - run: npm test
       - run: npm run test:funded-sandbox
       - run: node --test scripts/configure-storefront.test.mjs
+      - run: node --test scripts/storefront-launcher.test.mjs
       - run: npm run storefront:check
       - run: npm run test:oauth
       - run: npm run test:wix

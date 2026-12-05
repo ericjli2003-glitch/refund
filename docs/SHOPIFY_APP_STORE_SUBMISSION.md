@@ -160,8 +160,43 @@ Draft text for the testing-instructions field (fill the bracketed values):
 >    returns. Turning automatic refunds off, or a refund above the maximum,
 >    leaves the return for the store to review instead.
 
-Before each submission, walk these steps yourself with the exact credentials in
-the field, and replace any order that has already been returned.
+Before each submission, walk these steps yourself in a clean browser session
+with the exact credentials in the private testing instructions. Replace any
+order that has already been returned or is outside the return window.
+
+### Verify the storefront and reviewer sign-in before resubmitting
+
+This is the acceptance test for storefront launcher requirement **5.1.2** and
+independent reviewer access under **4.5.4 / 4.5.5**. Passing CI is not evidence
+that either check passed on Shopify.
+
+1. Confirm the intended extension version in the Shopify Dev Dashboard. Preview
+   it on the review development store. In the Theme Editor, enable the Gooper.io
+   app embed and **Show launcher**, then click **Start a return**. Change a theme
+   setting to refresh the preview and check that the launcher still opens.
+2. Open that storefront outside the editor in a fresh browser session. **Start a
+   return** should open the same panel; the panel's sign-in link should open the
+   Gooper return portal for the intended store. Also confirm the storefront link
+   can take a customer to that portal when the script or modal is unavailable.
+3. Open the exact dedicated reviewer inbox and customer account in a clean
+   session. The reviewer must not have to use a personal inbox, rely on a saved
+   session, approve a second-device prompt, or ask Gooper staff to relay a code.
+   Confirm that both the Shopify customer code and, when using the assistant,
+   the Gooper confirmation email can be retrieved with the supplied test access.
+   If this cannot be reproduced independently or Shopify has not accepted the
+   test access, resolve it before resubmitting. Do not weaken customer
+   authentication or add a shared production bypass for review.
+4. Put the verified test store link, customer login, dedicated inbox access or
+   Shopify-accepted test method, and one exact **unused** test order/item in
+   the private instructions. Tell the reviewer to use those values rather
+   than a placeholder email. Verify the customer can reach that fulfilled
+   test order and preview the return quote. A quote alone does not issue a
+   refund; use a separate sandbox order for any refund confirmation test.
+
+For a clean local checkout, install dependencies with `npm ci` before starting
+the Shopify CLI preview. Use the development store and stop if the CLI
+unexpectedly asks to create a new Shopify app or extension. Previewing,
+releasing the extension, and resubmitting the listing are separate actions.
 
 The full checks the run should cover:
 
