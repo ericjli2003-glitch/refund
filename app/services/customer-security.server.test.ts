@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  canonicalCustomerLoginURL,
   customerIdentityHash,
   customerIdentityHashes,
   refundSecrets,
@@ -114,4 +115,20 @@ test("secret lists are trimmed and deduplicated, and missing configuration fails
   withSecrets({}, () =>
     assert.throws(() => refundSecrets(), /not configured/),
   );
+});
+
+
+test("starts Shopify login on the configured callback origin, not a hosting alias", () => {
+  const old = process.env.SHOPIFY_APP_URL;
+  try {
+    process.env.SHOPIFY_APP_URL = "https://example.test";
+    assert.equal(
+      canonicalCustomerLoginURL("https://hosting.example.test/customer/login?shop=demo.myshopify.com&continuation=fixture"),
+      "https://example.test/customer/login?shop=demo.myshopify.com&continuation=fixture",
+    );
+    assert.equal(canonicalCustomerLoginURL("https://example.test/customer/login"), null);
+  } finally {
+    if (old === undefined) delete process.env.SHOPIFY_APP_URL;
+    else process.env.SHOPIFY_APP_URL = old;
+  }
 });

@@ -2,6 +2,7 @@ import type { LoaderFunctionArgs } from "react-router";
 
 import prisma from "../db.server";
 import { recordAccess } from "../services/access-log.server";
+import { privateHeaders } from "../services/customer-security.server";
 import { authenticate } from "../shopify.server";
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
@@ -34,6 +35,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     },
     {
       headers: {
+        ...privateHeaders,
         "Content-Disposition": `attachment; filename="privacy-request-${safeRequestId}.json"`,
       },
     },
