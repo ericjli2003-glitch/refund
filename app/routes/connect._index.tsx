@@ -39,6 +39,18 @@ export default function ConnectAllStores() {
       <h1>{handoff ? "Start your return in an AI assistant" : "Connect your assistant to Gooper.io for every store."}</h1>
       {handoff && (
         <section>
+          <p><a href={handoff.portalUrl}>Continue without an AI assistant</a></p>
+          {handoff.assistant === "chatgpt" && (
+            <p>
+              To complete returns in ChatGPT with Gooper’s custom connection,
+              use ChatGPT on the web in a Business, Enterprise, or Edu workspace
+              that enables Gooper.io. ChatGPT Pro’s custom connections can read
+              information but can’t complete a return. Use the web return portal
+              above if your account or workspace doesn’t support this connection.{" "}
+              <a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt"
+                target="_blank" rel="noopener noreferrer">Check ChatGPT availability</a>.
+            </p>
+          )}
           <h2>Start a new chat</h2>
           <p>
             If Gooper.io is already connected, copy the message below and paste it in a
@@ -60,7 +72,6 @@ export default function ConnectAllStores() {
             </a>
             {handoff.assistant === "other" && " or use another assistant that supports remote MCP."}
           </p>
-          <p><a href={handoff.portalUrl}>Continue without an AI assistant</a></p>
         </section>
       )}
       <p>

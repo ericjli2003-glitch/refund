@@ -13,8 +13,11 @@ sign-in where a store needs one. By default a linked store stays linked without
 another sign-in, using return rules the merchant confirms in Gooper.io. See
 [customer connection setup and test limits](docs/AGENT_ACCESS.md).
 
-The storefront return panel also offers **Open in ChatGPT with Gooper**
-and **Use another AI assistant**. They open Gooper's setup page with a copyable
+Merchants can turn on **Offer ChatGPT and other AI assistants** in the
+**AI return assistance** theme embed. This optional setting is off by default
+and does not change the standard return portal or WebMCP registration. When
+enabled, the return panel offers **Open in ChatGPT with Gooper** and **Use
+another AI assistant**. They open Gooper's setup page with a copyable
 starter containing the public store domain and a generic return request. The
 shopper opens a new conversation, connects Gooper if needed, and pastes the
 starter. The handoff does not install a connector, resume a chat or transfer a

@@ -78,14 +78,16 @@
         {{ 'refund_site_tools.sign_in' | t }}
       {% endif %}
     </a>
-    <details class="refund-site-tools__assistant-options">
-      <summary>{{ 'refund_site_tools.assistant_options' | t }}</summary>
-      <p>{{ 'refund_site_tools.assistant_body' | t }}</p>
-      <ul>
-        <li><a href="{{ refund_connect_url | append: '&assistant=chatgpt' | escape }}">{{ 'refund_site_tools.chatgpt' | t }}</a></li>
-        <li><a href="{{ refund_connect_url | append: '&assistant=other' | escape }}">{{ 'refund_site_tools.other_assistant' | t }}</a></li>
-      </ul>
-    </details>
+    {% if block.settings.show_assistant_handoff %}
+      <details class="refund-site-tools__assistant-options">
+        <summary>{{ 'refund_site_tools.assistant_options' | t }}</summary>
+        <p>{{ 'refund_site_tools.assistant_body' | t }}</p>
+        <ul>
+          <li><a href="{{ refund_connect_url | append: '&assistant=chatgpt' | escape }}">{{ 'refund_site_tools.chatgpt' | t }}</a></li>
+          <li><a href="{{ refund_connect_url | append: '&assistant=other' | escape }}">{{ 'refund_site_tools.other_assistant' | t }}</a></li>
+        </ul>
+      </details>
+    {% endif %}
   </dialog>
 </div>
 
@@ -101,6 +103,12 @@
       "id": "show_launcher",
       "label": "t:refund_site_tools.settings.show_launcher",
       "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_assistant_handoff",
+      "label": "t:refund_site_tools.settings.show_assistant_handoff",
+      "default": false
     }
   ]
 }

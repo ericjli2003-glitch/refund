@@ -2,7 +2,8 @@
   "refund_site_tools": {
     "name": "AI return assistance",
     "settings": {
-      "show_launcher": "Show the return button"
+      "show_launcher": "Show the return button",
+      "show_assistant_handoff": "Offer ChatGPT and other AI assistants"
     }
   }
 }

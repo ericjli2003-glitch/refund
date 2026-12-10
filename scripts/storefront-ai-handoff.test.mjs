@@ -16,6 +16,24 @@ test("storefront keeps the ordinary return link and renders both optional assist
   assert.match(route, /href=\{handoff.chatUrl\} target="_blank" rel="noopener noreferrer"/);
 });
 
+test("merchants must opt in to showing assistant links, separately from the standard return launcher", () => {
+  const schema = JSON.parse(block.match(/{% schema %}([\s\S]*?){% endschema %}/)[1]);
+  const settings = Object.fromEntries(schema.settings.map((setting) => [setting.id, setting]));
+  assert.equal(settings.show_launcher.default, true);
+  assert.equal(settings.show_assistant_handoff.type, "checkbox");
+  assert.equal(settings.show_assistant_handoff.default, false);
+  const optionalSection = block.match(/{% if block.settings.show_assistant_handoff %}([\s\S]*?){% endif %}/)[1];
+  assert.match(optionalSection, /assistant=chatgpt/);
+  assert.match(optionalSection, /assistant=other/);
+  assert.doesNotMatch(optionalSection, /class="refund-site-tools__account-link"/);
+});
+
+test("the ChatGPT setup explains plan limits, with browser returns before provider launch", () => {
+  assert.match(route, /Business, Enterprise, or Edu workspace/);
+  assert.match(route, /ChatGPT Pro’s custom connections can read/);
+  assert.ok(route.indexOf('href={handoff.portalUrl}') < route.indexOf('href={handoff.chatUrl}'));
+});
+
 for (const [assistant, chatUrl] of [["chatgpt", "https://chatgpt.com/"], ["other", "https://claude.ai/new"]]) {
   test(`${assistant}: only generic intent and public shop survive, with ordinary portal fallback`, () => {
     const handoff = readStorefrontAiHandoff(new URLSearchParams({
