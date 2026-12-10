@@ -3,6 +3,7 @@
 {%- assign refund_app_origin = refund_app_origin | strip_html | strip | default: 'https://gooper.io' -%}
 {%- assign refund_merchant = shop.permanent_domain | url_encode -%}
 {%- assign refund_start_url = refund_app_origin | append: '/start-return?merchant=' | append: refund_merchant -%}
+{%- assign refund_connect_url = refund_app_origin | append: '/connect?merchant=' | append: refund_merchant -%}
 <div
   id="refund-site-tools-{{ block.id }}"
   class="refund-site-tools"
@@ -77,6 +78,14 @@
         {{ 'refund_site_tools.sign_in' | t }}
       {% endif %}
     </a>
+    <details class="refund-site-tools__assistant-options">
+      <summary>{{ 'refund_site_tools.assistant_options' | t }}</summary>
+      <p>{{ 'refund_site_tools.assistant_body' | t }}</p>
+      <ul>
+        <li><a href="{{ refund_connect_url | append: '&assistant=chatgpt' | escape }}">{{ 'refund_site_tools.chatgpt' | t }}</a></li>
+        <li><a href="{{ refund_connect_url | append: '&assistant=other' | escape }}">{{ 'refund_site_tools.other_assistant' | t }}</a></li>
+      </ul>
+    </details>
   </dialog>
 </div>
 

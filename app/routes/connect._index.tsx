@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { data, useLoaderData } from "react-router";
+import { data, useLoaderData, type LoaderFunctionArgs } from "react-router";
 import { connectorResource } from "../services/agent-access.server";
+import { readStorefrontAiHandoff } from "../services/storefront-ai-handoff";
 import { privateHeaders } from "../services/customer-security.server";
 import "../styles/customer-returns.css";
 
@@ -10,19 +11,23 @@ export const headers = () => ({
 });
 
 // Never derive OAuth/MCP endpoints from a caller-controlled Host header.
-export function loader() {
-  return data({ endpoint: connectorResource() }, { headers: headers() });
+export function loader({ request }: LoaderFunctionArgs) {
+  return data({
+    endpoint: connectorResource(),
+    handoff: readStorefrontAiHandoff(new URL(request.url).searchParams),
+  }, { headers: headers() });
 }
 
 export default function ConnectAllStores() {
-  const { endpoint } = useLoaderData<typeof loader>();
-  const [copyStatus, setCopyStatus] = useState("");
-  async function copyEndpoint() {
+  const { endpoint, handoff } = useLoaderData<typeof loader>();
+  const [endpointStatus, setEndpointStatus] = useState("");
+  const [promptStatus, setPromptStatus] = useState("");
+  async function copyText(value: string, label: string, setStatus: (message: string) => void) {
     try {
-      await navigator.clipboard.writeText(endpoint);
-      setCopyStatus("Connection URL copied.");
+      await navigator.clipboard.writeText(value);
+      setStatus(`${label} copied.`);
     } catch {
-      setCopyStatus("Select the URL above and copy it manually.");
+      setStatus(`Select the ${label.toLowerCase()} and copy it manually.`);
     }
   }
   return (
@@ -31,7 +36,33 @@ export default function ConnectAllStores() {
         <a href="/stores">← Find a store</a>
         <span>GOOPER.IO · ASSISTANT CONNECTION</span>
       </header>
-      <h1>Connect your assistant to Gooper.io for every store.</h1>
+      <h1>{handoff ? "Start your return in an AI assistant" : "Connect your assistant to Gooper.io for every store."}</h1>
+      {handoff && (
+        <section>
+          <h2>Start a new chat</h2>
+          <p>
+            If Gooper.io is already connected, copy the message below and paste it in a
+            new chat with Gooper.io enabled. Otherwise, connect Gooper.io first using
+            the instructions below. Some stores require you to verify your Shopify
+            customer account before Gooper.io can find an order.
+          </p>
+          <label htmlFor="refund-return-starter">Return message</label>
+          <textarea id="refund-return-starter" className="return-connection-url"
+            readOnly rows={2} value={handoff.prompt}
+            onFocus={(event) => event.currentTarget.select()} />
+          <button type="button" onClick={() => copyText(handoff.prompt, "Return message", setPromptStatus)}>
+            Copy return message
+          </button>
+          <p role="status" aria-live="polite">{promptStatus}</p>
+          <p>
+            <a href={handoff.chatUrl} target="_blank" rel="noopener noreferrer">
+              {handoff.assistant === "chatgpt" ? "Open ChatGPT" : "Open Claude"}
+            </a>
+            {handoff.assistant === "other" && " or use another assistant that supports remote MCP."}
+          </p>
+          <p><a href={handoff.portalUrl}>Continue without an AI assistant</a></p>
+        </section>
+      )}
       <p>
         One connection works with every store that uses Gooper.io. Confirm your
         email once, and Gooper.io finds your orders at the stores you bought from.
@@ -39,8 +70,25 @@ export default function ConnectAllStores() {
       <section>
         <h2>1. Add Gooper.io to your assistant</h2>
         <p>
-          Add a custom remote MCP connection in ChatGPT, hosted Claude or Muse.
-          Name it “Gooper.io” and paste this URL:
+          {handoff?.assistant === "chatgpt" ? (
+            <>
+              In a ChatGPT account or workspace that supports custom MCP, use{" "}
+              <a href="https://developers.openai.com/api/docs/guides/custom-mcp-server" target="_blank"
+                rel="noopener noreferrer">Add custom MCP server</a>.
+              Name it “Gooper.io” and paste this URL:
+            </>
+          ) : handoff?.assistant === "other" ? (
+            <>
+              In Claude, open Customize → Connectors and add a{" "}
+              <a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"
+                target="_blank" rel="noopener noreferrer">custom connector</a>.
+              Other assistants may call it a remote MCP server. Name it “Gooper.io”
+              and paste this URL:
+            </>
+          ) : (
+            <>Add a custom remote MCP connection in ChatGPT, hosted Claude or Muse.
+              Name it “Gooper.io” and paste this URL:</>
+          )}
         </p>
         <label htmlFor="refund-all-stores-url">Gooper.io connection URL</label>
         <input
@@ -52,16 +100,16 @@ export default function ConnectAllStores() {
           spellCheck={false}
           onFocus={(event) => event.currentTarget.select()}
         />
-        <button type="button" onClick={copyEndpoint}>
+        <button type="button" onClick={() => copyText(endpoint, "Connection URL", setEndpointStatus)}>
           Copy connection URL
         </button>
         <p role="status" aria-live="polite">
-          {copyStatus}
+          {endpointStatus}
         </p>
         <p>
           Choose OAuth if asked, and leave client ID and secret blank. On the
           page that opens, confirm the email you shop with and approve Gooper.io.
-          No store sign-in needed.
+          Shopify verification may be required when you request a return.
         </p>
         <p>
           Using Muse? It has no form for this: ask it to “create a custom
@@ -69,9 +117,9 @@ export default function ConnectAllStores() {
           Gooper.io page to confirm your email and approve.
         </p>
         <p>
-          Then set Gooper.io to <strong>Always allow</strong> in your assistant’s
-          connector settings (in Muse, choose <strong>Allow</strong>), so returns
-          finish without extra taps.
+          Enable Gooper.io in the conversation where you ask for the return.
+          If your account doesn’t support custom connections, use the secure
+          Gooper.io return portal instead.
         </p>
       </section>
       <section>
@@ -80,8 +128,9 @@ export default function ConnectAllStores() {
           Try: “I’d like to return something from [store].” Gooper.io looks for
           your order there using the email you confirmed, so your assistant can
           usually help right away. If you used a different email at that store,
-          it asks, and you tap a quick confirmation. No store account or sign-in
-          needed.
+          it asks for confirmation. If Shopify sign-in is required, open the secure
+          verification link your assistant gives you. Never paste sign-in codes
+          into chat.
         </p>
         <p>
           Stores stay linked while you keep using them, and the connection ends

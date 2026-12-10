@@ -13,6 +13,14 @@ sign-in where a store needs one. By default a linked store stays linked without
 another sign-in, using return rules the merchant confirms in Gooper.io. See
 [customer connection setup and test limits](docs/AGENT_ACCESS.md).
 
+The storefront return panel also offers **Open in ChatGPT with Gooper**
+and **Use another AI assistant**. They open Gooper's setup page with a copyable
+starter containing the public store domain and a generic return request. The
+shopper opens a new conversation, connects Gooper if needed, and pastes the
+starter. The handoff does not install a connector, resume a chat or transfer a
+draft, order, customer account or sign-in state to that assistant. The ordinary
+return portal remains available without an assistant.
+
 ## Alternative browser flow
 
 Merchant-owned `/agents.md` and Shopify App Proxy entry points are documented in

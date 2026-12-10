@@ -7,6 +7,10 @@
     "signed_out_body": "Sign in to securely find your orders and choose an item to return.",
     "view_orders": "Continue to my return",
     "sign_in": "Continue to my return",
+    "assistant_options": "Use an AI assistant instead",
+    "assistant_body": "Connect Gooper.io if needed. You may need to verify your store account before your assistant can find an order.",
+    "chatgpt": "Open in ChatGPT with Gooper",
+    "other_assistant": "Use another AI assistant",
     "intent_prefix": "Return request for"
   }
 }
