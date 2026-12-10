@@ -15,7 +15,7 @@ another sign-in, using return rules the merchant confirms in Gooper.io. See
 
 ## Alternative browser flow
 
-Merchant-owned `/agents.md` and Shopify App Proxy entry points are documented in
+Shopify App Proxy discovery and return entry points are documented in
 [Merchant App Proxy setup and proof](docs/MERCHANT_APP_PROXY.md). This optional
 path reuses the existing portal and execution engine without a shopper connector
 or a required theme embed. It is MCP/browser handoff, not a standard UCP returns API.

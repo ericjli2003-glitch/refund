@@ -670,7 +670,15 @@ the tool input format; the assistant must not copy it into its chat reply.
 The host still controls its separate tool-approval card, so these instructions
 cannot replace that card or guarantee that the host hides raw arguments.
 
-### 18. One-click assistant discovery for merchants (decided and implemented)
+### 18. One-click assistant discovery for merchants (historical experiment)
+
+**Superseded for Shopify App Store submission.** Gooper no longer requests
+`write_themes`, publishes or refreshes merchant theme files, or asks merchants
+to paste into theme code. Use the supported theme app embed and signed app proxy
+instead. The separately authorized Shopify refund-policy update remains. No
+remote grants or existing theme files were changed by retiring the feature.
+
+Historical implementation notes (do not follow the old exemption/deploy steps):
 
 Merchants shouldn't paste anything. The dashboard section "Tell AI assistants
 that Gooper.io handles your returns" (`app/services/agent-discovery-publish.server.ts`)

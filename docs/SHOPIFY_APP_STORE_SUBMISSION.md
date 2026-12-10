@@ -117,52 +117,42 @@ assistant and a year without use delete them.
 
 ## Reviewer test instructions
 
-Shopify requires working credentials for every login the review needs
-(**4.5.4, 4.5.5**). Put them only in the private testing-instructions field in
-Partner Dashboard, never in this repository, and re-check each one on the day
-you submit. The review needs:
+Use only the listing’s private testing-instructions field for account
+details. **4.5.4** requires working credentials for each login. **4.5.5** requires
+a dedicated test account exempt from external authentication challenges, or
+static verification codes. A dedicated inbox with a working password proves
+email delivery, not exemption from Shopify’s dynamic customer sign-in code.
+If Shopify’s built-in login cannot meet that criterion, obtain confirmation
+from App Review that it accepts the exact alternate end-to-end procedure
+before resubmitting. Do not bypass customer authentication.
 
-- **The test store** (Pied Piper, `testing-bl7vdfur.myshopify.com`): its
-  storefront password if one is set, so the reviewer can reach the store and its
-  return page.
-- **A customer account on that store** with a paid, fulfilled, returnable order
-  placed through the test payment gateway, and a second such order for the
-  two-order return.
-- **The inbox for that customer's email address.** Shopify customer sign-in
-  sends a one-time code there, and Gooper.io's email confirmation is a button
-  sent there, so the reviewer can't finish without it. Use a dedicated mailbox
-  that opens with only a password (no phone or second-device check), and keep
-  it for reviews only.
-- **An AI assistant account** that can add a custom connector (Claude or
-  ChatGPT), unless the reviewer is told to use their own.
+Base review checklist, using the exact private credentials and a fresh session:
 
-Draft text for the testing-instructions field (fill the bracketed values):
+1. Install Gooper.io on a clean development store, choose Starter using Shopify's
+   hosted pricing page, and check **Your plan → Change plan**. Check cancellation
+   and reinstall in a disposable test store, not on a prepared reviewer fixture.
+2. Save the test return policy, with a window and maximum that cover the
+   supplied sandbox order. Enable automatic refunds only when the designated
+   sandbox test is meant to submit a refund.
+3. Open the dedicated review development store using the supplied storefront
+   password if needed. In Theme Editor, open **App embeds → AI return assistance**,
+   enable **Show the return button**, then save the preview theme settings.
+4. In the storefront outside the editor, click **Start a return → Continue to my return**.
+   Sign in with the supplied review method, select the exact unused, fulfilled
+   sandbox order and review Shopify’s quote. This browser path needs no assistant
+   or custom connector.
+5. If the listing advertises a compatible remote assistant, test that separately.
+   Provide verified, reviewer-accessible credentials/setup for the named host
+   and use a separate unused test order. Do not rely on the reviewer having a
+   particular plan, session, inbox or connector already.
+6. If verifying payment execution, explicitly confirm the quote on a separate
+   sandbox order, then reconcile it in Shopify and **Recent returns**. Preserve
+   a fresh quoteable order for review.
 
-> 1. Install Gooper.io on your development store. Shopify shows Gooper.io's
->    plans; choose Starter. Development stores get a test charge, which is not
->    billed. Plans can be changed later from "Your plan" > Change plan in the
->    app.
-> 2. In the app, open the return policy editor, turn on automatic refunds and
->    "Let customers return through their AI assistant", set a return window of
->    30 days and a maximum of 500, and save.
-> 3. To see a customer return end to end, use our test store, where returnable
->    orders already exist: [store URL], storefront password [password].
->    Customer email: [email]. Its inbox: [webmail URL], password [password].
->    Shopify sign-in codes and Gooper.io's confirmation email arrive there.
-> 4. In Claude (claude.ai, Customize > Connectors) add a custom connector named
->    Gooper.io with the URL https://gooper.io/mcp and connect. [Or: sign in to
->    Claude with [email] / [password].] Approve the connection with the
->    customer email above and press the confirmation button in that inbox.
-> 5. Ask: "I'd like to return my [product] from [store name]." The assistant
->    shows the items, any fees and the refund total, and asks before
->    submitting. Say yes. The refund goes to the original (test) payment.
-> 6. In Gooper.io in the test store's admin, the return appears under Recent
->    returns. Turning automatic refunds off, or a refund above the maximum,
->    leaves the return for the store to review instead.
-
-Before each submission, walk these steps yourself in a clean browser session
-with the exact credentials in the private testing instructions. Replace any
-order that has already been returned or is outside the return window.
+Replace fixtures that are used or outside the return window. Record a current
+English or English-subtitled screencast showing setup and the listing’s features
+(**4.5.3**). Verify the emergency developer contact in Partner account settings
+(**4.5.6**).
 
 ### Verify the storefront and reviewer sign-in before resubmitting
 
@@ -172,7 +162,7 @@ that either check passed on Shopify.
 
 1. Confirm the intended extension version in the Shopify Dev Dashboard. Preview
    it on the review development store. In the Theme Editor, enable the Gooper.io
-   app embed and **Show launcher**, then click **Start a return**. Change a theme
+   app embed and **Show the return button**, then click **Start a return**. Change a theme
    setting to refresh the preview and check that the launcher still opens.
 2. Open that storefront outside the editor in a fresh browser session. **Start a
    return** should open the same panel; the panel's sign-in link should open the

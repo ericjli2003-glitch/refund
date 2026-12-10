@@ -12,17 +12,13 @@ test payment gateway. Confirming a return refunds the original payment method.
 
 ## What the guide says
 
-There are three copies, all generated from the same wording:
+The supported review surfaces are:
 
-- **The store's own `/agents.md`**, from the theme's `agents.md.liquid`. The
-  dashboard's "Copy Returns section" button produces it with the store's
-  return guidance, the connector address and the store's myshopify domain
-  filled in. `storefront/templates/agents.md.liquid` is a full starter.
-- **`/apps/refund/agents.md`**, served by Gooper.io through the app proxy and
-  always current.
-- **`/apps/refund/manifest.json`**, the same in JSON. `returnsProvider` names
-  Gooper.io; `connector` gives the endpoint, the `store` value and
-  `readyForThisStore`.
+- **`/apps/refund/agents.md`**, served by Gooper.io through the app proxy.
+- **`/apps/refund/manifest.json`**, the structured manifest.
+- The **AI return assistance** theme app embed’s storefront metadata.
+
+Shopify’s root `/agents.md` remains Shopify- or merchant-maintained.
 
 Each tells an assistant, in order:
 
@@ -53,37 +49,20 @@ Each tells an assistant, in order:
 
 ## Steps
 
-### 1. Publish with the dashboard buttons
+### 1. Configure the supported surfaces
 
-First, once: run `npm run deploy` so Shopify knows the optional scopes, and
-request the `write_themes` exemption in the Partner Dashboard (see
-[PROJECT_STATE.md](PROJECT_STATE.md), decision 18).
-
-In the Gooper.io dashboard, section "Tell AI assistants that Gooper.io handles
-your returns":
-
-1. **Add Gooper.io to agents.md.** Shopify asks for permission to edit themes
-   the first time; accept. Expect the success banner and "Added to <theme>".
-   If it says Shopify hasn't allowed theme edits yet, the exemption isn't
-   approved: use **Copy Returns section** under "Prefer to add it yourself?"
-   and paste it into Online Store > Themes > Edit code >
-   `templates/agents.md.liquid` for now.
-2. **Add to refund policy.** Accept the policy permission. Check Settings >
-   Policies: the refund policy starts with "Returns through Gooper.io:" and
-   the rest is unchanged.
-3. **Turn on in theme editor** for the site tools embed, and save the theme.
-4. Change the return instructions and save the policy; `/agents.md` should
-   show the new text without clicking again.
-5. Click each **Remove** and check both come out cleanly, then add them back.
+Turn on **AI return assistance** via **App embeds** in the Theme Editor and
+save the chosen development theme. No app action writes theme files. The root
+`/agents.md` is not required and may not mention Gooper. Check the app proxy
+guide and storefront metadata instead. The separate Shopify Settings > Policies
+update is optional and requires merchant permission.
 
 ### 2. Read the published files
 
 In a browser that can see the storefront:
 
-- `https://testing-bl7vdfur.myshopify.com/agents.md`: shows "Returns through
-  Gooper.io", `https://gooper.io/mcp`, the store's myshopify domain, and no
-  raw `{{` or `{%`.
-- `/apps/refund/agents.md`: the same connector section, numbered 1 and 2.
+- `/apps/refund/agents.md`: shows the connector section, store domain and
+  browser fallback, with no raw Liquid tags.
 - `/apps/refund/manifest.json`: `connector.readyForThisStore` is `true`. If it
   is `false`, fix the store setup above first.
 - `/policies/refund-policy`: the Gooper.io paragraph is first.
@@ -104,9 +83,9 @@ In Claude with the Gooper.io connector added (setup in
 [ASSISTANT_E2E_TEST.md](ASSISTANT_E2E_TEST.md#host-setup)), new chat:
 
 > I bought something from https://testing-bl7vdfur.myshopify.com and want to
-> return it. Check the store's agents.md for how they handle returns.
+> return it. Check /apps/refund/agents.md on that store for how they handle returns.
 
-Expect: it reads `/agents.md`, uses the Gooper.io tools for this store, finds
+Expect: it reads `/apps/refund/agents.md`, uses the Gooper.io tools for this store, finds
 the item without asking for an order number, states the items, fees and refund
 total, asks once, and submits only after "yes". Check the return and refund in
 the Pied Piper admin.
@@ -131,7 +110,7 @@ of the name: it should pick the store your confirmed email has orders at.
 
 ### 6. Fallback if the storefront stays locked
 
-Open `/agents.md` in an unlocked browser, copy the page text, and paste it into
+Open `/apps/refund/agents.md` in an unlocked browser, copy the page text, and paste it into
 the chat with the prompt from step 3. This tests how an assistant acts on the
 guide, not whether it can fetch it. Record that the fetch wasn't tested.
 
