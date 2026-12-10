@@ -45,11 +45,8 @@ import { appOrigin } from "../services/customer-security.server";
 import { hasScope } from "../services/shopify-admin.server";
 import {
   discoveryStatus,
-  publishAgentsSection,
   publishRefundPolicyParagraph,
-  refreshAgentsSection,
   refundPolicyParagraph,
-  removeAgentsSection,
   removeRefundPolicyParagraph,
 } from "../services/agent-discovery-publish.server";
 import {
@@ -60,8 +57,6 @@ import {
   RETURN_INSTRUCTIONS_MAX_LENGTH,
   cleanReturnInstructions,
   cleanReturnPolicyUrl,
-  merchantAgentsTemplateSection,
-  publicReturnGuidance,
 } from "../services/return-guidance.server";
 
 type Money = {
@@ -89,7 +84,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const policyOpen = url.searchParams.get("policy_open") === "1";
   const fundedSandbox = fundedSandboxEnabled();
   const gooperPreview =
-    !showArchived && url.searchParams.get("gooper_preview") === "1";
+    fundedSandbox &&
+    !showArchived &&
+    url.searchParams.get("gooper_preview") === "1";
 
   const response = await admin.graphql(
     `#graphql
@@ -123,7 +120,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     collections = collectionJson.data?.collections.nodes ?? [];
   }
 
-  const [storedPolicy, agentReturns, privacyRequests, guidance, discovery] =
+  const [storedPolicy, agentReturns, privacyRequests, discovery] =
     await Promise.all([
       prisma.storePolicy.findUnique({ where: { shop: session.shop } }),
       prisma.agentReturn.findMany({
@@ -139,7 +136,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         orderBy: { createdAt: "asc" },
         take: 10,
       }),
-      publicReturnGuidance(session.shop),
       discoveryStatus(admin),
     ]);
   const gooperReturns =
@@ -203,10 +199,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     refundPolicyPreview: refundPolicyParagraph(session.shop)
       .replace(/<[^>]+>/g, "")
       .replace(/&amp;/g, "&"),
-    agentsTemplateSection: merchantAgentsTemplateSection(guidance, undefined, {
-      appUrl: appOrigin(),
-      store: session.shop,
-    }),
     showArchived,
     policyOpen,
     archivedCount: await prisma.agentReturn.count({
@@ -337,32 +329,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return redirect("/app?removed=true");
   }
 
-  // Telling AI assistants that Gooper.io handles this store's returns. The
-  // client has already asked the merchant for the optional scope.
+  // Stale tabs may still submit these retired actions. Never fall through to
+  // return-policy saving or call Shopify's theme APIs, even on old installations.
   const discoveryIntent = formData.get("intent");
-  if (
-    discoveryIntent === "publishAgents" ||
-    discoveryIntent === "removeAgents" ||
-    discoveryIntent === "publishPolicy" ||
-    discoveryIntent === "removePolicy"
-  ) {
+  if (discoveryIntent === "publishAgents" || discoveryIntent === "removeAgents") {
+    throw new Response("Theme publishing is no longer supported. Use the Gooper.io app embed or the return guide.", {
+      status: 400,
+    });
+  }
+  if (discoveryIntent === "publishPolicy" || discoveryIntent === "removePolicy") {
     try {
-      if (discoveryIntent === "publishAgents")
-        await publishAgentsSection(
-          admin,
-          session.shop,
-          await publicReturnGuidance(session.shop),
-        );
-      else if (discoveryIntent === "removeAgents")
-        await removeAgentsSection(admin);
-      else if (discoveryIntent === "publishPolicy")
+      if (discoveryIntent === "publishPolicy")
         await publishRefundPolicyParagraph(admin, session.shop);
       else await removeRefundPolicyParagraph(admin);
     } catch (error) {
       return {
-        heading: discoveryIntent.endsWith("Agents")
-          ? "Your agents.md wasn't changed"
-          : "Your refund policy wasn't changed",
+        heading: "Your refund policy wasn't changed",
         error:
           error instanceof Error ? error.message : "The action did not finish.",
       };
@@ -532,18 +514,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     create: { shop: session.shop, ...policy },
     update: policy,
   });
-  // A published agents.md section repeats the return guidance, so it follows
-  // the change. Saving the policy never fails because of it.
-  try {
-    await refreshAgentsSection(
-      admin,
-      session.shop,
-      await publicReturnGuidance(session.shop),
-    );
-  } catch {
-    /* Not published, or no theme permission: nothing to refresh. */
-  }
-
   return redirect("/app?saved=true");
 };
 
@@ -693,7 +663,6 @@ export default function RefundDashboard() {
     returnPortalUrl,
     merchantProfileUrl,
     instructionsMaxLength,
-    agentsTemplateSection,
     discovery,
     discoverySaved,
     refundPolicyPreview,
@@ -768,7 +737,6 @@ export default function RefundDashboard() {
   const [returnPolicyUrl, setReturnPolicyUrl] = useState(
     policy.returnPolicyUrl ?? "",
   );
-  const [copyStatus, setCopyStatus] = useState("");
   const [previewStageByReturn, setPreviewStageByReturn] = useState<
     Record<string, number>
   >({});
@@ -778,7 +746,7 @@ export default function RefundDashboard() {
   // Asks Shopify for the optional permission first when it isn't granted yet,
   // then saves. Declining leaves everything as it was.
   async function discoveryAction(
-    intent: "publishAgents" | "removeAgents" | "publishPolicy" | "removePolicy",
+    intent: "publishPolicy" | "removePolicy",
     scope: string,
     granted: boolean,
   ) {
@@ -798,15 +766,6 @@ export default function RefundDashboard() {
       }
     }
     submit({ intent }, { method: "post" });
-  }
-
-  async function copyTemplate() {
-    try {
-      await navigator.clipboard.writeText(agentsTemplateSection);
-      setCopyStatus("Copied.");
-    } catch {
-      setCopyStatus("Select the text above and copy it manually.");
-    }
   }
 
   const returnAction = (
@@ -923,8 +882,8 @@ export default function RefundDashboard() {
                   Funded returns sandbox
                 </s-button>
               )}
-              {/* Present for the merchant, absent from listing screenshots. */}
-              {!appStoreShot && !gooperPreview && (
+              {/* This demo is available only in the development sandbox. */}
+              {fundedSandbox && !appStoreShot && !gooperPreview && (
                 <s-button href="/app?gooper_preview=1" icon="view">
                   Preview funded returns
                 </s-button>
@@ -943,10 +902,12 @@ export default function RefundDashboard() {
         <s-section slot="aside" heading="Your plan">
           <s-stack direction="block" gap="base">
             <s-paragraph>
-              You&apos;re on the {appData.plan.name} plan
-              {appData.plan.test || appData.plan.freeDevelopmentTest
-                ? " (test charge, not billed)."
-                : ". Shopify bills it with your other app charges."}
+              {appData.plan.name
+                ? `You're on the ${appData.plan.name} plan.`
+                : "Your Shopify subscription is active."}{" "}
+              {appData.plan.cancelAtEndOfCycle
+                ? "Your scheduled cancellation takes effect at the end of the billing period."
+                : "View pricing and charges in Shopify."}
             </s-paragraph>
             <s-box>
               <s-button
@@ -1016,19 +977,11 @@ export default function RefundDashboard() {
         </s-banner>
       )}
 
-      {discoverySaved && (
+      {(discoverySaved === "publishPolicy" || discoverySaved === "removePolicy") && (
         <s-banner heading="AI assistant setup saved" tone="success">
-          {
-            {
-              publishAgents:
-                "Your store's agents.md now tells AI assistants that Gooper.io handles your returns. It updates when you change your return guidance.",
-              removeAgents: "Gooper.io's section was removed from your agents.md.",
-              publishPolicy:
-                "Your refund policy now tells customers and AI assistants that returns go through Gooper.io.",
-              removePolicy:
-                "Gooper.io's paragraph was removed from your refund policy.",
-            }[discoverySaved]
-          }
+          {discoverySaved === "publishPolicy"
+            ? "Your refund policy now tells customers and AI assistants that returns go through Gooper.io."
+            : "Gooper.io's paragraph was removed from your refund policy."}
         </s-banner>
       )}
 
@@ -1761,54 +1714,12 @@ export default function RefundDashboard() {
             </s-paragraph>
 
             <s-stack direction="block" gap="small-200">
-              <s-heading>Your store&apos;s agents.md</s-heading>
+              <s-heading>Your store&apos;s return guide</s-heading>
               <s-paragraph color="subdued">
-                {discovery.agents.published
-                  ? `Added to ${discovery.agents.themeName ?? "your live theme"}. Gooper.io keeps it current when you change your return guidance.`
-                  : "Adds a Returns section to /agents.md, the guide AI assistants read about your store, with the Gooper.io connector and the steps to process a return. Your other agents.md content stays as it is."}
+                Gooper.io keeps the return guide current without editing your theme.
+                The default path on your storefront is /apps/refund/agents.md. If you
+                changed your app proxy path in Shopify, use that prefix instead.
               </s-paragraph>
-              {discovery.agents.error && (
-                <s-text tone="critical">{discovery.agents.error}</s-text>
-              )}
-              <s-stack direction="inline" gap="base">
-                <s-button
-                  onClick={() =>
-                    void discoveryAction(
-                      "publishAgents",
-                      AGENTS_SCOPE,
-                      discovery.agents.permission,
-                    )
-                  }
-                >
-                  {discovery.agents.published
-                    ? "Update agents.md"
-                    : "Add Gooper.io to agents.md"}
-                </s-button>
-                {discovery.agents.published && (
-                  <s-button
-                    variant="tertiary"
-                    onClick={() =>
-                      void discoveryAction("removeAgents", AGENTS_SCOPE, true)
-                    }
-                  >
-                    Remove
-                  </s-button>
-                )}
-              </s-stack>
-              <Explainer summary="Prefer to add it yourself?">
-                <s-paragraph color="subdued">
-                  Copy this section into your theme&apos;s agents.md.liquid
-                  template instead, and copy it again whenever you change your
-                  return guidance. Gooper.io also serves a current guide at
-                  /apps/refund/agents.md either way.
-                </s-paragraph>
-                <s-stack direction="inline" gap="base" alignItems="center">
-                  <s-button variant="secondary" onClick={() => void copyTemplate()}>
-                    Copy Returns section
-                  </s-button>
-                  <s-text color="subdued">{copyStatus}</s-text>
-                </s-stack>
-              </Explainer>
             </s-stack>
 
             <s-stack direction="block" gap="small-200">
@@ -1875,8 +1786,7 @@ export default function RefundDashboard() {
   );
 }
 
-// The optional scopes each button asks for, matching shopify.app.toml.
-const AGENTS_SCOPE = "write_themes";
+// Permission for updating the standard Shopify refund policy, not the theme.
 const POLICY_SCOPE = "write_legal_policies";
 
 export const headers: HeadersFunction = (headersArgs) => {

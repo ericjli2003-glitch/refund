@@ -14,7 +14,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin, session, redirect } = await authenticate.admin(request);
 
   // Merchants choose a plan on Shopify's hosted page before using Gooper.io,
-  // including after a reinstall, which cancels the previous subscription.
+  // only when Shopify confirms there is no current subscription.
   const { appHandle, plan } = await planStatus(admin);
   if (!plan) throw redirect(planSelectionPath(appHandle), { target: "_top" });
 

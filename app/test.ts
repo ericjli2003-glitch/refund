@@ -43,3 +43,5 @@ import "./services/wix/wix-dashboard.server.test";
 import "./services/wix/wix-webhook-route.server.test";
 import "./services/wix/wix-returns.server.test";
 import "./services/wix/wix-return-flow.server.test";
+import "./return-label-pilot.test";
+import "./services/return-label-billing.server.test";
