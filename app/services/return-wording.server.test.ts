@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { ReturnableOrder } from "./automatic-return.server";
-import { resolveReturning } from "./return-wording.server";
+import { purchaseFollowUp, resolveReturning } from "./return-wording.server";
 
 const money = { amount: "14.00", currencyCode: "CAD" };
 const order = (
@@ -120,4 +120,15 @@ test("the same item listed twice is refused rather than silently merged", () => 
       ),
     /listed twice/,
   );
+});
+
+test("purchase follow-up confirms one unnamed item and shows choices for multiple purchases", () => {
+  const skis = { orderName: "#1019", processedAt: "2026-12-06", items: [{ title: "Ski Wax" }] };
+  const boots = { orderName: "#1020", processedAt: "2026-12-07", items: [{ title: "Ski Boots" }] };
+  assert.match(purchaseFollowUp([skis]).question ?? "", /Ski Wax on order #1019.*Is that/);
+  assert.match(purchaseFollowUp([skis], "wax").question ?? "", /Is that what/);
+  assert.match(purchaseFollowUp([skis, boots]).question ?? "", /Ski Wax.*1019.*Ski Boots.*1020.*Which/);
+  assert.equal(purchaseFollowUp([skis], "Ski Wax").selectionRequired, false);
+  assert.equal(purchaseFollowUp([], "Keyboard").selectionRequired, false);
+  assert.match(purchaseFollowUp([], "Keyboard").nextStep, /Do not quote or submit/);
 });

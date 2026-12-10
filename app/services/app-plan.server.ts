@@ -1,112 +1,127 @@
+import { z } from "zod";
 import { adminData, type AdminGraphql } from "./shopify-admin.server";
 
-// Gooper.io charges through Shopify App Pricing (App Store requirement 1.2.1).
-// The plans live in the Partner Dashboard and Shopify hosts the page where a
-// merchant picks, upgrades or downgrades one, so Gooper.io never creates a
-// charge itself: it only reads the store's subscription and sends merchants
-// without one to that page.
+// Shopify App Pricing uses the Partner API as the source of truth. The
+// Admin subscription projection can reflect a scheduled change too early.
+const ID = (kind: "App" | "Shop") =>
+  new RegExp("^gid://shopify/" + kind + "/[1-9][0-9]*$");
 
-export type AppPlan = {
-  name: string;
-  test: boolean;
-  freeDevelopmentTest: boolean;
-  trialDays: number;
+const partnerResult = z.object({
+  errors: z.array(z.unknown()).max(0).optional(),
+  data: z.object({
+    activeSubscription: z.object({
+      app: z.object({ id: z.string() }),
+      shop: z.object({ id: z.string() }),
+      cancelAtEndOfCycle: z.boolean(),
+      currentBillingCycle: z.object({ endTime: z.string() }).nullable(),
+      trialEndsAt: z.string().nullable(),
+      items: z.array(z.object({ handle: z.string().nullable() })),
+    }).nullable(),
+  }),
+});
+
+type Subscription = z.infer<typeof partnerResult>["data"]["activeSubscription"];
+type AppPlan = {
+  name: "Starter" | "Growth" | null;
+  cancelAtEndOfCycle: boolean;
   currentPeriodEnd: string | null;
 };
-
-export type PlanStatus = {
-  appHandle: string;
-  plan: AppPlan | null;
+type AdminInfo = {
+  shop: { id: string };
+  currentAppInstallation: { app: { handle: string | null } };
 };
 
-type AppPlanData = {
-  shop: { plan: { partnerDevelopment: boolean } };
-  currentAppInstallation: {
-    app: { handle: string | null };
-    activeSubscriptions: Array<{
-      name: string;
-      status: string;
-      test: boolean;
-      trialDays: number;
-      currentPeriodEnd: string | null;
-      lineItems: Array<{
-        plan: {
-          pricingDetails: {
-            __typename: string;
-            price?: { amount: string };
-          };
-        };
-      }>;
-    }>;
-  };
-};
+const ADMIN_INFO = `#graphql
+  query AppPlanShop {
+    shop { id }
+    currentAppInstallation { app { handle } }
+  }`;
 
-const APP_PLAN_QUERY = `#graphql
-  query AppPlan {
-    shop { plan { partnerDevelopment } }
-    currentAppInstallation {
-      app { handle }
-      activeSubscriptions {
-        name
-        status
-        test
-        trialDays
-        currentPeriodEnd
-        lineItems {
-          plan {
-            pricingDetails {
-              __typename
-              ... on AppRecurringPricing { price { amount } }
-            }
-          }
-        }
-      }
+const PARTNER_QUERY = `#graphql
+  query GooperActiveSubscription($appId: ID!, $shopId: ID!) {
+    activeSubscription(appId: $appId, shopId: $shopId) {
+      app { id }
+      shop { id }
+      cancelAtEndOfCycle
+      currentBillingCycle { endTime }
+      trialEndsAt
+      items { handle }
     }
   }`;
 
-export function planStatusFrom(data: AppPlanData): PlanStatus {
-  const appHandle = data.currentAppInstallation.app.handle;
-  if (!appHandle)
-    throw new Error("Shopify did not return Gooper.io's app handle.");
-  const active = data.currentAppInstallation.activeSubscriptions.find(
-    (subscription) => subscription.status === "ACTIVE",
-  );
+function unavailable() {
+  return new Response("Shopify billing is temporarily unavailable. Reload to try again.", {
+    status: 503,
+    headers: { "Retry-After": "10", "Cache-Control": "no-store" },
+  });
+}
+
+export async function fetchPartnerSubscription(
+  shopId: string,
+  environment = process.env,
+  request = fetch,
+): Promise<Subscription> {
+  const organization = environment.SHOPIFY_PARTNER_ORG_ID;
+  const appId = environment.SHOPIFY_APP_GID;
+  const token = environment.SHOPIFY_PARTNER_API_ACCESS_TOKEN;
+  if (!organization || !/^[1-9][0-9]*$/.test(organization) ||
+      !appId || !ID("App").test(appId) || !ID("Shop").test(shopId) || !token) {
+    throw unavailable();
+  }
+  try {
+    const response = await request(
+      `https://partners.shopify.com/${organization}/api/2026-10/graphql.json`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": token },
+        body: JSON.stringify({ query: PARTNER_QUERY, variables: { appId, shopId } }),
+        signal: AbortSignal.timeout(5000),
+        redirect: "error",
+      },
+    );
+    if (!response.ok) throw unavailable();
+    const { data } = partnerResult.parse(await response.json());
+    const result = data.activeSubscription;
+    if (result && (result.app.id !== appId || result.shop.id !== shopId)) {
+      throw unavailable();
+    }
+    return result;
+  } catch {
+    // Never turn failed checks into a subscription upsell or expose credentials.
+    throw unavailable();
+  }
+}
+
+export function displayAppPlan(subscription: Subscription): AppPlan | null {
+  if (!subscription) return null;
+  const handles = new Set(subscription.items.map(({ handle }) => handle));
+  const starter = handles.has("starter");
+  const growth = handles.has("growth");
   return {
-    appHandle,
-    plan: active
-      ? {
-          name: active.name,
-          test: active.test,
-          // Current Shopify App Pricing dev-store subscriptions use $0 prices
-          // instead of the legacy Billing API test flag. Do not infer free
-          // billing from dev-store status or a trial alone.
-          freeDevelopmentTest:
-            data.shop.plan.partnerDevelopment &&
-            active.lineItems.length > 0 &&
-            active.lineItems.every(({ plan }) => {
-              const pricing = plan.pricingDetails;
-              return (
-                pricing.__typename === "AppRecurringPricing" &&
-                pricing.price?.amount != null &&
-                /^0+(?:\.0+)?$/.test(pricing.price.amount)
-              );
-            }),
-          trialDays: active.trialDays,
-          currentPeriodEnd: active.currentPeriodEnd,
-        }
-      : null,
+    name: starter === growth ? null : starter ? "Starter" : "Growth",
+    cancelAtEndOfCycle: subscription.cancelAtEndOfCycle,
+    currentPeriodEnd: subscription.currentBillingCycle?.endTime ?? subscription.trialEndsAt,
   };
 }
 
+// Share concurrent revalidations without retaining possibly stale entitlements
+// or caching an unsubscribed response across Shopify's plan approval redirect.
+const inFlight = new Map<string, Promise<Subscription>>();
+function activeSubscription(shopId: string) {
+  const pending = inFlight.get(shopId);
+  if (pending) return pending;
+  const request = fetchPartnerSubscription(shopId).finally(() => inFlight.delete(shopId));
+  inFlight.set(shopId, request);
+  return request;
+}
+
 export async function planStatus(admin: AdminGraphql) {
-  return planStatusFrom(
-    await adminData<AppPlanData>(
-      admin,
-      APP_PLAN_QUERY,
-      {},
-      "Shopify did not return Gooper.io's plan.",
-    ),
+  const { shop, currentAppInstallation } = await adminData<AdminInfo>(
+    admin, ADMIN_INFO, {}, "Shopify did not return the store and app information.",
   );
+  const appHandle = currentAppInstallation.app.handle;
+  if (!appHandle || !shop?.id) throw unavailable();
+  return { appHandle, plan: displayAppPlan(await activeSubscription(shop.id)) };
 }
 
 // Shopify's hosted plan selection page, for the `redirect` helper from

@@ -133,7 +133,7 @@ console.log(
 console.log(
   rootNamesConnector
     ? "The store's own /agents.md names the Gooper.io connector."
-    : "NOTE: the store's own /agents.md doesn't name the Gooper.io connector yet. Copy the Returns section from the Gooper.io dashboard into the theme's agents.md.liquid.",
+    : "NOTE: the store's own /agents.md doesn't name the Gooper.io connector yet. This is expected when the store uses Shopify’s root guide; use the app proxy guide instead.",
 );
 console.log(
   manifest.connector.readyForThisStore

@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { returnsChatStyle } from "./services/chat-style.server";
 import { findStore } from "./services/merchant-lookup.server";
+import { resolveStore, MerchantSelectionRequired, MerchantUnresolved } from "./services/return-wording.server";
 import {
   intakeSchema,
   startReturnIntake,
@@ -23,7 +24,7 @@ export function createIntakeMcpServer(shop?: string) {
       {
         title: "Find the store",
         description:
-          "Search Gooper.io's directory of listed Shopify stores by business name or website. If exactly one store matches, go ahead with it without asking and mention its name naturally. If several match, ask which one they bought from in one short, friendly question listing each name and website. If none match, let the customer know kindly and stop. Send only a business name or domain, never customer, order, item, payment or sign-in details. Doesn't read purchases, start a return, or refund money.",
+          "Search Gooper.io's directory of listed Shopify stores by business name or website. Only proceed without asking when there is one exact match. When selectionRequired is true, ask the result's question and wait; even a single partial or similar suggestion is not a confirmed store. If none match, let the customer know kindly and stop. Send only a business name or domain, never customer, order, item, payment or sign-in details. Doesn't read purchases, start a return, or refund money.",
         inputSchema: {
           merchant: z
             .string()
@@ -64,7 +65,7 @@ export function createIntakeMcpServer(shop?: string) {
     {
       title: "Start your return",
       description:
-        "Find a connected merchant and prepare a secure purchase-verification link. If the merchant cannot be uniquely resolved, stop; Gooper.io records only the business name/domain privately for its operator. Do not request a URL fallback, substitute another store/item, or contact the merchant. Does not read purchases, create a return, or refund money. No Gooper.io account is required.",
+        "Find a connected merchant and prepare a secure purchase-verification link. If the result requires store selection, ask the shopper to confirm before starting. If no merchant matches, stop; Gooper.io records only the business name/domain privately for its operator. Do not request a URL fallback, substitute another store/item, or contact the merchant. Does not read purchases, create a return, or refund money. No Gooper.io account is required.",
       inputSchema: shop ? intakeSchema.omit({ merchant: true }) : intakeSchema,
       annotations: {
         readOnlyHint: false,
@@ -76,7 +77,19 @@ export function createIntakeMcpServer(shop?: string) {
     },
     async (input) => {
       try {
-        const result = await startReturnIntake(shop ? { ...input, merchant: shop } : input);
+        const supplied = shop ?? intakeSchema.parse(input).merchant;
+        try {
+          if (!shop) await resolveStore(supplied);
+        } catch (error) {
+          if (error instanceof MerchantSelectionRequired) {
+            return {
+              content: [{ type: "text", text: JSON.stringify(error.detail) }],
+              structuredContent: error.detail,
+            };
+          }
+          if (!(error instanceof MerchantUnresolved)) throw error;
+        }
+        const result = await startReturnIntake({ ...input, merchant: supplied });
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           structuredContent: result,

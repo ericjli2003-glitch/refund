@@ -9,6 +9,7 @@ import { makeContinuation, returnHints } from "./return-intake.server";
 import { claimIntakeDraft } from "./return-draft.server";
 import {
   appOrigin,
+  canonicalCustomerLoginURL,
   customerIdentityHashes,
   digest,
   privateHeaders,
@@ -119,6 +120,9 @@ export async function discoverCustomerLogin(shop: string): Promise<Discovery> {
 }
 
 export async function startCustomerLogin(request: Request) {
+  const canonicalLogin = canonicalCustomerLoginURL(request.url);
+  if (canonicalLogin)
+    return redirect(canonicalLogin, { headers: privateHeaders });
   const url = new URL(request.url);
   const shop = await requireInstalledShop(url.searchParams.get("shop") || "");
   const hints = returnHints(url, shop);
@@ -187,6 +191,15 @@ export async function finishCustomerLogin(request: Request) {
     !pending.sealedState ||
     !safeEqual(pending.stateHash, digest(state))
   ) {
+    // Distinguish failure stages in test/review traces without logging a URL,
+    // cookie, state, code, identity, token, or merchant data.
+    console.warn("customer_login_callback_rejected", {
+      reason: !pending
+        ? "pending_session_unavailable"
+        : !pending.stateHash || !pending.sealedState
+          ? "pending_session_consumed"
+          : "state_does_not_match",
+    });
     throw new Response(
       "Sign-in expired or did not match this browser. Please start again.",
       { status: 400, headers: privateHeaders },

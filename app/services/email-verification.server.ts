@@ -24,6 +24,8 @@ import {
 import { maskEmail, normalizeEmail } from "./email-address.server";
 import { emailConfigured, escapeHtml, sendEmail } from "./email.server";
 import { resolveMerchant } from "./merchant-directory.server";
+import { findStore } from "./merchant-lookup.server";
+import { exactConversationMerchant } from "./return-wording.server";
 import type { AdminGraphql } from "./shopify-admin.server";
 import { storeInstallation } from "./store-platform.server";
 import {
@@ -181,12 +183,16 @@ export async function linkStore(
   admin?: AdminGraphql,
 ) {
   const store = await resolveMerchant(merchant);
-  if (!store)
+  if (!store || !exactConversationMerchant(merchant, store.name)) {
+    const candidate = await findStore(merchant, { recordFailure: false });
+    if ("selectionRequired" in candidate && candidate.selectionRequired)
+      return candidate;
     return {
       status: "merchant_not_resolved" as const,
       nextStep:
         "The store couldn't be uniquely identified. Use find_store with the store's name or website and ask the customer which store they bought from. Never pick one for them.",
     };
+  }
   const [existing, policy, installed] = await Promise.all([
     prisma.agentStoreLink.findUnique({
       where: { connectionId_shop: { connectionId, shop: store.shop } },

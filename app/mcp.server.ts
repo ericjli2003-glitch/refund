@@ -27,7 +27,7 @@ import {
   addReturnTracking,
   returnShippingFor,
 } from "./services/return-shipping.server";
-import { resolveStore, returningSchema } from "./services/return-wording.server";
+import { MerchantSelectionRequired, purchaseFollowUp, resolveStore, returningSchema } from "./services/return-wording.server";
 import type { CustomerAccess } from "./services/verified-customer-returns.server";
 import { returnsChatStyle } from "./services/chat-style.server";
 import { gooperMcpIcons } from "./mcp-icons.server";
@@ -56,6 +56,9 @@ const securitySchemes = (scope: AgentScope) => [
 ];
 
 function toolError(error: unknown, resourceMetadataUrl: string) {
+  if (error instanceof MerchantSelectionRequired) {
+    return { ...json(error.detail), structuredContent: error.detail };
+  }
   if (error instanceof AgentAccessError) {
     return {
       isError: true as const,
@@ -102,6 +105,12 @@ function toolError(error: unknown, resourceMetadataUrl: string) {
 const json = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
 });
+
+const directoryResult = (value: unknown) =>
+  value && typeof value === "object" &&
+  "selectionRequired" in value && value.selectionRequired === true
+    ? { ...json(value), structuredContent: { ...value } }
+    : json(value);
 
 // The signed token authorizes a submission and is thousands of characters
 // long; the assistant works with the short quote id instead, and the sealed
@@ -173,7 +182,7 @@ export function createCustomerReturnsMcpServer({
       {
         title: "Find the store",
         description:
-          "Search Gooper.io's directory of stores by business name or website. A website always picks that one store. When several stores have similar names, Gooper.io checks which of them has the customer's orders and returns only that one when it can. Follow the result's nextStep: go ahead with a single match, mentioning its name and website so the customer can correct you; check first when it only matched a similar spelling; and when several still match, ask which one they bought from in one short, friendly question listing each name and website. Pass the store's website to the other tools as store.",
+          "Search Gooper.io's directory by business name or website. Follow nextStep. When selectionRequired is true, ask the question in the result (or list the candidate names and websites) and wait for the shopper to answer before connecting the store, looking up purchases, or quoting. Do not use a close match automatically, even if only one candidate was returned. After confirmation, pass the confirmed website or shop key to the other tools.",
         inputSchema: {
           merchant: z
             .string()
@@ -191,7 +200,7 @@ export function createCustomerReturnsMcpServer({
       },
       async ({ merchant }) => {
         try {
-          return json(await stores.find(merchant));
+          return directoryResult(await stores.find(merchant));
         } catch (error) {
           return toolError(error, resourceMetadataUrl);
         }
@@ -225,7 +234,7 @@ export function createCustomerReturnsMcpServer({
       {
         title: "Connect the store to this chat",
         description:
-          "Connects a store so this connection can see the customer's orders there. If an email the customer already confirmed has orders at the store, it connects right away with nothing for them to do. With a different email they used at checkout, Gooper.io emails them a one-tap confirmation, no Shopify sign-in and no account needed, and returns a number for them to pick on the confirmation page. Without an email, it asks you to get one. Says so if the store is already connected, or if the store hasn't set up returns through assistants yet; there's no Shopify sign-in to offer instead. Never ask for passwords or sign-in codes in chat.",
+          "Connects a confirmed store so this connection can see the customer's orders there. If selectionRequired is true, ask the clarification question and wait for a reply; no store was connected. If an email the customer already confirmed has orders at the store, it connects right away with nothing for them to do. With a different email they used at checkout, Gooper.io emails them a one-tap confirmation, no Shopify sign-in and no account needed, and returns a number for them to pick on the confirmation page. Without an email, it asks you to get one. Says so if the store is already connected, or if the store hasn't set up returns through assistants yet; there's no Shopify sign-in to offer instead. Never ask for passwords or sign-in codes in chat.",
         inputSchema: {
           merchant: z
             .string()
@@ -248,7 +257,7 @@ export function createCustomerReturnsMcpServer({
       },
       async ({ merchant, email }) => {
         try {
-          return json(await stores.link(merchant, email));
+          return directoryResult(await stores.link(merchant, email));
         } catch (error) {
           return toolError(error, resourceMetadataUrl);
         }
@@ -356,7 +365,7 @@ export function createCustomerReturnsMcpServer({
     {
       title: "Find what you can return",
       description:
-        "Lists returnable items from the authenticated customer's own recent Shopify orders. Pick the item yourself: when one matches what the customer described, or it's their only returnable item, use it without asking. Ask one short question only when several items could match. Never ask for an order number, a reason or card details.",
+        "Lists returnable items from the authenticated customer's own recent Shopify orders. Follow the result’s question for one plausible item or several eligible purchases. Wait for the shopper to choose before quoting. If they named one exact eligible item and it is unique, go straight to a quote. Never ask for an order number, a reason or card details.",
       inputSchema: withStore({
         query: z
           .string()
@@ -388,6 +397,7 @@ export function createCustomerReturnsMcpServer({
         if (customerSubjectHash)
           await notePurchaseLookup({ shop, customerSubjectHash, draftId });
         const normalizedQuery = input.query?.trim().toLowerCase();
+        const orderNumber = normalizedQuery?.match(/^#?([0-9]+)$/)?.[1];
         const matches = orders
           .map((order) => ({
             orderId: order.id,
@@ -405,26 +415,18 @@ export function createCustomerReturnsMcpServer({
               order.returnInformation.nonReturnableSummary
                 ?.nonReturnableReasons ?? [],
           }))
-          .filter(
-            (order) =>
-              order.items.length > 0 &&
-              (!normalizedQuery ||
-                order.orderName.toLowerCase().includes(normalizedQuery) ||
-                order.items.some((item) =>
-                  item.title.toLowerCase().includes(normalizedQuery),
-                )),
-          );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: matches.length
-                ? JSON.stringify({ orders: matches }, null, 2)
-                : "No matching returnable purchases were found for this customer.",
-            },
-          ],
-        };
+          .map((order) => {
+            if (!normalizedQuery) return order;
+            if (orderNumber)
+              return { ...order, items: order.orderName.replace(/^#/, "") === orderNumber ? order.items : [] };
+            return {
+              ...order,
+              items: order.items.filter((item) => item.title.toLowerCase().includes(normalizedQuery)),
+            };
+          })
+          .filter((order) => order.items.length > 0);
+        const result = { orders: matches, ...purchaseFollowUp(matches, input.query) };
+        return { ...json(result), structuredContent: result };
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
       }

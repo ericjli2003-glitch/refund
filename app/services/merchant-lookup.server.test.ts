@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import prisma from "../db.server";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createCustomerReturnsMcpServer } from "../mcp.server";
+import { linkStore } from "./email-verification.server";
 import {
   compactMerchantName,
   findStore,
@@ -51,7 +55,7 @@ function directory(
 const SNOW = { shop: "snow.myshopify.com", name: "Snow Supply", primaryDomain: "snowsupply.com" };
 const SNOWBOARD = { shop: "board.myshopify.com", name: "Snowboard Hut", primaryDomain: "snowboardhut.com" };
 
-test("a single listed, installed store matches by partial name and is used without asking", async (t) => {
+test("an exact listed, installed store is used without asking", async (t) => {
   const { searches, opportunities } = directory(t, [SNOW], [SNOW.shop]);
   const result = await findStore("snow supply");
   assert.equal(result.status, "matched");
@@ -119,10 +123,11 @@ test("a misspelled name falls back to similar names, and the customer is asked t
   const { searches } = directory(t, [[], [BLUE_SKY, SNOW]], [BLUE_SKY.shop, SNOW.shop]);
   const result = await findStore("Blu Sky");
   assert.equal(searches.length, 2);
-  assert.equal(result.status, "matched");
+  assert.equal(result.status, "confirm_merchant");
+  assert.equal(result.selectionRequired, true);
   assert.deepEqual(result.merchants.map((merchant) => merchant.shop), [BLUE_SKY.shop]);
   assert.equal(result.merchants[0].matchedBy, "similar_name");
-  assert.match(result.nextStep, /Did you mean Blue Sky Co\. \(blueskyco\.com\)\?/);
+  assert.equal(result.question, "Did you mean Blue Sky Co. (blueskyco.com)?");
 });
 
 test("a website picks its store even when other names contain the same words", async (t) => {
@@ -133,37 +138,90 @@ test("a website picks its store even when other names contain the same words", a
   assert.equal(result.merchants[0].matchedBy, "website");
 });
 
-test("several similar stores narrow to the one with the customer's orders", async (t) => {
-  directory(t, [BLUE_SKY, BLUE_SKIES], [BLUE_SKY.shop, BLUE_SKIES.shop]);
-  const checked: string[][] = [];
-  const result = await findStore("blue sk", {
-    customerOrdersAt: async (shops) => {
-      checked.push(shops);
-      return new Map([
-        [BLUE_SKY.shop, false],
-        [BLUE_SKIES.shop, true],
-      ]);
-    },
-  });
-  assert.deepEqual(checked, [[BLUE_SKY.shop, BLUE_SKIES.shop]]);
-  assert.equal(result.status, "matched");
-  assert.equal(result.selectionRequired, false);
-  assert.deepEqual(result.merchants.map((merchant) => merchant.shop), [BLUE_SKIES.shop]);
-  assert.equal(result.merchants[0].customerHasOrders, true);
+test("a unique partial business name still needs a shopper confirmation", async (t) => {
+  directory(t, [SNOW], [SNOW.shop]);
+  const result = await findStore("Snow Supp");
+  assert.equal(result.status, "confirm_merchant");
+  assert.equal(result.merchants[0].matchedBy, "partial_name");
+  assert.equal(result.question, "Did you mean Snow Supply (snowsupply.com)?");
 });
 
-test("orders at more than one candidate, or an order check that fails, leave the choice to the customer", async (t) => {
-  directory(t, [BLUE_SKY, BLUE_SKIES], [BLUE_SKY.shop, BLUE_SKIES.shop]);
-  const both = await findStore("blue sk", {
-    customerOrdersAt: async (shops) => new Map(shops.map((shop) => [shop, true])),
-  });
-  assert.equal(both.status, "multiple_matches");
-  assert.match(both.nextStep, /orders at more than one/);
-  const failed = await findStore("blue sk", {
-    customerOrdersAt: async () => {
-      throw new Error("Shopify unavailable");
+test("an exact name wins over partial matches, but two exact names require a choice", async (t) => {
+  const other = { ...SNOW, name: "Snow Supply Outlet", shop: "outlet.myshopify.com" };
+  const twin = { ...SNOW, shop: "twin.myshopify.com", primaryDomain: "snowsupply2.com" };
+  directory(t, [[SNOW, other], [SNOW, twin]], [SNOW.shop, other.shop, twin.shop]);
+  const exact = await findStore("Snow Supply");
+  assert.equal(exact.status, "matched");
+  assert.deepEqual(exact.merchants.map(({ shop }) => shop), [SNOW.shop]);
+  const ambiguous = await findStore("Snow Supply");
+  assert.equal(ambiguous.status, "multiple_matches");
+  assert.equal(ambiguous.selectionRequired, true);
+  assert.match(ambiguous.question ?? "", /snowsupply\.com.*snowsupply2\.com/);
+});
+
+const PIED = { shop: "pied.myshopify.com", name: "Pied Piper", primaryDomain: "pied.example" };
+const OTHER_PIED = { shop: "other-pied.myshopify.com", name: "Pied Piper", primaryDomain: "other-pied.example" };
+
+test("one extra descriptor suggests Pied Piper without looking at any orders", async (t) => {
+  const { opportunities } = directory(t, [[], [PIED, SNOW]], [PIED.shop, SNOW.shop]);
+  const result = await findStore("Pied Piper Tech");
+  assert.equal(result.status, "confirm_merchant");
+  assert.equal(result.selectionRequired, true);
+  assert.equal(result.question, "Did you mean Pied Piper (pied.example)?");
+  assert.deepEqual(result.merchants.map(({ shop }) => shop), [PIED.shop]);
+  assert.equal(result.returnSubmitted, false);
+  assert.equal(opportunities.length, 0);
+  assert.equal(similarMerchantName("Unrelated Pied Piper Tech", "Pied Piper"), false);
+  assert.equal(similarMerchantName("Acme Tech", "Acme"), false);
+});
+
+test("competing suggested stores ask which website without doing an order lookup", async (t) => {
+  directory(t, [[], [PIED, OTHER_PIED]], [PIED.shop, OTHER_PIED.shop]);
+  const result = await findStore("Pied Piper Tech");
+  assert.equal(result.status, "multiple_matches");
+  assert.equal(result.selectionRequired, true);
+  assert.match("question" in result ? result.question : "", /pied\.example.*other-pied\.example/);
+});
+
+test("website mistakes are not converted into fuzzy business-name matches", async (t) => {
+  const { searches } = directory(t, [[], [PIED]], [PIED.shop]);
+  const result = await findStore("pied-piper-tech.example", { recordFailure: false });
+  assert.equal(result.status, "not_found");
+  assert.deepEqual(result.merchants, []);
+  assert.equal(searches.length, 1);
+});
+
+test("MCP find, link and item lookup all pause on a close name before private access", async (t) => {
+  // The fixture simulates the initial exact result and then the fuzzy directory
+  // scan for each of the three independent calls.
+  directory(t, [[], [PIED], [], [], [PIED], [], [], [PIED]], [PIED.shop]);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createCustomerReturnsMcpServer({
+    authorize: async () => assert.fail("a suggested store must not authorize or query orders"),
+    resourceMetadataUrl: "https://refund.test/oauth/resource/stores",
+    stores: {
+      find: (merchant) => findStore(merchant),
+      link: (merchant, email) => linkStore("fixture", merchant, email),
+      list: async () => [],
+      emails: { list: async () => [], remove: async () => ({}) },
     },
   });
-  assert.equal(failed.status, "multiple_matches");
-  assert.equal(failed.merchants.length, 2);
+  const client = new Client({ name: "merchant-clarification-test", version: "1" });
+  t.after(async () => { await client.close(); await server.close(); });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  assert.match(client.getInstructions() ?? "", /ask its store question and wait/);
+  for (const [name, args] of [
+    ["find_store", { merchant: "Pied Piper Tech" }],
+    ["link_store", { merchant: "Pied Piper Tech" }],
+    ["find_returnable_items", { store: "Pied Piper Tech" }],
+  ] as const) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, name);
+    const detail = result.structuredContent as Record<string, unknown> | undefined;
+    assert.equal(detail?.status, "confirm_merchant", name);
+    assert.equal(detail?.selectionRequired, true, name);
+    assert.equal(detail?.question, "Did you mean Pied Piper (pied.example)?", name);
+    assert.equal(detail?.returnSubmitted, false, name);
+  }
 });

@@ -56,15 +56,18 @@ const NAME_FILLER = new Set([
 ]);
 
 // A store name as only its distinguishing letters and digits.
-export function compactMerchantName(value: string) {
+function merchantNameWords(value: string) {
   return value
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/&/g, " and ")
     .split(/[^\p{L}\p{N}]+/u)
-    .filter((word) => word && !NAME_FILLER.has(word))
-    .join("");
+    .filter((word) => word && !NAME_FILLER.has(word));
+}
+
+export function compactMerchantName(value: string) {
+  return merchantNameWords(value).join("");
 }
 
 // Levenshtein distance, giving up once it passes max.
@@ -92,16 +95,24 @@ export function editDistance(a: string, b: string, max: number) {
 // spacing, punctuation and filler words are ignored, or a typo or two away.
 // Short names must match exactly, since one letter changes them entirely.
 export function similarMerchantName(query: string, candidate: string) {
-  const typed = compactMerchantName(query);
-  const name = compactMerchantName(candidate);
+  const typedWords = merchantNameWords(query);
+  const nameWords = merchantNameWords(candidate);
+  const typed = typedWords.join("");
+  const name = nameWords.join("");
   if (!typed || !name) return false;
   if (typed === name) return true;
+  // A shopper might add a descriptor, e.g. "Pied Piper Tech". Only trim one
+  // whole edge word, and require a distinctive multiword name underneath.
+  if (nameWords.length >= 2 && name.length >= 7 &&
+      typedWords.length === nameWords.length + 1 &&
+      (typedWords.slice(0, -1).join(" ") === nameWords.join(" ") ||
+       typedWords.slice(1).join(" ") === nameWords.join(" "))) return true;
   const allowed = typed.length >= 10 ? 2 : typed.length >= 5 ? 1 : 0;
   return allowed > 0 && editDistance(typed, name, allowed) <= allowed;
 }
 
 // How a candidate store matched, so the assistant can say how sure it is.
-export type MatchedBy = "website" | "name" | "similar_name";
+export type MatchedBy = "website" | "name" | "partial_name" | "similar_name";
 
 // How many listed stores a similar-name search compares against. Beyond this
 // the directory needs a search index rather than an in-memory scan.
@@ -145,7 +156,9 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
     matchedBy:
       host && (profile.shop === host || profile.primaryDomain === host)
         ? ("website" as const)
-        : ("name" as const),
+        : normalizeMerchantName(profile.name) === normalizeMerchantName(text)
+          ? ("name" as const)
+          : ("partial_name" as const),
   }));
   // A website names exactly one store, so it wins over any name that happens
   // to contain the same words.
@@ -173,23 +186,19 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
       }));
   if (!profiles.length) return [];
   const installed = await installedStores(profiles.map((profile) => profile.shop));
-  return profiles.filter((profile) => installed.has(profile.shop)).slice(0, limit);
+  const active = profiles.filter((profile) => installed.has(profile.shop));
+  // Exact names win over broader name matches. Multiple exact names still
+  // need the shopper to choose a website.
+  const exact = active.filter(({ matchedBy }) =>
+    matchedBy === "website" || matchedBy === "name");
+  return (exact.length ? exact : active).slice(0, limit);
 }
 
-// Which candidate stores the customer has bought from: true or false per
-// store, absent when it couldn't be checked.
-export type CustomerOrdersAt = (shops: string[]) => Promise<Map<string, boolean>>;
-
-// How many candidates are checked against the customer's orders. More than
-// this and the customer is better off naming the website.
-const ORDER_CHECK_LIMIT = 5;
-
-// A single match is used without asking; several matches go back to the
-// customer to choose from, unless the customer's own orders are at exactly one
-// of them, and a store that isn't found stops the request.
+// Discovery only selects a unique exact match. Other results require a
+// shopper's choice without checking personal orders across candidate stores.
 export async function findStore(
   query: string,
-  options: { customerOrdersAt?: CustomerOrdersAt } = {},
+  options: { recordFailure?: boolean } = {},
 ) {
   const label = opportunityLabel(query);
   if (!label)
@@ -201,55 +210,51 @@ export async function findStore(
     };
   const found = await searchPublishedMerchants(label);
   if (!found.length) {
-    await noteUnresolvedMerchant(label, "lookup", randomUUID());
+    if (options.recordFailure !== false)
+      await noteUnresolvedMerchant(label, "lookup", randomUUID());
     return { ...stoppedDiscovery, status: "not_found" as const, merchants: [] };
   }
-  let ordersAt = new Map<string, boolean>();
-  if (found.length > 1 && found.length <= ORDER_CHECK_LIMIT && options.customerOrdersAt)
-    try {
-      ordersAt = await options.customerOrdersAt(found.map((entry) => entry.shop));
-    } catch {
-      /* Without the order check, the customer chooses. */
-    }
+  const needsConfirmation = found.length > 1 ||
+    found.some(({ matchedBy }) => matchedBy === "similar_name" || matchedBy === "partial_name");
   const merchants = found.map(({ name, shop, primaryDomain, matchedBy }) => ({
     name,
     shop,
     domain: publicWebsite(primaryDomain),
     returnPage: appOrigin() + merchantProfilePath(shop),
     matchedBy,
-    ...(ordersAt.has(shop) ? { customerHasOrders: ordersAt.get(shop)! } : {}),
   }));
   const outcome = { returnSubmitted: false, refundSubmitted: false };
-  const withOrders = merchants.filter((merchant) => merchant.customerHasOrders);
-  if (merchants.length > 1 && withOrders.length === 1)
-    return {
-      ...outcome,
-      merchants: withOrders,
-      otherMatches: merchants.length - 1,
-      status: "matched" as const,
-      matchedByCustomerOrders: true,
-      selectionRequired: false,
-      nextStep:
-        "Several stores have a similar name, but the customer's orders are only at this one, so go ahead with it. Mention its name and website naturally, like \"Found your order at Snow Supply (snowsupply.com),\" so they can correct you. Then continue with its domain.",
-    };
-  if (merchants.length > 1)
+  if (needsConfirmation) {
     return {
       ...outcome,
       merchants,
-      status: "multiple_matches" as const,
+      status: merchants.length === 1
+        ? ("confirm_merchant" as const)
+        : ("multiple_matches" as const),
       selectionRequired: true,
-      nextStep: withOrders.length
-        ? "The customer has orders at more than one of these stores. Ask which one this return is for, in one short, friendly question listing each of those stores' name and website. Don't pick for them."
-        : "Ask the customer which of these stores they bought from, in one short, friendly question listing each store's name and website. Don't pick for them. Then continue with the store they choose.",
+      question: merchantClarificationQuestion(merchants),
+      nextStep:
+        "Ask the clarification question and wait for the shopper to answer. Only then use the confirmed store's website or shop key. Do not connect a store, look up orders, or quote a return before confirmation.",
     };
+  }
   return {
     ...outcome,
     merchants,
     status: "matched" as const,
     selectionRequired: false,
     nextStep:
-      merchants[0].matchedBy === "similar_name"
-        ? `No store is called exactly that, but ${merchants[0].name} is close. Check with the customer in a few words, like "Did you mean ${merchants[0].name}${merchants[0].domain ? ` (${merchants[0].domain})` : ""}?", before going ahead.`
-        : "Only one store matches, so go ahead with it without asking the customer to confirm. Mention its name naturally, like \"Found it, let's get your return started,\" so they can correct you if it's the wrong store. Then continue with its domain.",
+      "Only one store matches, so go ahead with it without asking the customer to confirm. Mention its name and website so they can correct you. Then continue with its domain.",
   };
+}
+
+
+export function merchantClarificationQuestion(
+  merchants: Array<{ name: string; domain: string | null }>,
+) {
+  const labels = merchants.map(({ name, domain }) =>
+    domain ? `${name} (${domain})` : name,
+  );
+  return labels.length === 1
+    ? `Did you mean ${labels[0]}?`
+    : `Which store did you buy from: ${labels.join("; ")}?`;
 }
