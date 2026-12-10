@@ -28,6 +28,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     db.fundedSandboxProviderPayment.deleteMany({ where: { shop } }),
     db.fundedEntitlement.deleteMany({ where: { shop } }),
     db.privacyRequest.deleteMany({ where: { shop } }),
+    db.personalDataAccess.deleteMany({ where: { shop } }),
     db.webhookReceipt.deleteMany({ where: { shop } }),
     db.storePolicy.deleteMany({ where: { shop } }),
     db.session.deleteMany({ where: { shop } }),

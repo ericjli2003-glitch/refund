@@ -17,7 +17,7 @@ export default function Privacy() {
       <main className={styles.legal}>
         <p className={styles.eyebrow}>Legal</p>
         <h1>Privacy policy</h1>
-        <p className={styles.updated}>Effective September 25, 2026</p>
+        <p className={styles.updated}>Updated December 2026</p>
 
         <p>
           Gooper.io helps Shopify merchants offer customer-confirmed returns
@@ -39,6 +39,11 @@ export default function Privacy() {
           <li>
             A keyed hash of the customer identifier. Gooper.io does not store
             the raw customer identifier in its operational return records.
+          </li>
+          <li>
+            If you connect an assistant, we store the shopping email you choose
+            to verify, encrypted, and a keyed hash for matching it. We use that
+            email to find orders or verify a connection, not for marketing.
           </li>
           <li>
             Technical records needed for security, webhook deduplication,
@@ -85,9 +90,12 @@ export default function Privacy() {
         <h2>Sharing and service providers</h2>
         <p>
           Information is shared with Shopify when needed to operate the app. We
-          may use infrastructure providers to host the app and database. We do
-          not sell personal information or use it for cross-context behavioral
-          advertising.
+          use infrastructure providers to host the app and database and may use
+          Resend to deliver verification emails. If you authorize an AI
+          assistant, Gooper.io shares the order and item details needed for your
+          return with that assistant. The assistant provider processes that
+          information under its own policies. We do not sell personal
+          information or use it for cross-context behavioral advertising.
         </p>
 
         <h2>Retention and deletion</h2>
@@ -112,7 +120,10 @@ export default function Privacy() {
           Customers can contact the Shopify merchant where they placed their
           order to request access, correction, or deletion. The merchant
           controls that order information, and Shopify sends the request to
-          Gooper.io. Merchants can uninstall the app at any time.
+          Gooper.io. If you connected an assistant, you can manage or remove
+          verified emails and disconnect Gooper.io at{" "}
+          <a href="/connect/manage">Manage your Gooper.io connection</a> from the
+          browser that approved it. Merchants can uninstall the app at any time.
         </p>
 
         <h2>Contact us</h2>

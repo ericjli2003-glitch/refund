@@ -6,62 +6,16 @@ import { AGENTS_STARTER_TEMPLATE } from "./agents-starter-template";
 
 import {
   hasGooperParagraph,
-  hasGooperSection,
   policyWithGooperParagraph,
   policyWithoutGooperParagraph,
-  publishAgentsSection,
   publishRefundPolicyParagraph,
   DiscoveryPermissionError,
+  discoveryStatus,
   refundPolicyParagraph,
-  templateWithGooperSection,
-  templateWithoutGooperSection,
 } from "./agent-discovery-publish.server";
 import type { AdminGraphql } from "./shopify-admin.server";
 
 process.env.SHOPIFY_APP_URL = "https://gooper.test";
-
-const SECTION = "## Returns through Gooper.io\n\nUse https://gooper.test/mcp.";
-const MERCHANT = "# Agent Instructions - Snow\n\nHow agents use Snow.\n\n## Shipping\n\nWe ship weekly.\n";
-const GUIDANCE = {
-  automaticReturnWindowDays: null,
-  refundTiming: null,
-  returnInstructions: null,
-  returnPolicyUrl: null,
-};
-
-test("without a template, the starter keeps Shopify's sections and gains the fenced section", () => {
-  const template = templateWithGooperSection(null, SECTION);
-  assert.ok(hasGooperSection(template));
-  assert.match(template, /## Commerce Protocol \(UCP\)/);
-  assert.equal(template.match(/## Returns through/g)?.length, 1);
-  assert.ok(template.includes(SECTION));
-});
-
-test("a merchant's own template gains the section after its introduction, unchanged otherwise", () => {
-  const template = templateWithGooperSection(MERCHANT, SECTION);
-  assert.ok(template.startsWith("# Agent Instructions - Snow\n\nHow agents use Snow.\n\n{% comment %}gooper.io returns: start"));
-  assert.ok(template.includes("## Shipping\n\nWe ship weekly."));
-  // Publishing again refreshes in place rather than adding another copy.
-  const refreshed = templateWithGooperSection(template, "## Returns through Gooper.io\n\nNew text.");
-  assert.equal(refreshed.match(/gooper\.io returns: start/g)?.length, 1);
-  assert.ok(refreshed.includes("New text.") && !refreshed.includes("Use https://gooper.test/mcp."));
-  assert.equal(templateWithGooperSection(refreshed, "## Returns through Gooper.io\n\nNew text."), refreshed);
-});
-
-test("a hand-pasted Returns section is replaced, not duplicated", () => {
-  const pasted = "# Store\n\nIntro.\n\n## Returns through Refund\n\nOld links.\n\n## Shipping\n\nWeekly.\n";
-  const template = templateWithGooperSection(pasted, SECTION);
-  assert.ok(!template.includes("Old links."));
-  assert.equal(template.match(/## Returns through/g)?.length, 1);
-  assert.ok(template.includes("## Shipping\n\nWeekly."));
-});
-
-test("removing the section restores the merchant's text, and an all-Gooper.io template empties", () => {
-  const template = templateWithGooperSection(MERCHANT, SECTION);
-  assert.equal(templateWithoutGooperSection(template), MERCHANT);
-  const onlyGooper = templateWithGooperSection("# T", SECTION).replace("# T", "");
-  assert.equal(templateWithoutGooperSection(onlyGooper), null);
-});
 
 test("the refund policy paragraph goes first, refreshes in place and comes out cleanly", () => {
   const original = "<p>Returns accepted within 30 days.</p>";
@@ -87,42 +41,28 @@ function fakeAdmin(responses: Array<unknown>, calls: Array<{ query: string; vari
   };
 }
 
-test("publishing writes the live theme's agents.md once and skips an unchanged file", async () => {
-  const calls: Array<{ query: string; variables?: Record<string, unknown> }> = [];
-  const theme = (content: string | null) => ({
-    data: {
-      themes: {
-        nodes: [
-          {
-            id: "gid://shopify/OnlineStoreTheme/1",
-            name: "Dawn",
-            files: { nodes: content === null ? [] : [{ filename: "templates/agents.md.liquid", body: { __typename: "OnlineStoreThemeFileBodyText", content } }] },
-          },
-        ],
-      },
-    },
+test("a historical theme grant never causes a theme read/write while loading the dashboard", async () => {
+  const calls: Array<{ query: string }> = [];
+  const admin = fakeAdmin([
+    { data: { currentAppInstallation: { accessScopes: [{ handle: "write_themes" }, { handle: "write_legal_policies" }] } } },
+    { data: { shop: { shopPolicies: [{ type: "REFUND_POLICY", body: "<p>Original policy.</p>" }] } } },
+  ], calls);
+  assert.deepEqual(await discoveryStatus(admin), {
+    policy: { permission: true, exists: true, published: false, error: null },
   });
-  const admin = fakeAdmin(
-    [theme(MERCHANT), { data: { themeFilesUpsert: { upsertedThemeFiles: [{ filename: "templates/agents.md.liquid" }], userErrors: [] } } }],
-    calls,
-  );
-  assert.deepEqual(await publishAgentsSection(admin, "snow.myshopify.com", GUIDANCE), { themeName: "Dawn" });
-  const written = (calls[1].variables!.files as Array<{ body: { value: string } }>)[0].body.value;
-  assert.ok(hasGooperSection(written));
-  assert.match(written, /Store to pass as `store`: snow\.myshopify\.com/);
-
-  const again: typeof calls = [];
-  await publishAgentsSection(fakeAdmin([theme(written)], again), "snow.myshopify.com", GUIDANCE);
-  assert.equal(again.length, 1);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].query, /currentAppInstallation/);
+  assert.match(calls[1].query, /shopPolicies/);
+  assert.ok(calls.every(({ query }) => !/themes|themeFiles/.test(query)));
 });
 
-test("a missing theme permission or exemption becomes a clear message", async () => {
+test("a missing refund policy permission becomes a clear message", async () => {
   const admin = fakeAdmin(
-    [{ errors: [{ message: "Access denied for themes field. Required access: `read_themes` access scope." }] }],
+    [{ errors: [{ message: "Access denied. Required access: write_legal_policies" }] }],
     [],
   );
-  await assert.rejects(publishAgentsSection(admin, "snow.myshopify.com", GUIDANCE), (error) =>
-    error instanceof DiscoveryPermissionError && /Copy Returns section/.test(error.message),
+  await assert.rejects(publishRefundPolicyParagraph(admin, "snow.myshopify.com"), (error) =>
+    error instanceof DiscoveryPermissionError && /permission to edit store policies/.test(error.message),
   );
 });
 
@@ -133,9 +73,13 @@ test("a store without a refund policy is asked to write one rather than given Go
   assert.equal(calls.length, 1);
 });
 
-test("the CLI starter template and the one Gooper.io publishes are the same text", () => {
-  assert.equal(
-    readFileSync("storefront/templates/agents.md.liquid", "utf8"),
-    AGENTS_STARTER_TEMPLATE,
-  );
+test("the review config and embedded dashboard offer no direct theme publishing", () => {
+  const config = readFileSync("shopify.app.toml", "utf8");
+  const route = readFileSync("app/routes/app._index.tsx", "utf8");
+  const service = readFileSync("app/services/agent-discovery-publish.server.ts", "utf8");
+  assert.doesNotMatch(config + route + service, /write_themes|themeFilesUpsert|themeFilesDelete|refreshAgentsSection/);
+  assert.match(route, /discoveryIntent === "publishAgents" \|\| discoveryIntent === "removeAgents"[\s\S]*?throw new Response/);
+  assert.match(route, /default path on your storefront is \/apps\/refund\/agents\.md/);
+  assert.match(route, /activateAppId=/);
+  assert.equal(readFileSync("storefront/templates/agents.md.liquid", "utf8"), AGENTS_STARTER_TEMPLATE);
 });

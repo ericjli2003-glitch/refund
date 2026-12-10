@@ -65,6 +65,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       prisma.connectionEmail.deleteMany({
         where: { emailHash: customerSubjectHash },
       }),
+      prisma.consentEmailCheck.deleteMany({
+        where: { emailHash: customerSubjectHash },
+      }),
       prisma.customerReturnSession.deleteMany({
         where: { shop, customerSubjectHash },
       }),
@@ -78,7 +81,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // longer point at a person.
       prisma.personalDataAccess.updateMany({
         where: { shop, customerSubjectHash },
-        data: { customerSubjectHash: null },
+        data: { customerSubjectHash: null, resource: null },
       }),
     ]);
   }
@@ -153,13 +156,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         connection: { select: { clientId: true, scopes: true } },
       },
     });
-    // Only whether and when the address was confirmed, and whether that
-    // happened in a chat about this store; never other stores' names.
+    // Report only confirmations that happened about the requesting store.
     const confirmedEmails = await prisma.connectionEmail.findMany({
-      where: { emailHash: customerSubjectHash },
+      where: { emailHash: customerSubjectHash, sourceShop: shop },
       select: {
-        source: true,
-        sourceShop: true,
         confirmedAt: true,
         connection: { select: { clientId: true } },
       },
@@ -192,12 +192,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       assistantConfirmedEmails: confirmedEmails.map((entry) => ({
         clientId: entry.connection.clientId,
         confirmedAt: entry.confirmedAt.toISOString(),
-        confirmedIn:
-          entry.source === "ONBOARDING"
-            ? "assistant connection setup"
-            : entry.sourceShop === shop
-              ? "chat about this store"
-              : "chat about another store",
+        confirmedIn: "chat about this store",
       })),
     };
     await prisma.privacyRequest.upsert({
@@ -231,6 +226,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       prisma.fundedSandboxProviderPayment.deleteMany({ where: { shop } }),
       prisma.fundedEntitlement.deleteMany({ where: { shop } }),
       prisma.privacyRequest.deleteMany({ where: { shop } }),
+      prisma.personalDataAccess.deleteMany({ where: { shop } }),
       prisma.webhookReceipt.deleteMany({ where: { shop } }),
       prisma.storePolicy.deleteMany({ where: { shop } }),
       prisma.session.deleteMany({ where: { shop } }),
