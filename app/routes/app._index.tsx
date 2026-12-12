@@ -19,7 +19,6 @@ import {
   fundedReturnProgress,
 } from "../funded-return-display";
 import { describeRefundProgress } from "../refund-status";
-import { authenticate } from "../shopify.server";
 import type { loader as appLoader } from "./app";
 import {
   fundedSandboxEnabled,
@@ -75,6 +74,7 @@ type OrdersQueryResponse = {
 };
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const { authenticate } = await import("../shopify.server");
   const { admin, session } = await authenticate.admin(request);
   const merchant = await provisionMerchant(session.shop, admin);
   const url = new URL(request.url);
@@ -218,6 +218,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const { authenticate } = await import("../shopify.server");
   const { admin, session, redirect } = await authenticate.admin(request);
   const formData = await request.formData();
   if (
@@ -1689,6 +1690,40 @@ export default function RefundDashboard() {
                   : "Activate in theme editor"}
               </s-button>
             </s-box>
+            <Explainer summary="Test a storefront return without issuing a refund">
+              <ol aria-label="Storefront return test steps">
+                <li>
+                  Use your own Shopify development store. In Settings → Customer
+                  accounts, select Customer accounts (not legacy accounts).
+                  Use an inbox you control for this test.
+                </li>
+                <li>
+                  Place a test order through the storefront using Shopify’s
+                  Bogus Gateway or Shopify Payments test mode. Use that same
+                  email at checkout. In Orders, fulfill a return-eligible item.
+                  Do not use a real payment or a customer’s order.
+                </li>
+                <li>
+                  In Online Store → Themes, edit an unpublished theme. Under
+                  App embeds, enable AI return assistance, select Show the
+                  return button, and save. Do not publish the theme.
+                </li>
+                <li>
+                  Open the draft theme’s storefront preview outside the editor
+                  in a fresh private window. Choose Start a return, then
+                  Continue to my return. If prompted, choose Continue to verify
+                  my purchase. Sign in with the checkout email and enter the
+                  one-time code Shopify sends to that inbox on Shopify’s sign-in
+                  page.
+                </li>
+                <li>
+                  Open View purchases or continue here, find your test order,
+                  and choose Get refund quote for the fulfilled item. Check the
+                  item, amount, currency, and refund method. Stop at the quote;
+                  do not select Confirm return and refund.
+                </li>
+              </ol>
+            </Explainer>
             {storefrontActive && (
               <s-badge tone="success">Active on your published theme</s-badge>
             )}
