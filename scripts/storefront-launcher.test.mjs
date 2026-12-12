@@ -35,6 +35,7 @@ function load(initialRoot) {
     const dialog = new Element("[data-refund-dialog]", root);
     const close = new Element("[data-refund-close]", dialog);
     const link = new Element(".refund-site-tools__account-link", dialog);
+    const manual = new Element("a", dialog);
     dialog.open = false;
     if (supportsDialog) dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => {
@@ -48,7 +49,7 @@ function load(initialRoot) {
     root.dataset = { portalUrl };
     const elements = [launcher, dialog, close, link];
     root.querySelector = (selector) => elements.find((element) => element.matches(selector)) ?? null;
-    return { root, launcher, dialog, close, link };
+    return { root, launcher, dialog, close, link, manual };
   }
 
   const first = initialRoot ? makeBlock() : undefined;
@@ -135,4 +136,15 @@ test("without modal support the launcher leaves the fallback link actionable", (
   assert.equal(click(current.launcher), false);
   assert.equal(current.dialog.open, false);
   assert.equal(current.launcher.getAttribute("href"), fallback);
+});
+
+test("the existing dialog offers store review without starting intake or forwarding hints", () => {
+  assert.equal(block.match(/Offer store review before checking orders/g)?.length, 2);
+  const dialog = block.match(/<dialog\b[\s\S]*?<\/dialog>/)?.[0];
+  assert.ok(dialog);
+  assert.match(dialog, /<a href="{{ refund_app_origin \| escape }}\/manual-return\/{{ refund_merchant }}" rel="noreferrer">\s*{{ 'refund_site_tools.manual_review' \| t }}/);
+  const { first, click } = load(true);
+  click(first.launcher);
+  assert.equal(first.dialog.open, true);
+  assert.equal(click(first.manual), false);
 });

@@ -25,6 +25,11 @@ test("the MCP server advertises a guarded discovery, quote, confirm flow", async
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
+  const instructions = client.getInstructions() ?? "";
+  assert.match(instructions, /Before looking up orders or quoting, offer a choice/);
+  assert.match(instructions, /opt out at any point, stop using return tools/);
+  assert.match(instructions, /support contact in their order confirmation/);
+
   // Assistants show this name beside the connector. It names Gooper.io, not
   // Shopify, so the tool isn't mistaken for one of Shopify's own.
   assert.equal(client.getServerVersion()?.name, "Gooper.io returns");

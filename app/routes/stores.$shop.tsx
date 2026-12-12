@@ -124,6 +124,12 @@ function ShopifyMerchantReturns({
           . Shopify store name: {merchant.name}.
         </p>
         <p>
+          Prefer a person?{" "}
+          <a href={`/manual-return/${merchant.shop}`} rel="noreferrer">
+            Ask the store directly instead of using automated review
+          </a>.
+        </p>
+        <p>
           <a className="refund-site-tools__account-link" href={continueUrl}>
             Start a return
           </a>

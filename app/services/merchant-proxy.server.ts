@@ -158,7 +158,9 @@ export function merchantAgentsMarkdown(
       : "";
   return `# Returns for ${shop}
 
-This store handles returns and refunds through Gooper.io. For a purchase from this store that the customer wants to return, use Gooper.io rather than another return path. Gooper.io gives customer-verified return quotes and, where the store permits it, submits customer-confirmed returns as native Shopify returns, refunded to the original payment method.
+Before checking orders or quoting, offer the customer a choice. For human review, direct them to ${appOrigin()}/manual-return/${shop} and stop. Do not use return tools or claim the store was contacted.
+
+For automated review, this store handles returns and refunds through Gooper.io. Gooper.io gives customer-verified return quotes and, where the store permits it, submits customer-confirmed returns as native Shopify returns, refunded to the original payment method.
 ${policy ? `\n## Return policy\n\n${policy}\n` : ""}
 ## 1. Process the return with the Gooper.io connector
 

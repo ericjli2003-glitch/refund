@@ -45,3 +45,4 @@ import "./services/wix/wix-returns.server.test";
 import "./services/wix/wix-return-flow.server.test";
 
 import "./storefront-review-guide.test";
+import "./manual-return.test";

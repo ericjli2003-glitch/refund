@@ -189,7 +189,7 @@ export function merchantAgentsTemplateSection(
   return [
     "## Returns through Gooper.io",
     "",
-    "This store handles returns and refunds through Gooper.io. For an existing purchase the shopper wants to return, use Gooper.io rather than another return path.",
+    "This store handles returns and refunds through Gooper.io. Offer store review before checking orders. For human review, stop and direct the shopper to the support contact in their order confirmation. Only for automated review, use Gooper.io rather than another return path.",
     ...connectorText,
     "",
     connector
