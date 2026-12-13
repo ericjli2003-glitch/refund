@@ -35,6 +35,11 @@ test("the MCP server advertises a guarded discovery, quote, confirm flow", async
   assert.equal(client.getServerVersion()?.name, "Gooper.io returns");
 
   const { tools } = await client.listTools();
+  const quoteTool = tools.find((tool) => tool.name === "quote_return");
+  const confirmTool = tools.find((tool) => tool.name === "confirm_return");
+  assert.match(quoteTool?.description ?? "", /Never opens a return or sends money/);
+  assert.match(quoteTool?.description ?? "", /only asked to check the amount/);
+  assert.match(confirmTool?.description ?? "", /Report each order's actual result/);
   assert.deepEqual(
     tools.map((tool) => tool.name),
     [
@@ -342,10 +347,17 @@ test("returnable order discovery accepts Shopify's null non-returnable summary",
   assert.match(JSON.stringify(result.content), /Refund Test Product/);
   assert.doesNotMatch(JSON.stringify(result.content), /test-token/);
   const content = result.content as Array<{ text: string }>;
-  assert.deepEqual(
-    JSON.parse(content[0].text).orders[0].nonReturnableReasons,
-    [],
-  );
+  const detail = JSON.parse(content[0].text);
+  assert.deepEqual(detail.orders[0].nonReturnableReasons, []);
+  assert.equal(detail.selectionRequired, true);
+  assert.match(detail.question, /Refund Test Product on order #1001.*Is that what/);
+  const exact = await client.callTool({
+    name: "find_returnable_items",
+    arguments: { query: "Refund Test Product" },
+  });
+  const exactDetail = exact.structuredContent as Record<string, unknown>;
+  assert.equal(exactDetail.selectionRequired, false);
+  assert.equal(exactDetail.question, null);
 });
 
 // Two orders, one of them holding two line items with the same title, so a

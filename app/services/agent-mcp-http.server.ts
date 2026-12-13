@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   AgentAccessError,
+  AgentSubmitUnavailableError,
   agentChallenge,
   agentScopes,
   type AgentScope,
@@ -43,7 +44,7 @@ export type AgentMcpEndpoint = {
   note: string;
   scopesByTool: Record<string, AgentScope>;
   authorize: (authorization: string | null, scope?: AgentScope) => Promise<unknown>;
-  createServer: (authorization: string | null) => McpServer;
+  createServer: (authorization: string | null) => McpServer | Promise<McpServer>;
 };
 
 // Every request needs a Gooper.io access token, and a tool call is also checked
@@ -83,6 +84,13 @@ export async function handleAgentMcp(
       )
         await config.authorize(authorization, config.scopesByTool[call.params.name]);
     } catch (error) {
+      if (error instanceof AgentSubmitUnavailableError)
+        return privateResponse(Response.json({
+          error: "submission_unavailable",
+          message: error.message,
+          returnSubmitted: false,
+          refundSubmitted: false,
+        }, { status: 403 }));
       if (!(error instanceof AgentAccessError)) throw error;
       return privateResponse(
         Response.json(
@@ -109,7 +117,7 @@ export async function handleAgentMcp(
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    server = config.createServer(authorization);
+    server = await config.createServer(authorization);
     await server.connect(transport);
     return privateResponse(
       await transport.handleRequest(request, { parsedBody }),

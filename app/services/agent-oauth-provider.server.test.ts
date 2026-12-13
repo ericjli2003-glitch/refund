@@ -34,6 +34,7 @@ test("ChatGPT registration accepts authorization code plus rotating refresh toke
   assert.deepEqual(client.response_types, ["code"]);
   assert.equal(client.token_endpoint_auth_method, "none");
   assert.equal(client.client_secret, undefined);
+  assert.equal(client.scope, "returns:read returns:quote");
   assert.equal(create.mock.callCount(), 1);
 });
 
@@ -53,6 +54,7 @@ test("Muse registers through Meta's one hosted callback", async (t) => {
     redirect_uris: [muse],
   });
   assert.equal(client.client_name, "Muse");
+  assert.equal(client.scope, valid.scope);
   assert.deepEqual(client.redirect_uris, [muse]);
   for (const value of [
     "https://agent.meta.ai/api/hatch/oauth/callback?next=evil",

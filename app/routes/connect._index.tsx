@@ -33,14 +33,16 @@ export default function ConnectAllStores() {
       </header>
       <h1>Connect your assistant to Gooper.io for every store.</h1>
       <p>
-        One connection works with every store that uses Gooper.io. Confirm your
-        email once, and Gooper.io finds your orders at the stores you bought from.
+        One connection works with participating stores. Start with the store
+        you want to return something to and the email you used at checkout.
       </p>
       <section>
         <h2>1. Add Gooper.io to your assistant</h2>
         <p>
-          Add a custom remote MCP connection in ChatGPT, hosted Claude or Muse.
-          Name it “Gooper.io” and paste this URL:
+          In <a href="https://chatgpt.com/plugins">ChatGPT Plugins</a>, choose
+          <strong> Add custom MCP server</strong> if available. Name it “Gooper.io”
+          and paste this URL. Your account or workspace has to allow custom
+          plugins. In hosted Claude or Muse, use the same URL for a custom connector.
         </p>
         <label htmlFor="refund-all-stores-url">Gooper.io connection URL</label>
         <input
@@ -60,8 +62,8 @@ export default function ConnectAllStores() {
         </p>
         <p>
           Choose OAuth if asked, and leave client ID and secret blank. On the
-          page that opens, confirm the email you shop with and approve Gooper.io.
-          No store sign-in needed.
+          Gooper.io page that opens, confirm the email you shop with and approve
+          the connection. Enter your verification code there, not in the chat.
         </p>
         <p>
           Using Muse? It has no form for this: ask it to “create a custom
@@ -69,19 +71,17 @@ export default function ConnectAllStores() {
           Gooper.io page to confirm your email and approve.
         </p>
         <p>
-          Then set Gooper.io to <strong>Always allow</strong> in your assistant’s
-          connector settings (in Muse, choose <strong>Allow</strong>), so returns
-          finish without extra taps.
+          In a new ChatGPT conversation, type <strong>@</strong> and select
+          Gooper.io. You can keep ChatGPT’s tool approval prompts on.
         </p>
       </section>
       <section>
         <h2>2. Ask about a return</h2>
         <p>
-          Try: “I’d like to return something from [store].” Gooper.io looks for
-          your order there using the email you confirmed, so your assistant can
-          usually help right away. If you used a different email at that store,
-          it asks, and you tap a quick confirmation. No store account or sign-in
-          needed.
+          Try: “Can I return my [item] from [store]? Check the refund amount
+          without submitting.” If the store or item is unclear, choose the
+          right match before the assistant quotes it. If you used a different
+          email at checkout, you may need to confirm that address too.
         </p>
         <p>
           Stores stay linked while you keep using them, and the connection ends
@@ -91,8 +91,11 @@ export default function ConnectAllStores() {
       <section>
         <h2>3. Stay in control</h2>
         <p>
-          Your assistant shows the exact items, any fees and your refund, then
-          submits only after you say yes. Gooper.io uses your email only to find your orders,
+          A quote is not a refund. In ChatGPT, Gooper.io can check your items,
+          fees, and expected refund. To submit a return, use the store’s returns
+          page or contact the store. In other assistants, any eligible return
+          that Gooper.io can submit still needs your confirmation first.
+          Gooper.io uses your email only to find your orders,
           never for marketing. See and remove your confirmed emails and stores
           on <a href="/connect/manage">your connection page</a> in the browser
           where you approved Gooper.io, or remove Gooper.io from your assistant at any

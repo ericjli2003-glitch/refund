@@ -1,9 +1,9 @@
 import * as z from "zod/v4";
 
 import type { ReturnableOrder } from "./automatic-return.server";
-import { normalizeStoreKey, publicWebsite } from "./store-platform.server";
-import { resolveMerchant } from "./merchant-directory.server";
-import { searchPublishedMerchants } from "./merchant-lookup.server";
+import { normalizeStoreKey } from "./store-platform.server";
+import { merchantHost, normalizeMerchantName, resolveMerchant } from "./merchant-directory.server";
+import { findStore, merchantClarificationQuestion } from "./merchant-lookup.server";
 import type { OrderSelection } from "./return-quote.server";
 
 // Assistants show the customer the arguments of any tool they approve, so the
@@ -82,6 +82,28 @@ const describe = (entries: Candidate[]) => {
     .join(", ");
 };
 
+export function exactConversationMerchant(input: string, name: string) {
+  try {
+    normalizeStoreKey(input);
+    return true;
+  } catch { /* Try a website or verified business name. */ }
+  try {
+    merchantHost(input);
+    return true;
+  } catch {
+    return normalizeMerchantName(input) === normalizeMerchantName(name);
+  }
+}
+
+export class MerchantUnresolved extends Error {}
+
+export class MerchantSelectionRequired extends Error {
+  constructor(public detail: Record<string, unknown>, question: string) {
+    super(question);
+    this.name = "MerchantSelectionRequired";
+  }
+}
+
 // The store's name, website or store key, as one store's key.
 // A name that matches no store, or more than one, stops the request rather
 // than picking a store the customer never named.
@@ -94,19 +116,22 @@ export async function resolveStore(value: string) {
     /* A store's name or website, not its myshopify.com domain. */
   }
   const store = await resolveMerchant(named);
-  if (store) return store.shop;
-  const similar = await searchPublishedMerchants(named, 5);
-  if (similar.length > 1)
-    throw new Error(
-      `More than one store matches "${named}": ${similar
-        .map((entry) => {
-          const website = publicWebsite(entry.primaryDomain);
-          return website ? `${entry.name} (${website})` : entry.name;
-        })
-        .join(", ")}. Ask the customer which one they bought from, then use that store's website.`,
-    );
-  throw new Error(
-    `No store called "${named}" uses Gooper.io. Use find_store to search for the store the customer bought from.`,
+  if (store && exactConversationMerchant(named, store.name)) return store.shop;
+  const candidates = await findStore(named, { recordFailure: false });
+  if (candidates.merchants.length) {
+    const question = "question" in candidates
+      ? candidates.question
+      : merchantClarificationQuestion(candidates.merchants);
+    throw new MerchantSelectionRequired({
+      ...candidates,
+      status: candidates.merchants.length === 1 ? "confirm_merchant" : "multiple_matches",
+      selectionRequired: true,
+      question,
+      nextStep: "Ask this question and wait for an answer before using the confirmed store. No orders were looked up.",
+    }, question);
+  }
+  throw new MerchantUnresolved(
+    "The store couldn't be identified. Use find_store by business name or ask for the website on the receipt.",
   );
 }
 
@@ -157,4 +182,41 @@ export function resolveReturning(
     orderId,
     items: [...items].map(([lineItemId, quantity]) => ({ lineItemId, quantity })),
   }));
+}
+
+
+// Shopper-facing selection only. This never authorizes or submits a return.
+export function purchaseFollowUp(
+  orders: Array<{ orderName: string; processedAt: string; items: Array<{ title: string }> }>,
+  query?: string,
+) {
+  const items = orders.flatMap((order) => order.items.map(({ title }) => ({
+    title, orderName: order.orderName, processedAt: order.processedAt,
+  })));
+  const normalized = normalizeMerchantName(query ?? "");
+  const exact = Boolean(normalized) && items.length === 1 &&
+    normalizeMerchantName(items[0].title) === normalized;
+  if (!items.length) return {
+    selectionRequired: false,
+    question: normalized
+      ? "I couldn't find a returnable item matching that. What item did you want to return?"
+      : null,
+    nextStep: "Do not quote or submit a return without a matching eligible purchase.",
+  };
+  if (exact) return {
+    selectionRequired: false,
+    question: null,
+    nextStep: "The shopper named this exact item. Continue to a quote, not submission.",
+  };
+  if (items.length === 1) return {
+    selectionRequired: true,
+    question: `I found ${items[0].title} on order ${items[0].orderName}. Is that what you wanted to return?`,
+    nextStep: "Ask the question and wait before preparing a quote.",
+  };
+  const choices = items.slice(0, 5).map(({ title, orderName }) => `${title} (order ${orderName})`);
+  return {
+    selectionRequired: true,
+    question: `I found ${choices.join("; ")}${items.length > choices.length ? " and other eligible items" : ""}. Which would you like to return?`,
+    nextStep: "Ask which purchase or purchases they meant. Mention order numbers when helpful; do not guess or quote before the shopper chooses.",
+  };
 }
