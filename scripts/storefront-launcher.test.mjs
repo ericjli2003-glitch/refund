@@ -8,6 +8,12 @@ const asset = readFileSync(new URL("../extensions/refund-site-tools/assets/refun
 const block = readFileSync(new URL("../extensions/refund-site-tools/blocks/refund-site-tools.liquid", import.meta.url), "utf8");
 const fallback = "https://gooper.io/start-return?merchant=review.myshopify.com";
 
+test("the Liquid block loads the tested asset within Shopify's byte limit", () => {
+  const schema = JSON.parse(block.match(/{% schema %}([\s\S]*?){% endschema %}/)[1]);
+  assert.equal(schema.javascript, "refund-site-tools.js");
+  assert.ok(Buffer.byteLength(asset) <= 10_000);
+});
+
 function load(initialRoot, {
   blockOptions = {},
   shopOrigin = "https://review.myshopify.com/",

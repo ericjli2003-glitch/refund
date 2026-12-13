@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { transformSync } from "esbuild";
 
 export function storefrontConfig(source) {
   // application_url is a top-level Shopify TOML setting. Restrict this reader to
@@ -35,6 +36,23 @@ export function storefrontConfig(source) {
   return `{% comment %}Generated from the selected Shopify app configuration. Run npm run storefront:configure; do not edit.{% endcomment %}\n{{- '${url.origin}' -}}\n`;
 }
 
+// Shopify checks uncompressed bytes, including the generated banner.
+export function storefrontScript(source) {
+  const { code } = transformSync(source, {
+    banner: "// Generated from storefront/refund-site-tools.js by npm run storefront:configure",
+    // Retain the two intentional empty-catch explanations in the built file.
+    legalComments: "inline",
+    minifyWhitespace: true,
+    minifyIdentifiers: true,
+  });
+  const bytes = Buffer.byteLength(code);
+  if (bytes > 10_000)
+    throw new Error(
+      `Storefront JavaScript exceeds Shopify's 10000 B limit (${bytes} B).`,
+    );
+  return code;
+}
+
 export async function configureStorefront(
   configPath = "shopify.app.toml",
   check = false,
@@ -42,13 +60,22 @@ export async function configureStorefront(
   const output =
     "extensions/refund-site-tools/snippets/refund-app-origin.liquid";
   const expected = storefrontConfig(await readFile(configPath, "utf8"));
+  const asset = "extensions/refund-site-tools/assets/refund-site-tools.js";
+  const script = storefrontScript(
+    await readFile("storefront/refund-site-tools.js", "utf8"),
+  );
   if (check) {
+    if ((await readFile(asset, "utf8")) !== script)
+      throw new Error(
+        "Storefront JavaScript is stale. Run npm run storefront:configure.",
+      );
     if ((await readFile(output, "utf8")) !== expected)
       throw new Error(
         "Storefront URLs do not match this Shopify app configuration. Run npm run storefront:configure.",
       );
   } else {
     await writeFile(output, expected);
+    await writeFile(asset, script);
   }
 }
 
