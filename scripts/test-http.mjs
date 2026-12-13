@@ -44,6 +44,24 @@ try {
     await setTimeout(250);
   }
   assert.equal(health?.status, 200, output);
+  // Exercise Shopify's real SDK routes without following any redirects off-box.
+  const login = await fetch(`http://127.0.0.1:3037/auth/login?shop=${shop}`, {
+    redirect: "manual",
+  });
+  assert.equal(login.status, 302);
+  const install = new URL(login.headers.get("Location"));
+  assert.equal(install.origin, "https://admin.shopify.com");
+  assert.equal(install.pathname, `/store/${shop.split(".")[0]}/oauth/install`);
+  assert.equal(install.searchParams.get("client_id"), process.env.SHOPIFY_API_KEY);
+  const fallback = await fetch("http://127.0.0.1:3037/auth/login?shop=example.test", {
+    redirect: "manual",
+  });
+  assert.equal(fallback.status, 200);
+  const fallbackHtml = await fallback.text();
+  assert.match(fallbackHtml, /Open the Shopify App Store/);
+  assert.ok(fallbackHtml.includes("https://cdn.shopify.com/shopifycloud/polaris-1.js"));
+  assert.doesNotMatch(fallbackHtml, /app-bridge\.js|<form/);
+
   await prisma.session.create({
     data: {
       id: `offline_${shop}`,
@@ -53,6 +71,30 @@ try {
       accessToken: "private-smoke-token-never-sent",
     },
   });
+  // A signed, synthetic delivery exercises webhook authentication and the
+  // upgraded Prisma session adapter. No Admin API calls or live store required.
+  const scopeBody = JSON.stringify({ current: ["read_orders", "read_returns"] });
+  const scopeUpdate = await fetch("http://127.0.0.1:3037/webhooks/app/scopes_update", {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Shopify-Topic": "app/scopes_update",
+      "X-Shopify-Shop-Domain": shop,
+      "X-Shopify-API-Version": "2026-07",
+      "X-Shopify-Webhook-Id": randomUUID(),
+      "X-Shopify-Hmac-Sha256": createHmac("sha256", process.env.SHOPIFY_API_SECRET)
+        .update(scopeBody)
+        .digest("base64"),
+    },
+    body: scopeBody,
+  });
+  assert.equal(scopeUpdate.status, 200);
+  const updated = await prisma.session.findUniqueOrThrow({
+    where: { id: `offline_${shop}` },
+    select: { scope: true },
+  });
+  assert.equal(updated.scope, "read_orders,read_returns");
   await prisma.merchantDirectory.create({
     data: {
       shop,
