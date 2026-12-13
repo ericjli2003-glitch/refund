@@ -135,6 +135,18 @@ export function appOrigin() {
   return url.origin;
 }
 
+// The pending customer cookie belongs to the same origin as Shopify's
+// registered callback. Move a login started on a service alias to that origin
+// before creating any pending session or sending the browser to Shopify.
+export function canonicalCustomerLoginURL(requestUrl: string): string | null {
+  const incoming = new URL(requestUrl);
+  const origin = appOrigin();
+  if (incoming.origin === origin) return null;
+  const target = new URL("/customer/login", origin);
+  target.search = incoming.search;
+  return target.href;
+}
+
 export function verifyPortalPost(request: Request, csrfToken: string) {
   if (
     request.method !== "POST" ||

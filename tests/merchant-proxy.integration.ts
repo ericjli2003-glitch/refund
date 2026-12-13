@@ -446,7 +446,9 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       assert.match(response.headers.get("Content-Type")!, /text\/markdown/);
       const markdown = await response.text();
       assert.ok(markdown.includes(`https://${shop}${proxyPath}/mcp`));
-      assert.ok(markdown.includes("handles returns and refunds through Gooper.io"));
+      assert.ok(markdown.includes(`https://refund.test/manual-return/${shop}`));
+      assert.match(markdown, /Stop before looking up purchases or quoting/);
+      assert.match(markdown, /ChatGPT offers quotes only/);
       assert.ok(markdown.includes("MCP endpoint (streamable HTTP, OAuth): https://refund.test/mcp"));
       assert.ok(markdown.includes(`Store to pass as \`store\`: ${shop}`));
       assert.ok(markdown.includes("Without the connector: browser entry"));
@@ -665,6 +667,13 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         "continuation",
         new URL(continuationUrl).searchParams.get("continuation")!,
       );
+      const alias = new URL(`${login.pathname}${login.search}`, "https://preview.refund.test");
+      const aliasResult = await startCustomerLogin(new Request(alias));
+      assert.equal(aliasResult.status, 302);
+      assert.equal(aliasResult.headers.get("Location"), login.href);
+      assert.equal(aliasResult.headers.get("Set-Cookie"), null);
+      assert.equal(await prisma.customerReturnSession.count({ where: { shop } }), 0);
+
       const pending = await startCustomerLogin(new Request(login));
       const authUrl = new URL(pending.headers.get("Location")!);
       nonce = authUrl.searchParams.get("nonce")!;

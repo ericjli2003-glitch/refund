@@ -437,6 +437,12 @@ export default function CustomerReturns() {
         confirm the items and refund amount.
       </p>
       <p>
+        Prefer a person?{" "}
+        <a href={`/manual-return/${initial.shop}`} rel="noreferrer">
+          Ask the store directly instead of using automated review
+        </a>.
+      </p>
+      <p>
         Prefer a connected assistant?{" "}
         <a href="/connect">Connect ChatGPT or Claude to Gooper.io</a>.
       </p>
