@@ -84,7 +84,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const policyOpen = url.searchParams.get("policy_open") === "1";
   const fundedSandbox = fundedSandboxEnabled();
   const gooperPreview =
-    !showArchived && url.searchParams.get("gooper_preview") === "1";
+    fundedSandbox && !showArchived && url.searchParams.get("gooper_preview") === "1";
 
   const response = await admin.graphql(
     `#graphql
@@ -168,8 +168,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     retried: url.searchParams.get("retried") === "true",
     received: url.searchParams.get("received") === "true",
     removed: url.searchParams.get("removed") === "true",
-    gooperReceived: url.searchParams.get("gooperReceived") === "true",
-    gooperCompleted: url.searchParams.get("gooperCompleted") === "true",
+    gooperReceived: fundedSandbox && url.searchParams.get("gooperReceived") === "true",
+    gooperCompleted: fundedSandbox && url.searchParams.get("gooperCompleted") === "true",
     archivedOne: url.searchParams.get("archived_one") === "true",
     restored: url.searchParams.get("restored") === "true",
     listingSaved: url.searchParams.get("listingSaved") === "true",
@@ -891,8 +891,7 @@ export default function RefundDashboard() {
                   Funded returns sandbox
                 </s-button>
               )}
-              {/* Present for the merchant, absent from listing screenshots. */}
-              {!appStoreShot && !gooperPreview && (
+              {fundedSandbox && !appStoreShot && !showArchived && !gooperPreview && (
                 <s-button href="/app?gooper_preview=1" icon="view">
                   Preview funded returns
                 </s-button>

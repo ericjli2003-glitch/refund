@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mock } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createStaticHandler, createStaticRouter, StaticRouterProvider } from "react-router";
 import prisma from "../app/db.server";
 import {
   fundedReturnsAction,
@@ -165,10 +169,52 @@ try {
     2,
     "Exactly one provider payment per intent",
   );
+  // Exercise the actual dashboard loader and rendered controls, not just the
+  // sandbox API. A production merchant must never see a simulated payout.
+  const { authenticate } = await import("../app/shopify.server");
+  const { default: Component, loader } = await import("../app/routes/app._index");
+  const auth = mock.method(authenticate, "admin", async () => ({
+    session: { shop },
+    admin: {
+      graphql: async () => Response.json({ data: {
+        shop: { myshopifyDomain: shop, name: "Example", currencyCode: "CAD", primaryDomain: { host: shop } },
+        locations: { nodes: [] }, currentAppInstallation: { accessScopes: [] },
+      } }),
+    },
+  }));
+  await prisma.agentReturn.create({
+    data: {
+      shop, orderId: "example-order", status: "NOT_SUBMITTED",
+      idempotencyKey: randomUUID(), requestedLineItems: [], customerSubjectHash: "fixture",
+    },
+  });
+  const render = async (query = "") => {
+    const handler = createStaticHandler([{ path: "/app", Component, loader }]);
+    const context = await handler.query(new Request(`https://app.example.test/app${query}`));
+    assert.ok(!(context instanceof Response));
+    assert.equal(context.errors, null);
+    const router = createStaticRouter(handler.dataRoutes, context);
+    return renderToStaticMarkup(createElement(StaticRouterProvider, { router, context, hydrate: false }));
+  };
+  try {
+    assert.match(await render("?gooper_preview=1"), /Refund paid by Gooper/);
+    process.env.NODE_ENV = "production"; // Deliberately leave the sandbox flag on.
+    for (const query of ["", "?gooper_preview=1&gooperReceived=true&gooperCompleted=true"]) {
+      const html = await render(query);
+      assert.match(html, /Not submitted/);
+      assert.doesNotMatch(html, /Preview funded|Funded returns|Refund paid by Gooper|Gooper return marked received|repayment to Gooper/);
+    }
+  } finally {
+    process.env.NODE_ENV = "test";
+    auth.mock.restore();
+  }
   console.log(
     "Passed: merchant form actions — store isolation, retried POSTs, stale views, rejected outcome posts, input validation, webhooks, replay and reconciliation.",
   );
 } finally {
+  await prisma.agentReturn.deleteMany({ where: { shop } });
+  await prisma.merchantDirectory.deleteMany({ where: { shop } });
+  await prisma.storePolicy.deleteMany({ where: { shop } });
   for (const name of [shop, otherShop]) {
     await prisma.fundedPaymentEvent.deleteMany({ where: { shop: name } });
     await prisma.fundedPaymentIntent.deleteMany({ where: { shop: name } });
