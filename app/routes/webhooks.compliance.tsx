@@ -19,6 +19,8 @@ function customerIdFromPayload(payload: Record<string, unknown>) {
 export const action = async ({ request }: ActionFunctionArgs) => {
   const { payload, shop, topic, webhookId } =
     await authenticate.webhook(request);
+  if (!["CUSTOMERS_DATA_REQUEST", "CUSTOMERS_REDACT", "SHOP_REDACT"].includes(String(topic)))
+    return new Response(null, { status: 400 });
   const numericCustomerId = customerIdFromPayload(payload);
   // Match every configured secret so records hashed before a rotation are
   // still redacted and reported, not silently missed.
@@ -60,10 +62,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       prisma.emailVerification.deleteMany({
         where: { shop, emailHash: customerSubjectHash },
       }),
-      // Confirmed emails are shared across every store, so redaction removes
-      // them from every connection that confirmed this address.
+      // Remove confirmations collected by this store, not independent
+      // confirmations at other stores or during account setup.
       prisma.connectionEmail.deleteMany({
-        where: { emailHash: customerSubjectHash },
+        where: { sourceShop: shop, emailHash: customerSubjectHash },
       }),
       prisma.customerReturnSession.deleteMany({
         where: { shop, customerSubjectHash },
@@ -78,7 +80,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // longer point at a person.
       prisma.personalDataAccess.updateMany({
         where: { shop, customerSubjectHash },
-        data: { customerSubjectHash: null },
+        data: { customerSubjectHash: null, resource: null },
       }),
     ]);
   }
@@ -153,13 +155,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         connection: { select: { clientId: true, scopes: true } },
       },
     });
-    // Only whether and when the address was confirmed, and whether that
-    // happened in a chat about this store; never other stores' names.
     const confirmedEmails = await prisma.connectionEmail.findMany({
-      where: { emailHash: customerSubjectHash },
+      where: { sourceShop: shop, emailHash: customerSubjectHash },
       select: {
-        source: true,
-        sourceShop: true,
         confirmedAt: true,
         connection: { select: { clientId: true } },
       },
@@ -192,12 +190,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       assistantConfirmedEmails: confirmedEmails.map((entry) => ({
         clientId: entry.connection.clientId,
         confirmedAt: entry.confirmedAt.toISOString(),
-        confirmedIn:
-          entry.source === "ONBOARDING"
-            ? "assistant connection setup"
-            : entry.sourceShop === shop
-              ? "chat about this store"
-              : "chat about another store",
+        confirmedIn: "chat about this store",
       })),
     };
     await prisma.privacyRequest.upsert({
@@ -209,12 +202,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         customerSubjectHash: subjectHashes[0],
         reportData,
       },
-      update: { reportData },
+      // A retry of an already delivered request keeps its original snapshot.
+      update: {},
     });
   }
 
   if (topic === "SHOP_REDACT") {
     await prisma.$transaction([
+      // Keep only the anonymous security timeline for its normal retention period.
+      prisma.personalDataAccess.updateMany({
+        where: { shop },
+        data: { shop: "redacted", customerSubjectHash: null, resource: null },
+      }),
       prisma.merchantOpportunity.deleteMany({ where: { knownShop: shop } }),
       prisma.merchantDirectory.deleteMany({ where: { shop } }),
       prisma.agentStoreLinkRequest.deleteMany({ where: { shop } }),

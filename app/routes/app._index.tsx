@@ -126,11 +126,21 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           shop: session.shop,
           archivedAt: showArchived ? { not: null } : null,
         },
+        // Keep customer hashes, idempotency keys and line-item snapshots
+        // server-side; the dashboard only needs display and action fields.
+        select: {
+          id: true, orderId: true, orderName: true, createdAt: true,
+          status: true, returnId: true, refundId: true, refundStatus: true,
+          amount: true, currencyCode: true, failureReason: true,
+          refundTiming: true, itemReceivedAt: true, archivedAt: true,
+        },
         orderBy: { createdAt: "desc" },
         take: 10,
       }),
       prisma.privacyRequest.findMany({
         where: { shop: session.shop, status: "PENDING" },
+        // Only the logged, authenticated export may return the report itself.
+        select: { id: true, createdAt: true },
         orderBy: { createdAt: "asc" },
         take: 10,
       }),

@@ -10,7 +10,7 @@
     "deploy": "node scripts/deploy.mjs",
     "storefront:configure": "node scripts/configure-storefront.mjs",
     "storefront:check": "node scripts/configure-storefront.mjs --check",
-    "test:infrastructure": "vite-node --config vite.test.config.ts tests/public-infrastructure.integration.ts",
+    "test:infrastructure": "vite-node --config vite.test.config.ts tests/public-infrastructure.integration.ts && vite-node --config vite.test.config.ts tests/shopify-privacy.integration.ts",
     "test:live-discovery": "node scripts/test-live-discovery.mjs",
     "test:proxy": "vite-node --config vite.test.config.ts tests/merchant-proxy.integration.ts",
     "test:live-proxy": "node scripts/test-live-proxy.mjs",
