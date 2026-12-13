@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createCookie, redirect } from "react-router";
 import prisma from "../db.server";
+import { assistantForRedirect } from "./assistant-callback.server";
 import { CONNECTION_IDLE_MS, agentScopes } from "./agent-access.server";
 import {
   appOrigin,
@@ -25,37 +26,7 @@ export const agentFlowCookie = createCookie("__Host-refund_agent_flow", {
   maxAge: 1200,
 });
 
-// Hosted ChatGPT, Claude and Meta's Muse only, not arbitrary sites or loopback.
-// Names supplied in registration are never treated as proof of client identity.
-export function assistantForRedirect(value: string) {
-  const url = new URL(value);
-  if (
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.port ||
-    url.search ||
-    url.hash
-  )
-    throw new Error("Unsupported assistant callback.");
-  if (url.hostname === "claude.ai" && url.pathname === "/api/mcp/auth_callback")
-    return "Claude";
-  if (
-    url.hostname === "chatgpt.com" &&
-    (url.pathname === "/connector_platform_oauth_redirect" ||
-      /^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(url.pathname))
-  )
-    return "ChatGPT";
-  // Muse signs in to custom connectors from Meta's cloud, through one callback.
-  if (
-    url.hostname === "agent.meta.ai" &&
-    url.pathname === "/api/hatch/oauth/callback"
-  )
-    return "Muse";
-  throw new Error(
-    "Only the documented ChatGPT, hosted Claude and Muse callbacks are supported.",
-  );
-}
+export { assistantForRedirect } from "./assistant-callback.server";
 
 export function checkedScopes(scopes?: string[]) {
   const result = scopes?.length ? scopes : [...agentScopes];

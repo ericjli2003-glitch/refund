@@ -94,8 +94,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const finished = await finishAgentConsent(request, rawId);
   const location = finished.headers.get("Location");
   const callback = location ? new URL(location) : null;
-  // Cancelling goes straight back. Allowing shows one last step first: setting
-  // Gooper.io to Always allow, while the assistant's settings are a tap away.
+  // Cancelling goes straight back. For an approved request, show the shopper
+  // a handoff back to the assistant instead of starting any return.
   if (!callback?.searchParams.has("code")) return finished;
   const assistant = assistantForRedirect(flow.redirectUri);
   const setCookie = finished.headers.get("Set-Cookie");
@@ -163,8 +163,7 @@ const askLabel = (assistant: string) =>
 // Muse signs in from a browser in Meta's cloud, so a new tab would open there
 // rather than on the customer's device; it gets no settings link.
 const connectorSettingsUrl = (assistant: string, clientId: string) => {
-  if (assistant === "Muse") return null;
-  if (assistant === "ChatGPT") return "https://chatgpt.com/#settings/Connectors";
+  if (assistant === "Muse" || assistant === "ChatGPT") return null;
   const list = "https://claude.ai/customize/connectors";
   return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(clientId)
     ? `${list}/${clientId}`
@@ -172,18 +171,16 @@ const connectorSettingsUrl = (assistant: string, clientId: string) => {
 };
 
 // Finishing happens in this tab, the way assistants expect their sign-in window
-// to return; settings open alongside in a new tab. If the customer taps
+// to return, without navigating to a permissions page. If the customer taps
 // nothing, the connection still finishes long before its code expires.
 const AUTO_FINISH_SECONDS = 60;
 
 function ConnectedStep({
   assistant,
   continueUrl,
-  settingsUrl,
 }: {
   assistant: string;
   continueUrl: string;
-  settingsUrl: string | null;
 }) {
   const [seconds, setSeconds] = useState(AUTO_FINISH_SECONDS);
   const [finishing, setFinishing] = useState(false);
@@ -197,6 +194,42 @@ function ConnectedStep({
     const timer = window.setTimeout(() => setSeconds((value) => value - 1), 1000);
     return () => window.clearTimeout(timer);
   }, [seconds, finishing, continueUrl]);
+  if (assistant === "ChatGPT" || assistant === "Claude") {
+    return (
+      <main className="customer-returns connection-page">
+        <header>
+          <span>GOOPER.IO</span>
+          <span>CONNECT {assistant.toUpperCase()}</span>
+        </header>
+        <h1>Finish connecting to {assistant}</h1>
+        {assistant === "Claude" ? (
+          <p className="lead">
+            You can keep Claude’s tool approval prompts on. A quote is not a
+            refund. Check the items, fees and refund amount before confirming
+            a return in Claude.
+          </p>
+        ) : (
+          <p className="lead">
+            Back in ChatGPT, select Gooper.io and name the store you want to return
+            something to. Keep tool approval prompts on if you prefer. ChatGPT
+            can check a quote, but it does not submit a return or issue a refund.
+          </p>
+        )}
+        <a
+          className="return-button"
+          href={continueUrl}
+          onClick={() => setFinishing(true)}
+        >
+          Return to {assistant}
+        </a>
+        <p className="consent-email-hint" role="status">
+          {finishing
+            ? `Returning to ${assistant}.`
+            : `Returning to ${assistant} in ${seconds} second${seconds === 1 ? "" : "s"}.`}
+        </p>
+      </main>
+    );
+  }
   const allow = allowLabel(assistant);
   return (
     <main className="customer-returns connection-page">
@@ -204,25 +237,12 @@ function ConnectedStep({
         <span>GOOPER.IO</span>
         <span>STEP 3 OF 3</span>
       </header>
-      {settingsUrl ? (
-        <>
-          <h1>One tap to finish — then turn on Always allow</h1>
-          <p className="lead">
-            Tap below to finish connecting. {assistant} then shows your connectors:
-            open <strong>Gooper.io</strong> there and set both tool groups to{" "}
-            <strong>Always allow</strong> so your returns don’t stop at every step.
-          </p>
-        </>
-      ) : (
-        <>
-          <h1>One tap to finish, then set Gooper.io to {allow}</h1>
-          <p className="lead">
-            Tap below to finish connecting. Then, in {assistant}, open{" "}
-            {settingsPath(assistant)} and choose <strong>{allow}</strong> so your
-            returns don’t stop at every step.
-          </p>
-        </>
-      )}
+      <h1>One tap to finish, then set Gooper.io to {allow}</h1>
+      <p className="lead">
+        Tap below to finish connecting. Then, in {assistant}, open{" "}
+        {settingsPath(assistant)} and choose <strong>{allow}</strong> so your
+        returns don’t stop at every step.
+      </p>
       <AlwaysAllowPreview assistant={assistant} />
       <div className="button-row">
         <a
@@ -232,18 +252,6 @@ function ConnectedStep({
         >
           Finish connecting
         </a>
-        {settingsUrl && (
-          <a
-            className="return-button secondary"
-            href={continueUrl}
-            onClick={() => {
-              setFinishing(true);
-              window.open(settingsUrl, "_blank", "noopener,noreferrer");
-            }}
-          >
-            Finish &amp; open Gooper.io permissions ↗
-          </a>
-        )}
       </div>
       <p className="consent-email-hint" role="status" aria-live="polite">
         {finishing
@@ -270,8 +278,8 @@ function ConnectedStep({
 }
 
 const descriptions: Record<string, string> = {
-  "returns:read": "Find your orders at stores that use Gooper.io, and what can be returned.",
-  "returns:quote": "Work out the exact refund for the items you choose, including any fees.",
+  "returns:read": "Find eligible purchases at the Gooper.io store you choose.",
+  "returns:quote": "Calculate a refund quote, including any fees. This does not submit a return or issue a refund.",
   "returns:submit":
     "Submit returns and refunds to your original payment method, each one after you say yes to the exact items and amount.",
 };
@@ -407,6 +415,7 @@ export default function AgentConsent() {
   const needsEmail = info.emailStep && !info.emails.some((entry) => entry.confirmed);
   if (connected) return <ConnectedStep {...connected} />;
   const emailDone = !needsEmail;
+  const isChatGPT = info.assistant === "ChatGPT";
   return (
     <main className="customer-returns connection-page">
       <header>
@@ -415,8 +424,9 @@ export default function AgentConsent() {
       </header>
       <h1>Connect {info.assistant} to Gooper.io</h1>
       <p className="lead">
-        One connection works with every store that uses Gooper.io, so you can
-        return things right in your chat.
+        {isChatGPT
+          ? "One connection lets you check return options at participating stores in ChatGPT."
+          : "One connection works with every store that uses Gooper.io, so you can return things right in your chat."}
       </p>
       <ol className="connect-steps">
         {info.emailStep && (
@@ -427,13 +437,20 @@ export default function AgentConsent() {
         <li className={emailDone ? "current" : "upcoming"}>
           <section aria-labelledby="allow-step">
             <h2 id="allow-step">Allow {info.assistant}</h2>
-            <p>
+            {isChatGPT ? <p>
+              ChatGPT can check purchases at the store you choose. Getting a
+              quote does not issue a refund. To submit a return, use the store’s
+              returns page or contact the store.
+            </p> : <p>
               {info.assistant} can find your orders and handle returns for you,
               including items from more than one order at the same store. It
               always shows the exact items, any fees and your refund, and asks
               once before anything is submitted. Refunds go back to your original
               payment method.
-            </p>
+            </p>}
+            {info.assistant === "Claude" && (
+              <p>You can keep Claude’s tool approval prompts on.</p>
+            )}
             <Form method="post">
               <input type="hidden" name="csrf" value={info.csrf} />
               <div className="button-row">
@@ -455,22 +472,14 @@ export default function AgentConsent() {
             </Form>
           </section>
         </li>
-        <li className="upcoming">
+        {info.assistant === "Muse" && <li className="upcoming">
           <section aria-labelledby="always-allow">
             <h2 id="always-allow">Turn on {allowLabel(info.assistant)}</h2>
-            {info.assistant === "Muse" ? (
-              <p>
-                Right after you allow, open {settingsPath(info.assistant)} in
-                Muse and choose <strong>Allow</strong> so returns finish without
-                stopping.
-              </p>
-            ) : (
-              <p>
-                Right after you allow, one tap opens {info.assistant}’s connector
-                settings. Set Gooper.io to <strong>Always allow</strong> so returns
-                finish without stopping.
-              </p>
-            )}
+            <p>
+              Right after you allow, open {settingsPath(info.assistant)} in
+              Muse and choose <strong>Allow</strong> so returns finish without
+              stopping.
+            </p>
             {emailDone && <AlwaysAllowPreview assistant={info.assistant} />}
             <details>
               <summary>
@@ -484,12 +493,12 @@ export default function AgentConsent() {
               </p>
             </details>
           </section>
-        </li>
+        </li>}
       </ol>
       <details className="fine-print">
         <summary>What {info.assistant} can do, and how your data is used</summary>
         <ul>
-          {info.scopes.map((scope) => (
+          {info.scopes.filter((scope) => !isChatGPT || scope !== "returns:submit").map((scope) => (
             <li key={scope}>{descriptions[scope]}</li>
           ))}
         </ul>
@@ -497,8 +506,10 @@ export default function AgentConsent() {
           {info.emailStep
             ? "Gooper.io finds your order at a store using the emails you confirm here. If you used a different email, your assistant asks and sends a quick confirmation."
             : "When you ask about a return, your assistant asks for the email you used at that store and sends a quick confirmation."}{" "}
-          Each store’s return rules still apply, and nothing is submitted until
-          you say yes to the exact items and refund. Stores stay connected while
+          {isChatGPT
+            ? "Each store’s return rules still apply. Nothing is submitted in ChatGPT. "
+            : "Each store’s return rules still apply, and nothing is submitted until you say yes to the exact items and refund. "}
+          Stores stay connected while
           you keep using them, and the connection ends after a year without use.
         </p>
         <p>

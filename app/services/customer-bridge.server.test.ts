@@ -544,14 +544,28 @@ test("a submittable quote always asks the customer once before anything moves", 
   const { chatQuoteNextStep } = await import("./return-quote.server");
   const submittable = chatQuoteNextStep({ submissionAvailable: true });
   assert.equal(submittable.needsConfirmation, true);
+  assert.equal(submittable.returnSubmitted, false);
+  assert.equal(submittable.refundSubmitted, false);
+  assert.match(submittable.nextStep, /no refund has been sent/);
+  assert.match(submittable.nextStep, /only asked to check.*stop without asking/);
   // One question, and the return is submitted only after a clear yes.
   assert.match(submittable.nextStep, /Want me to go ahead\?/);
   assert.match(submittable.nextStep, /one question/);
-  assert.match(submittable.nextStep, /After a clear yes, [^.]*call confirm_return/);
+  assert.match(submittable.nextStep, /After a clear yes[^.]*call confirm_return/);
   assert.match(submittable.nextStep, /Ask nothing else/);
   const estimate = chatQuoteNextStep({ submissionAvailable: false });
   assert.equal(estimate.needsConfirmation, false);
+  assert.equal(estimate.returnSubmitted, false);
+  assert.equal(estimate.refundSubmitted, false);
   assert.match(estimate.nextStep, /store reviews these returns itself/);
+  assert.match(estimate.nextStep, /Do not call confirm_return/);
+  const chatGpt = chatQuoteNextStep({ submissionAvailable: true }, false);
+  assert.equal(chatGpt.submissionAvailable, false);
+  assert.equal(chatGpt.needsConfirmation, false);
+  assert.equal(chatGpt.refundSubmitted, false);
+  assert.match(chatGpt.nextStep, /no refund has been sent/i);
+  assert.match(chatGpt.nextStep, /store's returns page|contact/);
+  assert.doesNotMatch(chatGpt.nextStep, /Want me to go ahead|confirm_return/);
 });
 
 test("a basket takes items from several orders, and totals only within one currency", async () => {

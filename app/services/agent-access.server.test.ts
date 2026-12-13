@@ -102,6 +102,93 @@ test("every Gooper.io MCP address is the same network-wide connection resource",
     assert.equal(isConnectionResource(value), false, String(value));
 });
 
+test("actual MCP endpoints are quote-only for ChatGPT and unknown legacy grants", async (t) => {
+  const { action: mcp } = await import("../routes/mcp");
+  const { action: stores } = await import("../routes/mcp.stores");
+  const { action: store } = await import("../routes/mcp.$shop");
+  const { token, grant } = setup(t);
+  // Legacy grants may still have the submit scope. Only the sealed OAuth
+  // client bound to the grant can permit submissions, not request headers.
+  grant.scopes.push("returns:quote", "returns:submit");
+  Object.assign(grant, {
+    connection: {
+      id: "shopper-connection",
+      clientId: grant.clientId,
+      expiresAt: new Date(now + 120_000),
+      revokedAt: null,
+    },
+  });
+  const claudeUri = "https://claude.ai/api/mcp/auth_callback";
+  const chatGptUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+  let registration: unknown = [chatGptUri];
+  const upstream = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("No fetch should occur");
+  });
+  mockDelegate(t, prisma.agentOAuthClient, "findUnique", async () => {
+    if (!registration) return null;
+    if (registration === "unavailable") throw new Error("Unavailable");
+    return {
+      sealedInformation: seal(JSON.stringify({
+        client_id: grant.clientId,
+        client_name: "Claude",
+        redirect_uris: registration,
+      }), `agent-client:${grant.clientId}`),
+    };
+  });
+
+  function call(url: string, method: string, action = mcp) {
+    return action({
+      params: { shop },
+      url: new URL(url),
+      pattern: new URL(url).pathname,
+      context: {},
+      request: new Request(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${token}`,
+          "User-Agent": "Claude",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method,
+          id: 1,
+          ...(method === "tools/call" ? { params: { name: "confirm_return" } } : {}),
+        }),
+      }),
+    });
+  }
+  const networkUrls = [
+    [connectorResource(), mcp],
+    [allStoresResource(), stores],
+    [resource, store],
+  ] as const;
+  for (const [url, action] of networkUrls) {
+    const listing = await call(url, "tools/list", action);
+    assert.equal(listing.status, 200);
+    const listed = (await listing.json()).result.tools.map((tool: { name: string }) => tool.name);
+    assert.ok(listed.includes("quote_return"));
+    assert.ok(!listed.includes("confirm_return"));
+    assert.ok(!listed.includes("add_return_tracking"));
+    const denied = await call(url, "tools/call", action);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get("WWW-Authenticate"), null);
+    const failure = await denied.json();
+    assert.equal(failure.error, "submission_unavailable");
+    assert.equal(failure.refundSubmitted, false);
+  }
+  for (const invalid of [null, "unavailable", [claudeUri, chatGptUri], ["https://claude.ai.example.com/api/mcp/auth_callback"]]) {
+    registration = invalid;
+    assert.equal((await call(connectorResource(), "tools/call")).status, 403);
+    assert.equal((await call(connectorResource(), "tools/list")).status, 200);
+  }
+  registration = [claudeUri];
+  const listing = (await (await call(connectorResource(), "tools/list")).json()).result.tools;
+  assert.ok(listing.some((tool: { name: string }) => tool.name === "confirm_return"));
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
 test("browser credentials, Shopify tokens, unknown tokens and retired single-store grants open nothing", async (t) => {
   const { find, token } = setup(t);
   for (const header of [
@@ -234,6 +321,12 @@ test("a connection grant holds no Shopify credential, and a store's address open
     clientId: "registered-client-a",
     scopes: ["returns:read"],
   });
+  mockDelegate(t, prisma.agentOAuthClient, "findUnique", async () => ({
+    sealedInformation: seal(JSON.stringify({
+      client_id: grant.clientId,
+      redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+    }), `agent-client:${grant.clientId}`),
+  }));
   await assert.rejects(
     authorizeConnection(`Bearer ${token}`, "returns:submit", now),
     (error) =>

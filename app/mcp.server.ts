@@ -27,7 +27,7 @@ import {
   addReturnTracking,
   returnShippingFor,
 } from "./services/return-shipping.server";
-import { resolveStore, returningSchema } from "./services/return-wording.server";
+import { MerchantSelectionRequired, purchaseFollowUp, resolveStore, returningSchema } from "./services/return-wording.server";
 import type { CustomerAccess } from "./services/verified-customer-returns.server";
 import { returnsChatStyle } from "./services/chat-style.server";
 import { gooperMcpIcons } from "./mcp-icons.server";
@@ -56,6 +56,9 @@ const securitySchemes = (scope: AgentScope) => [
 ];
 
 function toolError(error: unknown, resourceMetadataUrl: string) {
+  if (error instanceof MerchantSelectionRequired) {
+    return { ...json(error.detail), structuredContent: error.detail };
+  }
   if (error instanceof AgentAccessError) {
     return {
       isError: true as const,
@@ -103,6 +106,13 @@ const json = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
 });
 
+const directoryResult = (value: unknown) =>
+  value && typeof value === "object" &&
+  (("selectionRequired" in value && value.selectionRequired === true) ||
+   ("manualReview" in value && value.manualReview === true))
+    ? { ...json(value), structuredContent: { ...value } }
+    : json(value);
+
 // The signed token authorizes a submission and is thousands of characters
 // long; the assistant works with the short quote id instead, and the sealed
 // token stays in the customer's own draft.
@@ -115,7 +125,7 @@ const withoutToken = <T extends { quoteToken?: string }>(
 };
 
 export type StoreDirectoryTools = {
-  find: (merchant: string) => Promise<unknown>;
+  find: (merchant: string, manualReview?: boolean) => Promise<unknown>;
   link: (merchant: string, email?: string) => Promise<unknown>;
   emails: {
     list: () => Promise<unknown>;
@@ -131,6 +141,7 @@ export function createCustomerReturnsMcpServer({
   authorize,
   resourceMetadataUrl,
   stores,
+  canSubmit = true,
 }: {
   authorize: (
     scope: AgentScope,
@@ -144,10 +155,12 @@ export function createCustomerReturnsMcpServer({
   }>;
   resourceMetadataUrl: string;
   stores?: StoreDirectoryTools;
+  canSubmit?: boolean;
 }) {
   const server = new McpServer(
     { name: "Gooper.io returns", version: "0.5.0", icons: gooperMcpIcons() },
-    { instructions: returnsChatStyle },
+    { instructions: canSubmit ? returnsChatStyle :
+      "Help the shopper check return eligibility, get a quote, or check an existing return. Nothing can be submitted from this connection. Before looking up purchases, offer to check here or let the shopper contact the store for human help; respect either choice. If a store or item match is uncertain, ask and wait for the shopper to confirm it. Never show tokens, raw IDs or JSON. Describe all quotes as estimates, not money sent. For a return request, direct the shopper to the store's return policy or support contact without claiming you contacted it." },
   );
   // Assistants show these arguments to the customer before they approve a
   // tool, so they are the words the customer used, not Shopify's IDs.
@@ -173,13 +186,16 @@ export function createCustomerReturnsMcpServer({
       {
         title: "Find the store",
         description:
-          "Search Gooper.io's directory of stores by business name or website. A website always picks that one store. When several stores have similar names, Gooper.io checks which of them has the customer's orders and returns only that one when it can. Follow the result's nextStep: go ahead with a single match, mentioning its name and website so the customer can correct you; check first when it only matched a similar spelling; and when several still match, ask which one they bought from in one short, friendly question listing each name and website. Pass the store's website to the other tools as store.",
+          "Search Gooper.io's directory by business name or website. For human review pass manualReview: true, direct them to the support contact on their receipt and stop. The optional link is instructions only, not a form. Otherwise follow nextStep. When selectionRequired is true, ask the question in the result (or list the candidate names and websites) and wait for the shopper to answer before connecting the store, looking up purchases, or quoting. Do not use a close match automatically, even if only one candidate was returned. After confirmation, pass the confirmed website or shop key to the other tools.",
         inputSchema: {
           merchant: z
             .string()
             .min(1)
             .max(120)
             .describe("Only the store's business name or website"),
+          manualReview: z.boolean().optional().describe(
+            "For a person to review the return instead of automation. No order lookup, store link, quote or submission.",
+          ),
         },
         annotations: {
           readOnlyHint: true,
@@ -189,9 +205,10 @@ export function createCustomerReturnsMcpServer({
         },
         _meta: { securitySchemes: securitySchemes("returns:read") },
       },
-      async ({ merchant }) => {
+      async ({ merchant, manualReview }) => {
         try {
-          return json(await stores.find(merchant));
+          const result = await stores.find(merchant, manualReview);
+          return directoryResult(result);
         } catch (error) {
           return toolError(error, resourceMetadataUrl);
         }
@@ -225,7 +242,7 @@ export function createCustomerReturnsMcpServer({
       {
         title: "Connect the store to this chat",
         description:
-          "Connects a store so this connection can see the customer's orders there. If an email the customer already confirmed has orders at the store, it connects right away with nothing for them to do. With a different email they used at checkout, Gooper.io emails them a one-tap confirmation, no Shopify sign-in and no account needed, and returns a number for them to pick on the confirmation page. Without an email, it asks you to get one. Says so if the store is already connected, or if the store hasn't set up returns through assistants yet; there's no Shopify sign-in to offer instead. Never ask for passwords or sign-in codes in chat.",
+          "Connects a confirmed store so this connection can see the customer's orders there. If selectionRequired is true, ask the clarification question and wait for a reply; no store was connected. If an email the customer already confirmed has orders at the store, it connects right away with nothing for them to do. With a different email they used at checkout, Gooper.io emails them a one-tap confirmation, no Shopify sign-in and no account needed, and returns a number for them to pick on the confirmation page. Without an email, it asks you to get one. Says so if the store is already connected, or if the store hasn't set up returns through assistants yet; there's no Shopify sign-in to offer instead. Never ask for passwords or sign-in codes in chat.",
         inputSchema: {
           merchant: z
             .string()
@@ -248,7 +265,7 @@ export function createCustomerReturnsMcpServer({
       },
       async ({ merchant, email }) => {
         try {
-          return json(await stores.link(merchant, email));
+          return directoryResult(await stores.link(merchant, email));
         } catch (error) {
           return toolError(error, resourceMetadataUrl);
         }
@@ -337,8 +354,12 @@ export function createCustomerReturnsMcpServer({
           const result = {
             ...withoutToken(session),
             quoteId: session.quote?.quoteId ?? null,
-            quote: session.quote ? withoutToken(session.quote) : null,
-            shipping: await returnShippingFor(customer),
+            quote: session.quote
+              ? { ...withoutToken(session.quote), ...chatQuoteNextStep(session.quote, canSubmit) }
+              : null,
+            shipping: (await returnShippingFor(customer)).map((shipping) =>
+              canSubmit ? shipping : { ...shipping, canAddTracking: false },
+            ),
           };
           return {
             content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -356,7 +377,7 @@ export function createCustomerReturnsMcpServer({
     {
       title: "Find what you can return",
       description:
-        "Lists returnable items from the authenticated customer's own recent Shopify orders. Pick the item yourself: when one matches what the customer described, or it's their only returnable item, use it without asking. Ask one short question only when several items could match. Never ask for an order number, a reason or card details.",
+        "Lists returnable items from the authenticated customer's own recent Shopify orders. Follow the result’s question for one plausible item or several eligible purchases. Wait for the shopper to choose before quoting. If they named one exact eligible item and it is unique, go straight to a quote. Never ask for an order number, a reason or card details.",
       inputSchema: withStore({
         query: z
           .string()
@@ -388,6 +409,7 @@ export function createCustomerReturnsMcpServer({
         if (customerSubjectHash)
           await notePurchaseLookup({ shop, customerSubjectHash, draftId });
         const normalizedQuery = input.query?.trim().toLowerCase();
+        const orderNumber = normalizedQuery?.match(/^#?([0-9]+)$/)?.[1];
         const matches = orders
           .map((order) => ({
             orderId: order.id,
@@ -405,26 +427,18 @@ export function createCustomerReturnsMcpServer({
               order.returnInformation.nonReturnableSummary
                 ?.nonReturnableReasons ?? [],
           }))
-          .filter(
-            (order) =>
-              order.items.length > 0 &&
-              (!normalizedQuery ||
-                order.orderName.toLowerCase().includes(normalizedQuery) ||
-                order.items.some((item) =>
-                  item.title.toLowerCase().includes(normalizedQuery),
-                )),
-          );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: matches.length
-                ? JSON.stringify({ orders: matches }, null, 2)
-                : "No matching returnable purchases were found for this customer.",
-            },
-          ],
-        };
+          .map((order) => {
+            if (!normalizedQuery) return order;
+            if (orderNumber)
+              return { ...order, items: order.orderName.replace(/^#/, "") === orderNumber ? order.items : [] };
+            return {
+              ...order,
+              items: order.items.filter((item) => item.title.toLowerCase().includes(normalizedQuery)),
+            };
+          })
+          .filter((order) => order.items.length > 0);
+        const result = { orders: matches, ...purchaseFollowUp(matches, input.query) };
+        return { ...json(result), structuredContent: result };
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
       }
@@ -435,8 +449,9 @@ export function createCustomerReturnsMcpServer({
     "quote_return",
     {
       title: "Check your refund amount",
-      description:
-        "Checks the selected items, calculates the exact refund after any return fees, and saves a resumable quote. Name each thing going back in returning, with the product as the customer called it and the order number only when they gave one; one quote can cover items from several of that store's orders. A product name that fits two items, or an order that isn't the customer's, stops rather than guessing — ask the customer instead. If submissionAvailable is false, explain kindly that the store reviews these returns itself, and stop. Otherwise show what's going back, any fees and the refund total, ask once, and call confirm_return with this quoteId after a clear yes.",
+      description: canSubmit
+        ? "Calculates the expected refund after any fees, and saves a resumable quote. Never opens a return or sends money. Quote only the shopper's selected item(s) at a confirmed store; ask if a product or order is ambiguous. A quote can cover several orders from that same store. Follow nextStep: if submissionAvailable is false, explain that the store handles the return and stop. If the shopper only asked to check the amount, show the quote and stop. Otherwise present the exact items, fees, amount and timing, then wait for explicit confirmation before calling confirm_return."
+        : "Calculates an estimate after any fees. Never opens a return or sends money. Quote only selected items at the confirmed store. Ask if a product or order is ambiguous. Show the quote and tell the shopper to use the store's return policy or support to continue; no submission is available in this chat.",
       inputSchema: withStore({
         returning: returningSchema
           .optional()
@@ -485,9 +500,9 @@ export function createCustomerReturnsMcpServer({
           ...withoutToken(view),
           // Without a draft to hold the sealed token, it is the only way back
           // to this quote, so it stays in the reply.
-          ...(draft ? {} : { quoteToken: view.quoteToken }),
+          ...(draft || !canSubmit ? {} : { quoteToken: view.quoteToken }),
           correlationId: draft?.id,
-          ...chatQuoteNextStep(view),
+          ...chatQuoteNextStep(view, canSubmit),
         });
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
@@ -495,12 +510,14 @@ export function createCustomerReturnsMcpServer({
     },
   );
 
+  if (!canSubmit) return server;
+
   server.registerTool(
     "confirm_return",
     {
       title: "Submit your return and refund",
       description:
-        "Submits the quoted return: opens a Shopify return for each order in the quote and refunds the original payment method, either immediately or after the store receives the items, as the quote's refundTiming states. Pass the quoteId from quote_return. Call it only after the customer says yes to these exact items and this refund total. Before calling, say briefly in the conversation what you're doing, such as \"I'll submit that return for you now.\" Never paste the tool arguments or JSON into the conversation. Each order reports its own result, so one order failing never undoes another.",
+        "Submits the quoted return for each selected order. Call only after the shopper confirms these exact items and refund total, and only if the quote has submissionAvailable true. Pass quote_return's quoteId (or its quoteToken when no quoteId can be used). Briefly tell the shopper you're submitting the return. Report each order's actual result; distinguish refund pending, refund after receipt, and a refund issued to the original payment method. Never claim money was sent just because a return or quote exists. Never paste tool arguments or JSON into chat.",
       inputSchema: withStore({
         quoteId: z
           .string()

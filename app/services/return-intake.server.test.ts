@@ -203,6 +203,20 @@ test("public MCP lists and executes only anonymous intake, never a refund tool",
     );
     for (const tool of tools)
       assert.deepEqual(tool._meta?.securitySchemes, [{ type: "noauth" }]);
+    const manual = await client.callTool({
+      name: "find_store",
+      arguments: { merchant: "Unlisted store", manualReview: true },
+    });
+    const handoff = manual.structuredContent as Record<string, unknown>;
+    assert.equal(handoff.manualReview, true);
+    assert.equal(handoff.manualReviewUrl, null);
+    assert.equal(handoff.manualReviewUrlPurpose, null);
+    assert.equal(handoff.submissionAvailable, false);
+    assert.match(String(handoff.nextStep), /support details on their receipt or order confirmation/);
+    assert.equal(handoff.merchantContacted, false);
+    assert.equal(handoff.returnSubmitted, false);
+    assert.equal(handoff.refundSubmitted, false);
+    assert.doesNotMatch(JSON.stringify(handoff), /start_return|continueUrl/);
     const result = await client.callTool({
       name: "start_return",
       arguments: { merchant: shop, orderName: "#1001" },

@@ -3,18 +3,18 @@ import {
   authorizeConnection,
   connectionStore,
   listConnectionStores,
+  registeredClientAllowsReturnSubmission,
   type AgentScope,
 } from "./agent-access.server";
 import { handleAgentMcp, returnToolScopes } from "./agent-mcp-http.server";
 import {
   listConnectionEmails,
   removeConnectionEmail,
-  storesWithCustomerOrders,
 } from "./connection-email.server";
 import { appOrigin } from "./customer-security.server";
 import { maskEmail } from "./email-address.server";
 import { linkStore } from "./email-verification.server";
-import { findStore } from "./merchant-lookup.server";
+import { findStore, manualReviewHandoff } from "./merchant-lookup.server";
 
 const scopesByTool: Record<string, AgentScope> = {
   ...returnToolScopes,
@@ -34,13 +34,16 @@ export const handleNetworkMcp = (request: Request, resourceMetadataPath: string)
     return {
       resourceMetadataUrl,
       continueUrl: new URL("/connect", appOrigin()).href,
-      note: "Connect Gooper.io in your assistant to start returns and refunds at any store that uses Gooper.io.",
+      note: "Connect Gooper.io in your assistant to look up purchases and check return options at participating stores.",
       scopesByTool,
       authorize: (authorization, scope) => authorizeConnection(authorization, scope),
-      createServer: (authorization) => {
+      createServer: async (authorization) => {
         const connection = () => authorizeConnection(authorization, "returns:read");
+        const { clientId } = await authorizeConnection(authorization);
+        const canSubmit = await registeredClientAllowsReturnSubmission(clientId);
         return createCustomerReturnsMcpServer({
           resourceMetadataUrl,
+          canSubmit,
           // Each call re-checks the connection, then that store's access.
           authorize: async (scope, shop) =>
             connectionStore(
@@ -48,12 +51,9 @@ export const handleNetworkMcp = (request: Request, resourceMetadataPath: string)
               shop ?? "",
             ),
           stores: {
-            find: async (merchant) => {
-              const { connectionId } = await connection();
-              return findStore(merchant, {
-                customerOrdersAt: (shops) =>
-                  storesWithCustomerOrders(connectionId, shops),
-              });
+            find: async (merchant, manualReview) => {
+              await connection();
+              return manualReview ? manualReviewHandoff(merchant) : findStore(merchant);
             },
             list: async () => listConnectionStores((await connection()).connectionId),
             link: async (merchant, email) =>

@@ -365,15 +365,22 @@ export async function createReturnQuote(
   };
 }
 
-// Money moves here, so the customer confirms this exact basket once. Nothing
-// else is worth a question: the assistant picks the store, orders and items
-// itself whenever only one reading fits.
-export function chatQuoteNextStep(quote: { submissionAvailable: boolean }) {
+// A quote never opens a return or issues a refund, even if it can later be
+// submitted. Give every assistant an explicit status, not just an amount.
+export function chatQuoteNextStep(
+  quote: { submissionAvailable: boolean },
+  canSubmit = true,
+) {
   return {
-    needsConfirmation: quote.submissionAvailable,
+    returnSubmitted: false,
+    refundSubmitted: false,
+    submissionAvailable: quote.submissionAvailable && canSubmit,
+    needsConfirmation: quote.submissionAvailable && canSubmit,
     nextStep: quote.submissionAvailable
-      ? "Explain the quote conversationally, never as JSON, a code block or field/value pairs. For one item, say something like: \"You can return your [item] to [store] for [amount and currency], with no return fees. Want me to go ahead?\" Fill in only facts from this quote; if fees apply, state them instead, and explain whether the refund is issued now or after the store receives the item. Do not promise an arrival date unless provided. For several items, use a short readable list grouped by order, then the total and one question. After a clear yes, briefly say you're submitting the return and call confirm_return. Ask nothing else."
-      : "The store reviews these returns itself, so nothing can be submitted from chat. Let the customer know kindly and stop.",
+      ? canSubmit
+        ? "State that this is a quote and no refund has been sent. Explain it conversationally, never as JSON or a code block. For one item, say something like: \"Your estimated refund for [item] from [store] is [amount and currency]. No refund has been sent. Want me to go ahead?\" State any fees and whether the refund would be issued on submission or after the store receives the item. Do not promise an arrival date unless provided. For several items, use a short list grouped by order, then the total and one question. If they only asked to check or said not to submit, stop without asking for confirmation. After a clear yes to an eligible return, briefly say you're submitting the return and call confirm_return. Ask nothing else."
+        : "Show the expected refund, currency, items and any fees as a quote only. No return was submitted and no refund has been sent. The shopper must use the store's returns page or contact the store to continue. Do not ask to confirm or offer to submit in chat."
+      : "The store reviews these returns itself. This is a quote only: no return was submitted and no refund has been sent. Share the store's return instructions or policy when provided and stop. Do not call confirm_return.",
   };
 }
 
