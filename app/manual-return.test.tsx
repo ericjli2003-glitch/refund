@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { withHttpsAppOrigin } from "./test-https-origin";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   createStaticHandler,
@@ -62,9 +63,10 @@ async function render(path: string, cookie?: string) {
 
 test("MCP manual review opens store instructions without login, orders or a submission form", async (t) => {
   const verify = fixture(t, "https://sample.test/policies/returns");
-  const handoff = await manualReviewHandoff(shop);
+  const handoff = await withHttpsAppOrigin(() => manualReviewHandoff(shop));
   assert.ok(handoff.manualReviewUrl);
   const link = new URL(handoff.manualReviewUrl);
+  assert.equal(link.origin, "https://refund.test");
   assert.equal(link.pathname, `/manual-return/${shop}`);
   assert.equal(link.search, "");
   assert.equal(handoff.submissionAvailable, false);

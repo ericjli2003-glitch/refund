@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { withHttpsAppOrigin } from "./test-https-origin";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   createStaticHandler,
@@ -29,10 +30,12 @@ async function renderPage(
 }
 
 test("public connect page explains how to add Gooper.io and get a quote safely", async () => {
-  const html = await renderPage(ConnectAllStores, "/connect", connectLoader);
+  const html = await withHttpsAppOrigin(() =>
+    renderPage(ConnectAllStores, "/connect", connectLoader),
+  );
   assert.match(html, /https:\/\/chatgpt\.com\/plugins/);
   assert.match(html, /Add custom MCP server/);
-  assert.match(html, /\/mcp"/);
+  assert.match(html, /https:\/\/refund\.test\/mcp"/);
   assert.match(html, /verification code there, not in the chat/);
   assert.match(html, /without submitting/);
   assert.match(html, /quote is not a refund/);
