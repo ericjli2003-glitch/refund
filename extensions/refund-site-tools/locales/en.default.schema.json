@@ -2,7 +2,9 @@
   "refund_site_tools": {
     "name": "AI return assistance",
     "settings": {
-      "show_launcher": "Show the return button"
+      "show_launcher": "Show the return button",
+      "app_proxy_path": "Gooper app proxy path",
+      "app_proxy_path_info": "Leave /apps/refund unless you changed the App proxy URL in Shopify. If you did, enter only the path, for example /tools/returns."
     }
   }
 }

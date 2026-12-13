@@ -2,6 +2,7 @@
   const roots = Array.from(
     document.querySelectorAll("[data-refund-site-tools]"),
   );
+  const panelDefaults = new WeakMap();
 
   // Theme editor reloads can replace the entire block after the asset runs.
   document.addEventListener("click", (event) => {
@@ -22,20 +23,45 @@
 
   if (roots.length === 0) return;
 
+  function proxyPrefix(root) {
+    const value = root.dataset.proxyPrefix?.trim() || "/apps/refund";
+    // A theme setting is not an origin. Reject absolute URLs, protocol
+    // relative paths, URL-encoding, traversal, queries and fragments.
+    return /^\/(apps|a|community|tools)\/[a-zA-Z0-9_-]+$/.test(value) ? value : null;
+  }
+
+  for (const root of roots) {
+    const prefix = proxyPrefix(root);
+    const guide = root.querySelector("[data-refund-proxy-guide]");
+    if (guide) guide.textContent = prefix
+      ? `at ${prefix}/agents.md`
+      : "available through the Gooper.io connector or the store";
+    if (prefix) root.dataset.intakeMcpUrl = `${window.location.origin}${prefix}/mcp`;
+  }
+
   function readStore(root) {
     return {
-      domain: root.dataset.shopDomain || window.location.hostname,
+      domain: (root.dataset.shopDomain || window.location.hostname).toLowerCase(),
       name: root.dataset.shopName || window.location.hostname,
-      accountUrl: new URL(
-        root.dataset.accountUrl || "/account",
-        window.location.origin,
-      ).toString(),
       customerAuthenticated:
         root.dataset.customerAuthenticated === "true",
-      portalUrl: root.dataset.portalUrl,
-      intakeApiUrl: root.dataset.intakeApiUrl,
-      intakeMcpUrl: root.dataset.intakeMcpUrl,
+      portalUrl: panelDefault(root).portalUrl,
+      prefix: proxyPrefix(root),
     };
+  }
+
+  function panelDefault(root) {
+    let current = panelDefaults.get(root);
+    if (!current) {
+      const link = root.querySelector(".refund-site-tools__account-link");
+      const status = root.querySelector("[data-refund-status]");
+      current = {
+        portalUrl: root.dataset.portalUrl || link?.getAttribute("href"),
+        status: status?.textContent ?? "",
+      };
+      panelDefaults.set(root, current);
+    }
+    return current;
   }
 
   function openReturnPanel(root, request = {}) {
@@ -46,10 +72,10 @@
     const link = root.querySelector(".refund-site-tools__account-link");
     // Older embeds can lack an absolute portal URL. Always open the
     // panel, even when optional intent parameters cannot be appended.
-    const portalUrl = root.dataset.portalUrl || link?.getAttribute("href");
+    const initial = panelDefault(root);
     let url;
     try {
-      if (portalUrl) url = new URL(portalUrl, window.location.origin);
+      if (initial.portalUrl) url = new URL(initial.portalUrl, window.location.origin);
     } catch { /* Keep the server-rendered return link. */ }
     for (const field of ["orderName", "itemName"]) {
       if (url && typeof request[field] === "string") url.searchParams.set(field, request[field].slice(0, 120));
@@ -59,6 +85,8 @@
     if (status && requestedItem) {
       const prefix = root.dataset.intentPrefix || "Return request for";
       status.textContent = `${prefix} ${requestedItem}`;
+    } else if (status) {
+      status.textContent = initial.status;
     }
 
     if (dialog && typeof dialog.showModal === "function" && !dialog.open) {
@@ -68,16 +96,66 @@
     if (launcher) launcher.setAttribute("aria-expanded", "true");
   }
 
-  async function postJson(url, body) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+  async function proxyJson(store, route, body) {
+    if (!store.prefix) throw new Error("Gooper proxy path unavailable.");
+    const response = await fetch(new URL(`${store.prefix}/${route}`, window.location.origin), {
+      mode: "same-origin",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
       signal: AbortSignal.timeout(15_000),
+      headers: {
+        Accept: "application/json",
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
     });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "Gooper.io is unavailable.");
-    return payload;
+    if (!response.headers.get("content-type")?.includes("application/json"))
+      throw new Error("Gooper proxy did not return JSON.");
+    return { response, payload: await response.json() };
+  }
+
+  async function verifiedReadiness(store, connectionOnly = false) {
+    const { response, payload } = await proxyJson(
+      store,
+      connectionOnly ? "readiness.json?check=connection" : "readiness.json",
+    );
+    if (!response.ok || payload?.kind !== "gooper_storefront_readiness" ||
+      payload.connected !== true || payload.merchant?.shop !== store.domain ||
+      payload.pathPrefix !== store.prefix)
+      throw new Error("Gooper proxy did not identify this store.");
+    return { readiness: payload, readinessHttpStatus: response.status };
+  }
+
+  const recovery = "Use the visible return link or contact the merchant using the information on your order confirmation.";
+
+  async function returnOptions(store) {
+    try {
+      return {
+        ...(await verifiedReadiness(store)),
+        nextStep: "Use start_return. The customer must complete Shopify verification before purchase lookup.",
+      };
+    } catch {
+      return {
+        readiness: { status: "unavailable", recovery },
+        readinessHttpStatus: 503,
+        nextStep: recovery,
+      };
+    }
+  }
+
+  function validateDraft(store, result) {
+    const url = new URL(result?.continueUrl);
+    const portal = new URL(store.portalUrl, window.location.origin);
+    if (url.protocol !== "https:" || url.origin !== portal.origin ||
+      url.username || url.password ||
+      url.pathname !== `/returns/${store.domain}` ||
+      result.merchant?.shop !== store.domain ||
+      result.status !== "verification_required" ||
+      result.authenticationRequired !== true || result.confirmationRequired !== true ||
+      result.returnSubmitted !== false || result.refundSubmitted !== false)
+      throw new Error("Gooper proxy did not return a verified draft link.");
+    return url.href;
   }
 
   const modelContext = document.modelContext;
@@ -102,22 +180,12 @@
         readOnlyHint: true,
       },
       execute: async () => ({
-        ...(await fetch(
-          `${new URL(store.intakeApiUrl).origin}/api/merchant-readiness?merchant=${encodeURIComponent(store.domain)}`,
-          { signal: AbortSignal.timeout(15_000) },
-        ).then(async (response) => ({
-          readiness: await response.json(),
-          readinessHttpStatus: response.status,
-        })).catch(() => ({
-          readiness: { status: "unavailable", recovery: "Retry start_return or contact the merchant." },
-          readinessHttpStatus: 503,
-        }))),
+        ...(await returnOptions(store)),
         storeName: store.name,
         storeDomain: store.domain,
         returnsSupported: true,
         customerAuthenticated: store.customerAuthenticated,
         portalAuthenticationRequired: true,
-        nextStep: "Use start_return. The customer must complete Shopify verification before purchase lookup.",
       }),
     },
     {
@@ -148,6 +216,9 @@
       },
       execute: async (request = {}) => {
         try {
+          // A merchant may accidentally choose another app's proxy path.
+          // Check Gooper's merchant-bound response before sending any hints.
+          await verifiedReadiness(store, true);
           // Retry the same intent with the same key, including after navigation.
           // Store no order/item text or customer credentials in browser storage.
           const intent = JSON.stringify([store.domain, request.orderName || "", request.itemName || ""]);
@@ -160,26 +231,28 @@
             if (saved?.expiresAt > Date.now()) idempotencyKey = saved.key;
             sessionStorage.setItem(storageKey, JSON.stringify({ key: idempotencyKey, expiresAt: Date.now() + 25 * 60_000 }));
           } catch { /* Storage may be unavailable. Starting a new draft cannot submit money. */ }
-          const result = await postJson(store.intakeApiUrl, {
+          const { response, payload: result } = await proxyJson(store, "start-return", {
             idempotencyKey,
-            merchant: store.domain,
             orderName: request.orderName,
             itemName: request.itemName,
           });
+          if (!response.ok) throw new Error("Return draft unavailable.");
+          const continueUrl = validateDraft(store, result);
           openReturnPanel(root, request);
           const link = root.querySelector(".refund-site-tools__account-link");
-          if (link && result.continueUrl) link.href = result.continueUrl;
+          if (link) link.href = continueUrl;
           return {
             ...result,
             storeName: store.name,
             customerAuthenticated: store.customerAuthenticated,
           };
-        } catch (error) {
+        } catch {
+          openReturnPanel(root);
           return {
             isError: true,
             status: "temporarily_unavailable",
-            message: error instanceof Error ? error.message : "Gooper.io is unavailable.",
-            recovery: "Retry once. If it still fails, use the visible return link or contact the merchant.",
+            message: "The store's Gooper return tool is unavailable. No return or refund was submitted.",
+            recovery,
           };
         }
       },

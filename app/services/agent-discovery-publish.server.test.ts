@@ -100,7 +100,7 @@ test("the production declaration covers the app embed and proxy without extra ho
     assert.ok(value, `declare ${key}`);
     return JSON.parse(value);
   };
-  assert.deepEqual(entry("allowed_sources"), [origin.origin]);
+  assert.deepEqual(entry("allowed_sources"), []);
   assert.deepEqual(entry("allowed_navigation_hosts"), [origin.hostname]);
   assert.ok(readFileSync(
     "extensions/refund-site-tools/snippets/refund-app-origin.liquid",

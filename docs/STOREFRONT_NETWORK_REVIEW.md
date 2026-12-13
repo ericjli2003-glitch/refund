@@ -8,7 +8,7 @@ December 8, 2026, and delist/block new installs on January 1, 2027. Follow
 
 | Surface | What the online store uses | Declaration |
 | --- | --- | --- |
-| AI return assistance app embed | The store's site tools fetch `/api/merchant-readiness` and `/api/return-intake` on the Gooper application origin. Browser hosts that use the advertised intake MCP endpoint also reach Gooper. | `allowed_sources = ["https://gooper.io"]` |
+| AI return assistance app embed | The store's site tools fetch only its own Shopify app proxy: `/apps/refund/readiness.json` and `/apps/refund/start-return` by default. The optional intake MCP endpoint advertised by the embed uses the same Shopify proxy. No app code on the storefront calls an external origin. | `allowed_sources = []` |
 | **Start a return**, **Continue to my return**, and **Ask the store directly instead of using automated review** | Links use Gooper's `/start-return` and `/manual-return/<shop>`. The app proxy handoff and optional Gooper paragraph in the store's refund policy also link to Gooper. | `allowed_navigation_hosts = ["gooper.io"]` |
 | Shopify-served assets and app proxy | The theme extension JS/CSS are packaged assets served by Shopify. `/apps/refund` and its guide and manifest are on the merchant's storefront; a merchant can rename the proxy path. | No separate entry for Shopify's CDN, app proxy URL, or the merchant's own domain. |
 | Native account sign-in and embedded admin | The customer reaches Gooper first. Shopify login navigates from that top-level Gooper page, not from a storefront link. Shopify Admin calls, Partner API, email, and server hosting are not storefront fetches. | No Shopify account, Admin, Render, email service, wildcard, or other agent domains are needed here. |
@@ -25,7 +25,7 @@ add a broad fallback range.
 1. Use a dedicated development store with the **Network access testing**
    feature preview enabled and no other apps. Shopify combines all apps'
    declarations, so other apps can hide a missing host. Use a separate local
-   QA config for the actual dev origin and its declarations if it uses a tunnel.
+   QA config for the actual dev origin and its exact navigation host if it uses a tunnel.
    Regenerate the Liquid origin from that same config. Don't put a dev tunnel
    in the tracked production declaration.
 2. Keep `shopify app dev` running for this dev store while testing. Turn on
@@ -37,12 +37,15 @@ add a broad fallback range.
    don't publish or alter a merchant's live theme to test.
 3. Open and close **Start a return**, choose **Continue to my return**, and
    try the human-review instructions. Also visit the proxy's storefront
-   handoff and guide; if browser-native site tools are available, exercise
-   their readiness call and synthetic intake. The browser console should report
-   no Gooper-origin declaration violations, and Gooper links should have no
-   Shopify exit warning. Network access testing reports, not blocks; save the
-   header and console evidence. Repeat against the current candidate after
-   any storefront/config change and before resubmission.
+   handoff and guide. If browser-native Site Tools are available, exercise
+   both tools with synthetic data. Browser Network should show only
+   same-origin JSON requests for readiness and draft creation. The draft
+   yields a Gooper link to continue separately; nothing is submitted. The
+   console should report no Gooper-origin fetch violations. No navigation
+   interstitial is useful UX evidence, not proof that Shopify read the
+   navigation declaration. Network access testing reports, not blocks; save
+   the exact configuration, header and console evidence. Repeat against the
+   current candidate after a storefront/config change and before resubmission.
 4. Separately do the shopper flow on the unpublished draft theme in clean
    Chrome and Safari private sessions. Select current Shopify Customer Accounts,
    place and fulfill a test-gateway order using the reviewer's own inbox, open
@@ -56,6 +59,20 @@ add a broad fallback range.
 
 ## Access and compatibility
 
+- **Release order:** Publish the backend proxy handler first, then release the
+  matching Shopify theme extension and network declaration together after QA.
+  The legacy public intake/readiness APIs remain available for older embeds and
+  independent clients; this patch does not change those APIs.
+- **Custom app-proxy path:** Keep the app embed's **Gooper app proxy path** at
+  `/apps/refund` unless the merchant changed the Gooper **App proxy URL** in
+  Shopify Admin. If customized, use the same relative path in the embed,
+  such as `/tools/returns`. Allowed Shopify prefixes are `/a/`, `/apps/`,
+  `/community/`, and `/tools/`. A full URL does not work. App installation
+  and theme settings are separate, so changing the Admin value does not
+  automatically update the embed. Existing default embeds need no change. A
+  missing, invalid, or mismatched proxy does not affect the normal return
+  button or the receipt-based manual review. Site Tools do not send order
+  hints until the proxy identifies the current store and prefix.
 - Gooper does not request or use permission to write Shopify theme files.
   The supported app embed and app-proxy guide replace direct theme publishing.
   The optional, merchant-initiated refund-policy update is a separate Shopify
