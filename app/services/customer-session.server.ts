@@ -9,6 +9,7 @@ import { makeContinuation, returnHints } from "./return-intake.server";
 import { claimIntakeDraft } from "./return-draft.server";
 import {
   appOrigin,
+  canonicalCustomerLoginURL,
   customerIdentityHashes,
   digest,
   privateHeaders,
@@ -119,6 +120,9 @@ export async function discoverCustomerLogin(shop: string): Promise<Discovery> {
 }
 
 export async function startCustomerLogin(request: Request) {
+  const canonicalLogin = canonicalCustomerLoginURL(request.url);
+  if (canonicalLogin)
+    return redirect(canonicalLogin, { headers: privateHeaders });
   const url = new URL(request.url);
   const shop = await requireInstalledShop(url.searchParams.get("shop") || "");
   const hints = returnHints(url, shop);

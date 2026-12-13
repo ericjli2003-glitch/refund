@@ -14,6 +14,8 @@ import { publicReturnGuidance } from "./return-guidance.server";
 import prisma from "../db.server";
 import { storeInstallation } from "./store-platform.server";
 import { verifiedLinksAllowed } from "./verified-customer-returns.server";
+import { merchantReadiness } from "./merchant-readiness.server";
+import { resolveMerchant } from "./merchant-directory.server";
 
 // Whether the all-stores connector can return purchases at this store now.
 async function connectorReady(shop: string) {
@@ -47,6 +49,7 @@ export async function handleMerchantProxy(request: Request, path: string) {
     const known = [
       "",
       "start-return",
+      "readiness.json",
       "agents.md",
       "manifest.json",
       "ucp",
@@ -65,6 +68,33 @@ export async function handleMerchantProxy(request: Request, path: string) {
           Allow: route === "start-return" ? "GET, HEAD, POST" : "GET, HEAD",
         },
       });
+    if (route === "readiness.json") {
+      // The proxy signature and existing offline installation bind both the
+      // merchant and path. The storefront checks these before sending hints.
+      // Ignore any shopper ID; only public merchant settings belong here.
+      const merchant = await resolveMerchant(shop);
+      if (!merchant)
+        return Response.json(
+          { connected: false, status: "not_ready" },
+          { status: 404, headers: privateHeaders },
+        );
+      const connectionOnly =
+        new URL(request.url).searchParams.get("check") === "connection";
+      return Response.json(
+        {
+          ...(connectionOnly ? {} : await merchantReadiness(shop)),
+          kind: "gooper_storefront_readiness",
+          connected: true,
+          merchant,
+          pathPrefix,
+          siteTools: {
+            topLevelRegistrationRequired: true,
+            tools: ["get_store_return_options", "start_return"],
+          },
+        },
+        { headers: privateHeaders },
+      );
+    }
     if (route === "agents.md")
       return new Response(
         merchantAgentsMarkdown(

@@ -1,8 +1,8 @@
-import { AppProvider } from "@shopify/shopify-app-react-router/react";
 import type { LoaderFunctionArgs } from "react-router";
 import { redirect, useLoaderData } from "react-router";
 
 import { APP_STORE_URL } from "../../app-store";
+import { POLARIS_URL } from "../../polaris";
 import { login } from "../../shopify.server";
 import { loginErrorMessage } from "./error.server";
 
@@ -19,7 +19,8 @@ export default function Auth() {
   const { errors } = useLoaderData<typeof loader>();
 
   return (
-    <AppProvider embedded={false}>
+    <>
+      <script src={POLARIS_URL} />
       <s-page>
         <s-section heading="Install Gooper.io">
           <s-paragraph>
@@ -28,6 +29,6 @@ export default function Auth() {
           <s-button href={APP_STORE_URL}>Open the Shopify App Store</s-button>
         </s-section>
       </s-page>
-    </AppProvider>
+    </>
   );
 }
