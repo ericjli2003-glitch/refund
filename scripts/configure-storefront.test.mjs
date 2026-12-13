@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { storefrontConfig } from "./configure-storefront.mjs";
+import { storefrontConfig, storefrontScript } from "./configure-storefront.mjs";
 
 test("storefront origin follows the selected app configuration", () => {
   const config = storefrontConfig(
@@ -35,5 +35,12 @@ test("unsafe or ambiguous deployment URLs cannot be published to the storefront"
     storefrontConfig(
       'application_url = "https://a.example.com"\napplication_url = "https://b.example.com"',
     ),
+  );
+});
+
+test("oversize storefront scripts cannot be generated or deployed", () => {
+  assert.throws(
+    () => storefrontScript(`window.example = "${"a".repeat(10_000)}";`),
+    /10000 B limit/,
   );
 });

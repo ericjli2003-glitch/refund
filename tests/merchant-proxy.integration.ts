@@ -107,6 +107,8 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       shop,
       `Unexpected external request: ${url.origin}`,
     );
+    if (url.pathname === "/")
+      return new Response("<div data-refund-site-tools></div><script src='refund-site-tools.js'></script>");
     if (url.pathname === "/.well-known/openid-configuration")
       return Response.json({
         issuer,
@@ -384,19 +386,26 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
     res.redirect(301, `${proxyPath}/agents.md`),
   );
   app.use(express.json());
-  app.all(`${proxyPath}/*`, (req, res, next) => {
-    const path = req.path.slice(proxyPath.length + 1);
-    void handleMerchantProxy(
-      signedRequest(path, req.method === "POST" ? req.body : undefined),
-      path,
-    )
-      .then(async (response) => {
-        res.status(response.status);
-        response.headers.forEach((value, key) => res.setHeader(key, value));
-        res.send(await response.text());
-      })
-      .catch(next);
-  });
+  const customPath = "/tools/store-returns";
+  for (const prefix of [proxyPath, customPath]) {
+    app.all(`${prefix}/*`, (req, res, next) => {
+      const path = req.path.slice(prefix.length + 1);
+      const check = new URL(req.originalUrl, "http://127.0.0.1").searchParams.get("check");
+      void handleMerchantProxy(
+        signedRequest(path, req.method === "POST" ? req.body : undefined, {
+          ...(check === null ? {} : { check }),
+          path_prefix: prefix,
+        }),
+        path,
+      )
+        .then(async (response) => {
+          res.status(response.status);
+          response.headers.forEach((value, key) => res.setHeader(key, value));
+          res.send(await response.text());
+        })
+        .catch(next);
+    });
+  }
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -420,6 +429,7 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       currencyCode: "CAD",
       maxAutoRefundAmount: "100.00",
       returnWindowDays: 30,
+      returnInstructions: "Include the packing slip.",
     },
   });
   t.after(async () => {
@@ -446,7 +456,9 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       assert.match(response.headers.get("Content-Type")!, /text\/markdown/);
       const markdown = await response.text();
       assert.ok(markdown.includes(`https://${shop}${proxyPath}/mcp`));
-      assert.ok(markdown.includes("handles returns and refunds through Gooper.io"));
+      assert.ok(markdown.includes(`https://refund.test/manual-return/${shop}`));
+      assert.match(markdown, /Stop before looking up purchases or quoting/);
+      assert.match(markdown, /ChatGPT offers quotes only/);
       assert.ok(markdown.includes("MCP endpoint (streamable HTTP, OAuth): https://refund.test/mcp"));
       assert.ok(markdown.includes(`Store to pass as \`store\`: ${shop}`));
       assert.ok(markdown.includes("Without the connector: browser entry"));
@@ -583,6 +595,54 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
     },
   );
 
+  await t.test("the storefront readiness endpoint is same-origin, signed and contains only public store information", async () => {
+    for (const prefix of [proxyPath, customPath]) {
+      const response = await fetch(`${base}${prefix}/readiness.json`);
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("Cache-Control") ?? "", /no-store/);
+      assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
+      const raw = await response.text();
+      const info = JSON.parse(raw);
+      assert.equal(info.kind, "gooper_storefront_readiness");
+      assert.equal(info.status, "preflight_passed");
+      assert.equal(info.connected, true);
+      assert.equal(info.merchant.shop, shop);
+      assert.equal(info.pathPrefix, prefix);
+      assert.equal(info.checks.storefront, "embed_markup_detected");
+      assert.equal(info.checks.customerAuthorization, "requires_customer_verification");
+      assert.equal(info.returnInstructions, "Include the packing slip.");
+      assert.doesNotMatch(raw, /gid:\/\/shopify|orderName|fixture-(?:admin|customer)-token|fixture-code/);
+      const short = await (
+        await fetch(`${base}${prefix}/readiness.json?check=connection`)
+      ).json();
+      assert.equal(short.merchant.shop, shop);
+      assert.equal(short.pathPrefix, prefix);
+      assert.equal(short.checks, undefined);
+    }
+    const shopperId = await handleMerchantProxy(
+      signedRequest("readiness.json", undefined, { logged_in_customer_id: "721654987" }),
+      "readiness.json",
+    );
+    assert.equal(shopperId.status, 200);
+    assert.doesNotMatch(await shopperId.text(), /721654987/);
+    assert.equal((await handleMerchantProxy(
+      signedRequest("readiness.json", undefined, { shop: missingShop }),
+      "readiness.json",
+    )).status, 404);
+    assert.equal((await handleMerchantProxy(
+      new Request(`https://refund.test/proxy/refund/readiness.json?shop=${shop}`),
+      "readiness.json",
+    )).status, 400);
+    assert.equal((await handleMerchantProxy(
+      signedRequest("readiness.json", { merchant: missingShop }),
+      "readiness.json",
+    )).status, 405);
+    assert.equal(await prisma.returnDraft.count({ where: { shop } }), 0);
+    assert.equal(await prisma.customerReturnSession.count({ where: { shop } }), 0);
+    assert.equal(await prisma.agentReturn.count({ where: { shop } }), 0);
+    assert.equal(mutations.length, 0);
+  });
+
   const rpc = async (method: string, params: Record<string, unknown> = {}) => {
     const response = await fetch(`${base}${proxyPath}/mcp`, {
       method: "POST",
@@ -637,6 +697,18 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       });
       assert.equal(rest.status, 200);
       assert.equal((await rest.json()).correlationId, first.correlationId);
+      const customIntake = await fetch(`${base}${customPath}/start-return`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      assert.equal(customIntake.status, 200);
+      const customDraft = await customIntake.json();
+      assert.equal(customDraft.correlationId, first.correlationId);
+      assert.equal(customDraft.merchant.shop, shop);
+      assert.equal(customDraft.authenticationRequired, true);
+      assert.equal(customDraft.returnSubmitted, false);
+      assert.equal(customDraft.refundSubmitted, false);
       const conflict = await fetch(`${base}${proxyPath}/start-return`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -665,6 +737,13 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         "continuation",
         new URL(continuationUrl).searchParams.get("continuation")!,
       );
+      const alias = new URL(`${login.pathname}${login.search}`, "https://preview.refund.test");
+      const aliasResult = await startCustomerLogin(new Request(alias));
+      assert.equal(aliasResult.status, 302);
+      assert.equal(aliasResult.headers.get("Location"), login.href);
+      assert.equal(aliasResult.headers.get("Set-Cookie"), null);
+      assert.equal(await prisma.customerReturnSession.count({ where: { shop } }), 0);
+
       const pending = await startCustomerLogin(new Request(login));
       const authUrl = new URL(pending.headers.get("Location")!);
       nonce = authUrl.searchParams.get("nonce")!;

@@ -78,6 +78,12 @@ cannot finish cleanly are marked `NEEDS_ATTENTION` for merchant review.
 
 ## Local development
 
+Edit `storefront/refund-site-tools.js` for the Shopify launcher and hosted
+`/store-tools.js`. Run `npm run storefront:configure` and commit the generated
+extension asset alongside its source. Both deployment and CI enforce Shopify's
+10,000-byte limit. Run `npm run storefront:check` to detect stale output and
+`node --test scripts/storefront-launcher.test.mjs` to exercise the shipped file.
+
 Requirements: Node.js 22.18 or newer, Shopify CLI, and PostgreSQL.
 
 ```sh

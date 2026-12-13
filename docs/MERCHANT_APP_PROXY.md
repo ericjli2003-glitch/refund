@@ -42,6 +42,11 @@ by `app/routes/proxy.refund.$.ts` on the backend:
 - `GET /schema.json`: the exact `proxyIntakeSchema` JSON schema.
 - `POST /mcp`: `handleIntakeMcp` / `createIntakeMcpServer(shop)`, exposing only `start_return`.
 - `GET /start-return`: `merchantHandoffPage`, an explicit top-level portal link.
+- `GET /readiness.json`: preflight for the storefront Site Tools. The signed
+  shop and path identify the installation; `?check=connection` skips the
+  customer-account discovery probes and returns only installation metadata.
+  Neither response contains customer/order data. The browser checks this
+  connection before sending optional draft hints.
 - `POST /start-return`: existing `startReturnIntake`, accepting optional hints and UUID idempotency key.
 
 MCP/JSON bodies cannot select another merchant. Forged/stale/duplicate query

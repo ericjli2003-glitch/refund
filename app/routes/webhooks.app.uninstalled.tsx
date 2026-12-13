@@ -5,11 +5,17 @@ import db from "../db.server";
 export const action = async ({ request }: ActionFunctionArgs) => {
   const { shop, topic } = await authenticate.webhook(request);
 
+  if (topic !== "APP_UNINSTALLED") return new Response(null, { status: 400 });
   console.log(`Received ${topic} webhook for ${shop}`);
 
   // Deletions are idempotent, including when Shopify retries after the session
   // was removed by an earlier delivery.
   await db.$transaction([
+    // Keep only the anonymous security timeline for its normal retention period.
+    db.personalDataAccess.updateMany({
+      where: { shop },
+      data: { shop: "redacted", customerSubjectHash: null, resource: null },
+    }),
     db.merchantOpportunity.deleteMany({ where: { knownShop: shop } }),
     db.merchantDirectory.deleteMany({ where: { shop } }),
     db.agentStoreLinkRequest.deleteMany({ where: { shop } }),
