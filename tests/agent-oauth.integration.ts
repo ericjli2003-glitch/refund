@@ -26,6 +26,7 @@ import {
 import { getAgentAuthorizationRequest } from "../app/services/agent-oauth-flow.server";
 import { action as consentAction } from "../app/routes/agent.authorize.$requestId";
 import { action as mcpAction } from "../app/routes/mcp.$shop";
+import { action as connectorAction } from "../app/routes/mcp";
 import { action as mcpStoresAction } from "../app/routes/mcp.stores";
 import { action as connectEmailTapAction } from "../app/routes/verify.connect-email.$token";
 import { consentTapCsrf } from "../app/services/consent-email.server";
@@ -910,6 +911,125 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
       // Stores link only by email, and this store hasn't saved return rules yet.
       assert.equal(unlinkedBody.result.structuredContent.reason, "store_not_ready");
       assert.equal(unlinkedBody.result.structuredContent.nextTool, null);
+
+      await ctx.test("Claude /mcp: opt out, clarify a near match, then quote only after exact selection", async (qa) => {
+        const endpoint = "https://refund.test/mcp";
+        const scopes = "returns:read returns:quote";
+        const login = await start(scopes, { resource: endpoint });
+        const email = "buyer@example.test";
+        await confirmByCode(login, email);
+        const approval = await consent(login, "allow", { noCustomer: true });
+        const code = new URL(approval.headers.get("Location")!).searchParams.get("code")!;
+        const exchanged = await exchange(login, code, { resource: endpoint });
+        assert.equal(exchanged.status, 200);
+        const grant = await exchanged.json();
+        assert.equal(grant.scope, scopes);
+        const bearer = `Bearer ${grant.access_token}`;
+        const { connectionId: qaId } = await authorizeConnection(bearer, "returns:read");
+        const body = async (name: string, args: Record<string, unknown>) => {
+          const response = await connectorAction({
+            request: new Request(endpoint, {
+              method: "POST",
+              headers: {
+                Authorization: bearer,
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0", id: 1, method: "tools/call",
+                params: { name, arguments: args },
+              }),
+            }),
+            params: {}, context: {}, url: new URL(endpoint), pattern: "/mcp",
+          });
+          assert.equal(response.status, 200);
+          const { result } = await response.json();
+          assert.notEqual(result.isError, true, result.content[0].text);
+          return result.structuredContent ?? JSON.parse(result.content[0].text);
+        };
+        await prisma.storePolicy.create({
+          data: {
+            shop, returnRulesConfirmedAt: new Date(), verifiedStoreLinks: true,
+            automaticRefundsEnabled: true, currencyCode: "CAD",
+          },
+        });
+        qa.after(async () => {
+          await prisma.$transaction([
+            prisma.agentStoreLink.deleteMany({ where: { shop, connectionId: qaId } }),
+            prisma.storePolicy.deleteMany({ where: { shop } }),
+            prisma.returnDraft.deleteMany({ where: { shop } }),
+            prisma.personalDataAccess.deleteMany({ where: { shop } }),
+          ]);
+        });
+
+        // No live upstream. Permit only the four read-only Shopify operations
+        // needed for ownership, item availability and the estimate.
+        const product = "QA Return Test Item";
+        const order = { id: "gid://shopify/Order/1", name: "#1001", email };
+        const line = { id: "gid://shopify/LineItem/1" };
+        const money = (amount: string) => ({ amount, currencyCode: "CAD" });
+        const bag = (amount: string) => ({ presentmentMoney: money(amount), shopMoney: money(amount) });
+        const operations: string[] = [];
+        qa.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+          const req = new Request(input, init);
+          assert.equal(new URL(req.url).hostname, shop);
+          const { query, variables } = await req.json();
+          const operation = query.match(/\bquery\s+(\w+)/)?.[1];
+          operations.push(operation);
+          assert.doesNotMatch(query, /\bmutation\b/);
+          const data = (payload: unknown) => Response.json({ data: payload });
+          if (operation === "OrdersForEmailCheck" || operation === "VerifiedCustomerOrders") {
+            assert.equal(variables.query, `email:"${email}"`);
+            return data({ orders: { nodes: [
+              { ...order, processedAt: new Date().toISOString(), customer: null,
+                lineItems: { nodes: [{ ...line, title: product, discountedTotalSet: bag("35.00") }] } },
+              { id: "gid://shopify/Order/2", email: "another@example.test" },
+            ] } });
+          }
+          if (operation === "VerifiedReturnableFulfillments") {
+            assert.deepEqual(variables, { o0: order.id });
+            return data({ o0: { nodes: [{ returnableFulfillmentLineItems: { nodes: [{
+              quantity: 1, fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/1", lineItem: line },
+            }] } }] } });
+          }
+          assert.equal(operation, "VerifiedReturnCalculation");
+          assert.equal(variables.input.orderId, order.id);
+          return data({ returnCalculate: {
+            returnLineItems: [{ quantity: 1, fulfillmentLineItem: { lineItem: line },
+              subtotalSet: bag("35.00"), totalTaxSet: bag("0.00"), restockingFee: null }],
+            returnShippingFee: null,
+          } });
+        });
+
+        const manual = await body("find_store", { merchant: shop, manualReview: true });
+        assert.equal(manual.manualReviewUrl, `https://refund.test/manual-return/${shop}`);
+        assert.equal(manual.manualReviewUrlPurpose, "instructions_only");
+        assert.equal(manual.submissionAvailable, false);
+        assert.match(manual.nextStep, /receipt or order confirmation.*no form.*cannot submit/);
+        assert.equal(manual.merchantContacted, false);
+        assert.equal(manual.returnSubmitted, false);
+        assert.equal(manual.refundSubmitted, false);
+        const suggestion = await body("find_store", { merchant: "OAuth CI" });
+        assert.equal(suggestion.selectionRequired, true);
+        assert.match(suggestion.question, /Did you mean OAuth CI Store/);
+        assert.deepEqual(operations, []);
+        assert.equal(await prisma.agentStoreLink.count({ where: { connectionId: qaId } }), 0);
+        assert.equal(await prisma.returnDraft.count({ where: { shop } }), 0);
+
+        // A separate affirmative automated request selects the exact store.
+        const found = await body("find_returnable_items", { store: shop, query: product });
+        assert.equal(found.selectionRequired, false);
+        assert.deepEqual(found.orders.map((entry: { orderName: string }) => entry.orderName), [order.name]);
+        const quote = await body("quote_return", { store: shop, returning: [{ product, order: "#1001" }] });
+        assert.equal(quote.orderName, order.name);
+        assert.equal(quote.items[0].title, product);
+        assert.deepEqual(quote.expectedRefund, money("35.00"));
+        assert.equal(quote.needsConfirmation, true);
+        assert.ok(quote.quoteId);
+        assert.equal(quote.quoteToken, undefined);
+        assert.equal(operations.filter((op) => op === "VerifiedReturnCalculation").length, 1);
+        assert.equal(await prisma.agentReturn.count({ where: { shop } }), 0);
+      });
 
       // A store linked by Shopify sign-in before linking went email-only keeps
       // working while that sign-in lasts.

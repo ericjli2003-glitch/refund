@@ -190,7 +190,9 @@ export function createAgentOAuthProvider(): OAuthServerProvider {
                 : []),
             ],
             response_types: ["code"],
-            scope: agentScopes.join(" "),
+            scope: agentScopes
+              .filter((scope) => assistants[0] !== "ChatGPT" || scope !== "returns:submit")
+              .join(" "),
           };
           await prisma.agentOAuthClient.create({
             data: {
@@ -229,7 +231,10 @@ export function createAgentOAuthProvider(): OAuthServerProvider {
       }
       let scopes: string[];
       try {
-        scopes = checkedScopes(params.scopes);
+        const quoteOnly = assistantForRedirect(params.redirectUri) === "ChatGPT";
+        scopes = checkedScopes(params.scopes)
+          .filter((scope) => !quoteOnly || scope !== "returns:submit");
+        if (scopes.length === 0) throw new Error("No supported scopes requested.");
       } catch {
         throw new InvalidScopeError("Unsupported Gooper.io permissions.");
       }

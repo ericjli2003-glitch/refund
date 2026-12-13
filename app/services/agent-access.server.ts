@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
+import { callbackAllowsReturnSubmission } from "./assistant-callback.server";
 import { normalizeShopDomain } from "./customer-account.server";
 import {
   installedStores,
@@ -45,6 +46,14 @@ export class AgentAccessError extends Error {
       code === "insufficient_scope"
         ? "The customer has not granted this assistant permission for this action."
         : "Customer-approved assistant access is required or has expired.",
+    );
+  }
+}
+
+export class AgentSubmitUnavailableError extends Error {
+  constructor() {
+    super(
+      "This connection can check return options but cannot submit a return. Use the store’s returns page or contact the store. Nothing was submitted.",
     );
   }
 }
@@ -210,6 +219,11 @@ export async function authorizeConnection(
     grant.scopes.some((scope) => !agentScopes.includes(scope as AgentScope))
   )
     throw new AgentAccessError("invalid_token");
+  if (
+    requiredScope === "returns:submit" &&
+    !(await registeredClientAllowsReturnSubmission(grant.clientId))
+  )
+    throw new AgentSubmitUnavailableError();
   if (requiredScope && !grant.scopes.includes(requiredScope))
     throw new AgentAccessError("insufficient_scope", requiredScope);
   return {
@@ -217,6 +231,27 @@ export async function authorizeConnection(
     clientId: grant.clientId,
     scopes: grant.scopes,
   };
+}
+
+// The trusted client id comes from the validated access grant. The sealed
+// registration recorded its callbacks before OAuth checked the exact callback,
+// client and PKCE verifier at code exchange. Existing grants may still list a
+// submit scope, so enforce the host restriction on every submit request too.
+export async function registeredClientAllowsReturnSubmission(clientId: string) {
+  try {
+    const client = await prisma.agentOAuthClient.findUnique({
+      where: { id: clientId },
+      select: { sealedInformation: true },
+    });
+    if (!client) return false;
+    const info = JSON.parse(
+      unseal(client.sealedInformation, `agent-client:${clientId}`),
+    );
+    return info.client_id === clientId &&
+      callbackAllowsReturnSubmission(info.redirect_uris);
+  } catch {
+    return false;
+  }
 }
 
 type StoreLinkState = {
