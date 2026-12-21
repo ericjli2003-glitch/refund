@@ -31,6 +31,8 @@ model Session {
   emailVerified       Boolean?  @default(false)
   refreshToken        String?
   refreshTokenExpires DateTime?
+  // Legacy sessions predate the lifecycle guard and have no known start.
+  lastAuthenticatedAt DateTime? @default(now())
 }
 
 model StorePolicy {

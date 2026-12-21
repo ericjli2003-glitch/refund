@@ -114,6 +114,32 @@ export async function planStatus(admin: AdminGraphql) {
 export const planSelectionPath = (appHandle: string) =>
   `shopify://admin/charges/${encodeURIComponent(appHandle)}/pricing_plans`;
 
+const requestPlans = new WeakMap<Request, Promise<PlanStatus>>();
+
+// Child loaders can run independently and actions run before revalidation.
+// Check the current installation before reading merchant data or making changes.
+export async function requireAppPlan<
+  T extends {
+    admin: AdminGraphql;
+    redirect: (url: string, options: { target: "_top" }) => Response;
+  },
+>(context: T, request: Request) {
+  let pending = requestPlans.get(request);
+  if (!pending) {
+    pending = planStatus(context.admin);
+    requestPlans.set(request, pending);
+  }
+  const { appHandle, plan } = await pending;
+  if (!plan)
+    throw context.redirect(planSelectionPath(appHandle), { target: "_top" });
+  return { ...context, appHandle, plan };
+}
+
+export async function authenticatePlanAdmin(request: Request) {
+  const { authenticate } = await import("../shopify.server");
+  return requireAppPlan(await authenticate.admin(request), request);
+}
+
 // The same page as a plain URL, for a link the merchant clicks.
 export const planSelectionUrl = (shop: string, appHandle: string) =>
   `https://admin.shopify.com/store/${encodeURIComponent(
