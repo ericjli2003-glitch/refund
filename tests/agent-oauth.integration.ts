@@ -708,15 +708,16 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           else process.env[name] = value;
       });
       const realFetch = globalThis.fetch.bind(globalThis);
-      const emails: Array<{ subject: string; text: string }> = [];
+      const emails: Array<{ to: string[]; subject: string; text: string; html: string }> = [];
       const resend = ctx.mock.method(
         globalThis,
         "fetch",
         async (input: string | URL | Request, init?: RequestInit) => {
-          if (String(input).startsWith("https://api.resend.com/")) {
+          if (String(input) === "https://api.resend.com/emails") {
             emails.push(JSON.parse(String(init?.body)));
             return Response.json({ id: "ci" });
           }
+          assert.equal(new URL(input instanceof Request ? input.url : input).origin, base);
           return realFetch(input, init);
         },
       );
@@ -758,6 +759,33 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           true,
         );
       };
+
+      await ctx.test("reviewer email code on /mcp is single-use and bound to the consent request", async () => {
+        const endpoint = "https://refund.test/mcp";
+        const address = `reviewer-${randomUUID()}@example.test`;
+        const reviewer = await start("returns:read", { resource: endpoint });
+        const other = await start("returns:read", { resource: endpoint });
+        const before = emails.length;
+        assert.ok((await emailStep(reviewer, { intent: "send", email: address })).ok);
+        assert.equal(emails.length, before + 1);
+        const mail = emails[before];
+        assert.deepEqual(mail.to, [address]);
+        const code = /^(\d{6}) is your Gooper\.io code$/.exec(mail.subject)?.[1];
+        assert.ok(code && mail.text.includes(code) && mail.html.includes(code));
+        const check = await pendingCheck(reviewer);
+        const verify = { intent: "verify", checkId: check.id, code };
+        assert.equal((await emailStep(other, verify)).ok, false);
+        await assert.rejects(consent(reviewer, "allow", { noCustomer: true }), responseStatus(400));
+        assert.ok((await emailStep(reviewer, verify)).ok);
+        assert.equal((await emailStep(reviewer, verify)).ok, false);
+        const approved = await consent(reviewer, "allow", { noCustomer: true });
+        const authCode = new URL(approved.headers.get("Location")!).searchParams.get("code")!;
+        const exchanged = await exchange(reviewer, authCode, { resource: endpoint });
+        assert.equal(exchanged.status, 200);
+        assert.equal((await exchanged.json()).scope, "returns:read");
+        assert.equal(await prisma.consentEmailCheck.count({ where: { requestId: reviewer.flow.id } }), 0);
+        await consent(other, "deny", { noCustomer: true });
+      });
 
       const flow = await start("returns:read returns:quote", {
         resource: allStores,

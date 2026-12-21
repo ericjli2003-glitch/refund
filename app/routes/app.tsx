@@ -4,20 +4,13 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 
 import { POLARIS_URL } from "../polaris";
-import { authenticate } from "../shopify.server";
 import {
-  planSelectionPath,
+  authenticatePlanAdmin,
   planSelectionUrl,
-  planStatus,
 } from "../services/app-plan.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { admin, session, redirect } = await authenticate.admin(request);
-
-  // Merchants choose a plan on Shopify's hosted page before using Gooper.io,
-  // including after a reinstall, which cancels the previous subscription.
-  const { appHandle, plan } = await planStatus(admin);
-  if (!plan) throw redirect(planSelectionPath(appHandle), { target: "_top" });
+  const { session, appHandle, plan } = await authenticatePlanAdmin(request);
 
   return {
     // eslint-disable-next-line no-undef

@@ -1,5 +1,6 @@
 import type { ActionFunctionArgs } from "react-router";
 
+import { eraseShop, matchesShop } from "../services/shopify-erasure.server";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { customerIdentityHashes } from "../services/customer-security.server";
@@ -13,14 +14,23 @@ function customerIdFromPayload(payload: Record<string, unknown>) {
   }
 
   const id = customer.id;
-  return typeof id === "string" || typeof id === "number" ? String(id) : null;
+  if (typeof id === "number" && !Number.isSafeInteger(id)) return null;
+  return (typeof id === "string" || typeof id === "number") &&
+    /^(?:gid:\/\/shopify\/Customer\/)?[1-9]\d*$/.test(String(id))
+    ? String(id)
+    : null;
 }
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { payload, shop, topic, webhookId } =
+  const { payload, shop, topic, webhookId, triggeredAt } =
     await authenticate.webhook(request);
   if (!["CUSTOMERS_DATA_REQUEST", "CUSTOMERS_REDACT", "SHOP_REDACT"].includes(String(topic)))
     return new Response(null, { status: 400 });
+  if (!matchesShop(shop, payload?.shop_domain)) return new Response(null, { status: 400 });
+  if (topic === "SHOP_REDACT") {
+    if ("customer" in payload) return new Response(null, { status: 400 });
+    return eraseShop(shop, triggeredAt);
+  }
   const numericCustomerId = customerIdFromPayload(payload);
   // Match every configured secret so records hashed before a rotation are
   // still redacted and reported, not silently missed.
@@ -205,35 +215,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // A retry of an already delivered request keeps its original snapshot.
       update: {},
     });
-  }
-
-  if (topic === "SHOP_REDACT") {
-    await prisma.$transaction([
-      // Keep only the anonymous security timeline for its normal retention period.
-      prisma.personalDataAccess.updateMany({
-        where: { shop },
-        data: { shop: "redacted", customerSubjectHash: null, resource: null },
-      }),
-      prisma.merchantOpportunity.deleteMany({ where: { knownShop: shop } }),
-      prisma.merchantDirectory.deleteMany({ where: { shop } }),
-      prisma.agentStoreLinkRequest.deleteMany({ where: { shop } }),
-      prisma.agentStoreLink.deleteMany({ where: { shop } }),
-      prisma.emailVerification.deleteMany({ where: { shop } }),
-      prisma.connectionEmail.deleteMany({ where: { sourceShop: shop } }),
-      prisma.customerReturnSession.deleteMany({ where: { shop } }),
-      prisma.returnDraft.deleteMany({ where: { shop } }),
-      prisma.agentOAuthRequest.deleteMany({ where: { shop } }),
-      prisma.agentReturn.deleteMany({ where: { shop } }),
-      prisma.fundedReturnSandbox.deleteMany({ where: { shop } }),
-      prisma.fundedPaymentEvent.deleteMany({ where: { shop } }),
-      prisma.fundedPaymentIntent.deleteMany({ where: { shop } }),
-      prisma.fundedSandboxProviderPayment.deleteMany({ where: { shop } }),
-      prisma.fundedEntitlement.deleteMany({ where: { shop } }),
-      prisma.privacyRequest.deleteMany({ where: { shop } }),
-      prisma.webhookReceipt.deleteMany({ where: { shop } }),
-      prisma.storePolicy.deleteMany({ where: { shop } }),
-      prisma.session.deleteMany({ where: { shop } }),
-    ]);
   }
 
   return new Response();

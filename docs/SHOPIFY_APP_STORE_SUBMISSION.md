@@ -128,11 +128,9 @@ you submit. The review needs:
 - **A customer account on that store** with a paid, fulfilled, returnable order
   placed through the test payment gateway, and a second such order for the
   two-order return.
-- **The inbox for that customer's email address.** Shopify customer sign-in
-  sends a one-time code there, and Gooper.io's email confirmation is a button
-  sent there, so the reviewer can't finish without it. Use a dedicated mailbox
-  that opens with only a password (no phone or second-device check), and keep
-  it for reviews only.
+- **A dedicated review inbox for that customer.** Verify access in a clean
+  browser. Gooper.io sends its own six-digit consent code. Any Shopify customer
+  sign-in code is separate. Keep credentials, codes and links out of logs.
 - **An AI assistant account** that can add a custom connector (Claude or
   ChatGPT), unless the reviewer is told to use their own.
 
@@ -151,8 +149,11 @@ Draft text for the testing-instructions field (fill the bracketed values):
 >    Shopify sign-in codes and Gooper.io's confirmation email arrive there.
 > 4. In Claude (claude.ai, Customize > Connectors) add a custom connector named
 >    Gooper.io with the URL https://gooper.io/mcp and connect. [Or: sign in to
->    Claude with [email] / [password].] Approve the connection with the
->    customer email above and press the confirmation button in that inbox.
+>    Claude with [email] / [password].] Under **Confirm your email**, enter the
+>    customer email above and select **Send code**. Enter the six-digit code
+>    from Gooper.io within 15 minutes and select **Confirm**. Alternatively,
+>    open the email on another device and choose the number shown on the
+>    consent page. Select **Allow Claude access** and finish connecting.
 > 5. Ask: "I'd like to return my [product] from [store name]." The assistant
 >    shows the items, any fees and the refund total, and asks before
 >    submitting. Say yes. The refund goes to the original (test) payment.

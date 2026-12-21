@@ -11,17 +11,17 @@ import {
   useSubmit,
 } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { authenticate } from "../shopify.server";
+import { authenticatePlanAdmin } from "../services/app-plan.server";
 import {
   fundedReturnsAction,
   fundedReturnsLoader,
 } from "../services/funded-returns-admin.server";
 
 export const loader = ({ request }: LoaderFunctionArgs) =>
-  fundedReturnsLoader(request, authenticate.admin);
+  fundedReturnsLoader(request, authenticatePlanAdmin);
 
 export const action = ({ request }: ActionFunctionArgs) =>
-  fundedReturnsAction(request, authenticate.admin);
+  fundedReturnsAction(request, authenticatePlanAdmin);
 
 export default function FundedReturnsSandbox() {
   const { cases, payments, orders, ordersError, funded, actionId } =
