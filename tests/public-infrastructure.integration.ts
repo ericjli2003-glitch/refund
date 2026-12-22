@@ -241,7 +241,7 @@ test("public infrastructure enforces shared limits and maintains installed merch
             renewals++;
           },
         );
-        assert.deepEqual(result, { refreshed: 54, failed: 1 });
+        assert.deepEqual(result, { refreshed: 54, failed: 1, deferredReview: 0 });
         assert.equal(renewals, 55);
         const profile = await prisma.merchantDirectory.findUniqueOrThrow({
           where: { shop: shops[0] },
@@ -283,7 +283,7 @@ test("public infrastructure enforces shared limits and maintains installed merch
         await renew!();
         entered();
         await blocked;
-        return { refreshed: 1, failed: 0 };
+        return { refreshed: 1, failed: 0, deferredReview: 0 };
       });
       await Promise.race([started, first]);
       try {
@@ -294,7 +294,7 @@ test("public infrastructure enforces shared limits and maintains installed merch
           null,
         );
         release();
-        assert.deepEqual(await first, { refreshed: 1, failed: 0 });
+        assert.deepEqual(await first, { refreshed: 1, failed: 0, deferredReview: 0 });
         assert.equal(await runMerchantMaintenance(), null);
         await prisma.maintenanceLease.update({
           where: { key: "merchant-directory" },

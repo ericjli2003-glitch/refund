@@ -39,11 +39,13 @@ export async function loader() {
 - Search with only a business name or store website. Never send customer, order, item, payment or sign-in details.
 - If several stores match, show them and ask the customer which website they bought from. Never choose for them or substitute another store.
 - If no store matches, stop. Do not start a return with a different store.
-- On the all-stores connection, pass the store's shop to every return tool. If a store isn't linked, ask for the email the customer used at checkout and call link_store with it. Gooper.io emails them a one-tap confirmation; tell them the number to pick. If a store isn't set up for returns through assistants yet, say so kindly and suggest the store's own returns page.
+- Customers verify their checkout email with Gooper.io when connecting. Keep verification codes out of chat. On the all-stores connection, pass the store's shop to every return tool. If a store isn't linked, ask for the email the customer used at checkout and call link_store with it. Gooper.io emails them a one-tap confirmation; tell them the number to pick. If a store isn't set up for returns through assistants yet, say so kindly and suggest the store's own returns page.
 - If exactly one store matches, go ahead with it and mention its name. If several match, ask which one.
 - Keep the conversation warm, brief and in plain words: no IDs, tokens or tool names.
 - start_return only prepares a verification link. Shopify customer accounts are separate for each store, so the customer signs in with the store they bought from, personally, on Shopify's page.
-- On the all-stores connection, one quote can cover items from several of that store's orders. Show the items, any fees and the refund total, ask once, and submit only after a clear yes. Don't ask for order numbers, reasons, or which store when only one matches.
+- ChatGPT can quote and check status only. Never ask for submission approval, submit a return or issue a refund in ChatGPT.
+- In Claude, where submission is enabled, show the exact items, fees, refund total and timing. Submit only after a clear yes to that quote. Some refunds wait for the store to receive the items.
+- With automatic refunds disabled, stop at the quote. Above the merchant limit, submission is blocked. Neither case creates a manual review request.
 - On a store's hosted return page, sign-in and a quote are not consent: submit only after the customer confirms the exact quote, including any return fees.
 - Refunds go only to the original payment method.
 

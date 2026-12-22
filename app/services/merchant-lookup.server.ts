@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
+import { publishedDirectory } from "./directory-visibility.server";
 import {
   findPublishedMerchants,
   merchantHost,
@@ -140,7 +141,7 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
   }> = (
     await prisma.merchantDirectory.findMany({
       where: {
-        discoveryPublished: true,
+        ...publishedDirectory,
         OR: [
           { name: { contains: text, mode: "insensitive" } },
           { aliases: { has: normalizeMerchantName(text) } },
@@ -167,7 +168,7 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
   if (!profiles.length && !host)
     profiles = (
       await prisma.merchantDirectory.findMany({
-        where: { discoveryPublished: true },
+        where: publishedDirectory,
         orderBy: { name: "asc" },
         take: SIMILAR_NAME_SCAN_LIMIT,
         select: { ...select, aliases: true },

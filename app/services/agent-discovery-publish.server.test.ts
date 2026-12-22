@@ -112,11 +112,22 @@ test("the production declaration covers the app embed and proxy without extra ho
 
 test("only the Customer Account scopes used for ownership, order lookup and return requests are configured", () => {
   const expected = ["customer_read_customers", "customer_read_orders", "customer_write_customers"];
-  for (const filename of ["shopify.app.toml", ".env.example", "render.yaml"]) {
+  for (const filename of ["shopify.app.toml", ".env.example", "render.yaml", "docs/SHOPIFY_APP_STORE_SUBMISSION.md"]) {
     assert.deepEqual(
       [...new Set(readFileSync(filename, "utf8").match(/\bcustomer_(?:read|write)_[a-z_]+\b/g))].sort(),
       expected,
       filename,
     );
   }
+});
+
+test("the review guide documents required and optional scopes separately", () => {
+  const guide = readFileSync("docs/SHOPIFY_APP_STORE_SUBMISSION.md", "utf8");
+  const config = readFileSync("shopify.app.toml", "utf8");
+  const required = config.match(/^scopes = "([^"]+)"/m)?.[1].split(",");
+  assert.ok(required && required.length > 0);
+  const rows = Array.from(guide.matchAll(/^\| `([a-z_]+)` +\|/gm), m => m[1]);
+  assert.deepEqual(rows.sort(), required.sort());
+  assert.match(guide, /Optional access[^\n]*`write_legal_policies`/);
+  assert.match(guide, /ChatGPT can quote and check status but cannot submit/);
 });

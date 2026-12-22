@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import prisma from "../app/db.server";
+import { searchPublishedMerchants } from "../app/services/merchant-lookup.server";
+import { refreshInstalledMerchants } from "../app/services/merchant-maintenance.server";
+import { loader as profile } from "../app/routes/stores.$shop";
 import {
   provisionMerchant,
   resolveMerchant,
@@ -111,6 +114,49 @@ try {
   );
   await prisma.session.deleteMany({ where: { shop: shops[0] } });
   assert.deepEqual(await findPublishedMerchants(name), []);
+  // A reserved fixture and an ordinary store with "test" in its domain.
+  const fixture = "app-review-8b53d388-r12345-a0-primary.myshopify.com";
+  const qa = "testing-bl7vdfur.myshopify.com";
+  const regular = "test-" + shops[0];
+  const old = new Date(Date.now() - 30 * 86_400_000);
+  for (const shop of [fixture, qa, regular]) {
+    await prisma.session.create({
+      data: {
+        id: "offline_" + shop, shop, isOnline: false, state: "test",
+        accessToken: "test-only-never-sent", expires: old, lastAuthenticatedAt: null,
+      },
+    });
+    shops.push(shop);
+    await provisionMerchant(shop, admin(shop));
+  }
+  assert.deepEqual((await findPublishedMerchants(name)).map(p => p.shop), [regular]);
+  assert.deepEqual((await searchPublishedMerchants(name.slice(0, 14))).map(p => p.shop), [regular]);
+  for (const shop of [fixture, qa]) {
+    assert.deepEqual(await searchPublishedMerchants(shop), []);
+    assert.deepEqual(await findPublishedMerchants(shop), []);
+    assert.equal((await resolveMerchant(shop))?.shop, shop);
+    await assert.rejects(
+      profile({
+        request: new Request("https://refund.test/stores/" + shop),
+        url: new URL("https://refund.test/stores/" + shop),
+        pattern: "/stores/:shop", context: {}, params: { shop },
+      }),
+      (error: unknown) => error instanceof Response && error.status === 404,
+    );
+  }
+  const refreshed = new Set<string>();
+  const refresh = async (shop: string) => { refreshed.add(shop); };
+  const sweep = await refreshInstalledMerchants(refresh);
+  assert.equal(sweep.deferredReview, 1);
+  assert.ok(refreshed.has(regular) && refreshed.has(qa) && !refreshed.has(fixture));
+  await prisma.session.update({
+    where: { id: "offline_" + fixture },
+    data: { lastAuthenticatedAt: new Date() },
+  });
+  await refreshInstalledMerchants(refresh);
+  assert.ok(refreshed.has(fixture));
+  assert.equal((await resolveMerchant(fixture))?.shop, fixture);
+  console.log("Passed: private fixtures, direct access, dormant deferral and renewed sync.");
   console.log(
     "Passed: automatic provisioning, store currency, preservation of settings, publication scope, alias resolution, ambiguity, uninstall visibility.",
   );

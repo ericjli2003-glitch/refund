@@ -6,6 +6,15 @@ interactive authentication, webhook authentication and customer OAuth.
 Routine reuse of a valid token is silent. Events omit shop identifiers,
 session data and error bodies.
 
+The directory sweep reports `deferredReview` separately from successes and
+failures. It defers only private automated review fixtures whose offline
+access expired more than seven days ago and which have no newer sign-in
+within that window. Reopening the app and reauthenticating resumes the
+sweep. Webhooks and interactive access continue to work independently.
+No merchant session is deleted or marked uninstalled on this evidence.
+For regular merchants, even long-expired credentials still go through the
+SDK refresh path and failures still trigger the shorter retry interval.
+
 | Outcome | What to check |
 | --- | --- |
 | `refreshed` | The SDK obtained a replacement and storage confirmed the save. |

@@ -557,7 +557,7 @@ test("a submittable quote always asks the customer once before anything moves", 
   assert.equal(estimate.needsConfirmation, false);
   assert.equal(estimate.returnSubmitted, false);
   assert.equal(estimate.refundSubmitted, false);
-  assert.match(estimate.nextStep, /store reviews these returns itself/);
+  assert.match(estimate.nextStep, /Nothing was queued for review/);
   assert.match(estimate.nextStep, /Do not call confirm_return/);
   const chatGpt = chatQuoteNextStep({ submissionAvailable: true }, false);
   assert.equal(chatGpt.submissionAvailable, false);

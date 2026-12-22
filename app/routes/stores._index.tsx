@@ -72,13 +72,15 @@ export default function Stores() {
         <p className={styles.eyebrow}>Customer returns</p>
         <h1>Find your store.</h1>
         <p>
-          Choose the store you bought from. You’ll verify your purchase with
-          Shopify before viewing your orders.
+          Choose the store you bought from. In the browser portal, sign in
+          with your Shopify customer account to view orders.
         </p>
         <p>
           Prefer to do it in chat?{" "}
           <a href="/connect">Use Gooper.io in ChatGPT or Claude</a>. One
-          connection works with every store listed here.
+          connection works with every store listed here. Verify your checkout
+          email to see orders. ChatGPT can quote and check status only.
+          Claude can submit eligible returns after you confirm the exact quote.
         </p>
         <Form method="post">
           <label>
