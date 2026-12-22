@@ -256,7 +256,7 @@ test("provisioning without a currency fails before creating return rules", async
 });
 
 test("removal clears exactly what a Shopify uninstall clears, with the Wix installation for the session", async (t) => {
-  const source = readFileSync(new URL("../../routes/webhooks.app.uninstalled.tsx", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../shopify-erasure.server.ts", import.meta.url), "utf8");
   const shopifyTables = [...source.matchAll(/db\.(\w+)\.deleteMany\(/g)].map(([, table]) => table);
   assert.ok(shopifyTables.includes("session") && shopifyTables.length > 10);
   const expected = shopifyTables.map((table) => (table === "session" ? "wixInstallation" : table));

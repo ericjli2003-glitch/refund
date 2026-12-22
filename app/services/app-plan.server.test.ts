@@ -5,6 +5,7 @@ import {
   planSelectionPath,
   planSelectionUrl,
   planStatusFrom,
+  requireAppPlan,
 } from "./app-plan.server";
 
 const installation = (
@@ -109,6 +110,72 @@ test("a subscription that isn't active doesn't count as a plan", () => {
 
 test("a missing app handle fails rather than linking to a broken page", () => {
   assert.throws(() => planStatusFrom(installation([], null)), /app handle/);
+});
+
+test("decline and reinstall require fresh approval on Shopify's hosted page", async () => {
+  const starter = { name: "Starter", status: "ACTIVE" };
+  const growth = { name: "Growth", status: "ACTIVE" };
+  const snapshots = [
+    installation([{ ...starter, status: "DECLINED" }]),
+    installation([starter]),
+    installation([{ ...growth, status: "DECLINED" }, starter]),
+    installation([{ ...starter, status: "CANCELLED" }]),
+    installation([]),
+    installation([growth]),
+  ];
+  const redirectResponse = new Response(null, { status: 302 });
+  const context = {
+    admin: {
+      async graphql(query: string) {
+        assert.match(query, /query AppPlan/);
+        assert.match(query, /currentAppInstallation/);
+        assert.doesNotMatch(query, /mutation/);
+        return Response.json({ data: snapshots.shift() });
+      },
+    },
+    redirect(url: string, options: { target: "_top" }) {
+      assert.equal(url, "shopify://admin/charges/gooper-io/pricing_plans");
+      assert.equal(options.target, "_top");
+      return redirectResponse;
+    },
+  };
+  const check = (request = new Request("https://example.test/app")) =>
+    requireAppPlan(context, request);
+  const blocked = () =>
+    assert.rejects(check(), (error) => error === redirectResponse);
+  await blocked();
+  const request = new Request("https://example.test/app");
+  const loaders = await Promise.all([check(request), check(request)]);
+  assert.deepEqual(
+    loaders.map(({ plan }) => plan.name),
+    ["Starter", "Starter"],
+  );
+  assert.equal(snapshots.length, 4);
+  // Declining an upgrade preserves the existing active subscription.
+  assert.equal((await check()).plan.name, "Starter");
+  await blocked();
+  await blocked();
+  assert.equal((await check()).plan.name, "Growth");
+  assert.equal(snapshots.length, 0);
+});
+
+test("partial Shopify errors cannot grant access or prompt a new charge", async () => {
+  await assert.rejects(
+    requireAppPlan(
+      {
+        admin: {
+          graphql: async () =>
+            Response.json({
+              data: installation([{ name: "Starter", status: "ACTIVE" }]),
+              errors: [{ message: "Plan unavailable" }],
+            }),
+        },
+        redirect: () => assert.fail("unexpected plan selection"),
+      },
+      new Request("https://example.test/app"),
+    ),
+    /Plan unavailable/,
+  );
 });
 
 test("plan links open Shopify's hosted plan page for the store", () => {

@@ -28,6 +28,8 @@ test("the refund policy paragraph goes first, refreshes in place and comes out c
   assert.match(paragraph, /https:\/\/gooper\.test\/mcp/);
   const body = policyWithGooperParagraph(original, paragraph);
   assert.ok(body.startsWith("<p><strong>Returns through Gooper.io:</strong>"));
+  assert.match(body, /ChatGPT can provide a refund quote or check return status, but cannot submit a return or issue a refund/);
+  assert.match(body, /Where supported, Claude can submit an eligible return after you confirm it/);
   assert.ok(hasGooperParagraph(body));
   // Shopify's editor may drop the strong tag; the words still find it.
   const edited = body.replace(/<\/?strong>/g, "");

@@ -172,14 +172,29 @@ try {
   // Exercise the actual dashboard loader and rendered controls, not just the
   // sandbox API. A production merchant must never see a simulated payout.
   const { authenticate } = await import("../app/shopify.server");
-  const { default: Component, loader } = await import("../app/routes/app._index");
+  const { default: Component, loader, action } = await import("../app/routes/app._index");
+  let subscribed = false;
   const auth = mock.method(authenticate, "admin", async () => ({
     session: { shop },
+    redirect: (path: string, options: { target: string }) => {
+      assert.equal(options.target, "_top");
+      assert.equal(path, "shopify://admin/charges/gooper-io/pricing_plans");
+      return new Response(null, { status: 302 });
+    },
     admin: {
-      graphql: async () => Response.json({ data: {
-        shop: { myshopifyDomain: shop, name: "Example", currencyCode: "CAD", primaryDomain: { host: shop } },
-        locations: { nodes: [] }, currentAppInstallation: { accessScopes: [] },
-      } }),
+      graphql: async (query: string) => {
+        if (!subscribed) assert.match(query, /query AppPlan/);
+        return Response.json({ data: {
+          shop: { myshopifyDomain: shop, name: "Example", currencyCode: "CAD", primaryDomain: { host: shop }, plan: { partnerDevelopment: true } },
+          locations: { nodes: [] },
+          currentAppInstallation: {
+            accessScopes: [], app: { handle: "gooper-io" },
+            activeSubscriptions: subscribed
+              ? [{ name: "Starter", status: "ACTIVE", test: true, trialDays: 0, currentPeriodEnd: null, lineItems: [] }]
+              : [],
+          },
+        } });
+      },
     },
   }));
   await prisma.agentReturn.create({
@@ -197,6 +212,13 @@ try {
     return renderToStaticMarkup(createElement(StaticRouterProvider, { router, context, hydrate: false }));
   };
   try {
+    // Direct requests do not necessarily run the parent layout loader.
+    const url = new URL("https://app.example.test/app");
+    const args = { params: {}, context: {}, url, pattern: "/app" };
+    const gated = (error: unknown) => error instanceof Response && error.status === 302;
+    await assert.rejects(loader({ ...args, request: new Request(url) }), gated);
+    await assert.rejects(action({ ...args, request: new Request(url, { method: "POST" }) }), gated);
+    subscribed = true;
     assert.match(await render("?gooper_preview=1"), /Refund paid by Gooper/);
     process.env.NODE_ENV = "production"; // Deliberately leave the sandbox flag on.
     for (const query of ["", "?gooper_preview=1&gooperReceived=true&gooperCompleted=true"]) {

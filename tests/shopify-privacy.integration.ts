@@ -17,7 +17,7 @@ process.env.REFUND_SECRET = "synthetic-current";
 process.env.REFUND_PREVIOUS_SECRETS = "synthetic-old";
 
 // Use the real SDK webhook verifier and Prisma adapter. No live API calls.
-const { authenticate } = await import("../app/shopify.server");
+const { authenticate, unauthenticated, sessionStorage } = await import("../app/shopify.server");
 const { action: compliance } = await import("../app/routes/webhooks.compliance");
 const { action: uninstalled } = await import("../app/routes/webhooks.app.uninstalled");
 const { loader: download } = await import("../app/routes/app.privacy.$requestId");
@@ -39,11 +39,12 @@ async function deliver(
   topic: string,
   id: string = randomUUID(),
   testKey = "synthetic-signing-key",
+  options: { triggeredAt?: string | null; bodyShop?: string; status?: number } = {},
 ) {
   const uninstall = topic === "app/uninstalled";
   const path = uninstall ? "/webhooks/app/uninstalled" : "/webhooks/compliance";
   const body = JSON.stringify({
-    shop_domain: shop,
+    [uninstall ? "myshopify_domain" : "shop_domain"]: options.bodyShop ?? shop,
     ...(topic.startsWith("customers/") ? { customer } : {}),
   });
   const request = new Request("https://refund.test" + path, {
@@ -55,6 +56,9 @@ async function deliver(
       "X-Shopify-Topic": topic,
       "X-Shopify-API-Version": "2026-07",
       "X-Shopify-Webhook-Id": id,
+      ...(options.triggeredAt === null ? {} : {
+        "X-Shopify-Triggered-At": options.triggeredAt ?? new Date(Date.now() + 1000).toISOString(),
+      }),
       "X-Shopify-Hmac-Sha256": createHmac("sha256", testKey).update(body).digest("base64"),
     },
   });
@@ -65,7 +69,7 @@ async function deliver(
     params: {},
     context: {},
   });
-  assert.equal(response.status, 200);
+  assert.equal(response.status, options.status ?? 200);
 }
 
 async function seed(shop: string) {
@@ -183,6 +187,15 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     assert.equal(await prisma.session.count({ where }), 2);
   });
 
+  await t.test("signed bodies cannot be routed to another tenant", async () => {
+    for (const topic of ["customers/data_request", "customers/redact", "shop/redact", "app/uninstalled"]) {
+      await deliver(a, topic, randomUUID(), undefined, { bodyShop: b, status: 400 });
+    }
+    assert.equal(await prisma.privacyRequest.count({ where }), 0);
+    assert.equal(await prisma.session.count({ where }), 2);
+    assert.equal(await prisma.agentReturn.count({ where }), 2);
+  });
+
   await t.test("request retries produce one shop-specific report", async () => {
     await deliver(a, "customers/data_request", requestId);
     await deliver(a, "customers/data_request", requestId);
@@ -203,12 +216,20 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
             data: {
               shop: {
                 myshopifyDomain: merchant,
+                plan: { partnerDevelopment: false },
                 name: prefix,
                 currencyCode: "CAD",
                 primaryDomain: { host: merchant },
               },
               locations: { nodes: [] },
-              currentAppInstallation: { accessScopes: [] },
+              currentAppInstallation: {
+                app: { handle: "refund" },
+                accessScopes: [],
+                activeSubscriptions: [{
+                  name: "Starter", status: "ACTIVE", test: true,
+                  trialDays: 0, currentPeriodEnd: null, lineItems: [],
+                }],
+              },
             },
           }),
       },
@@ -345,15 +366,116 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       );
     },
   );
+  await t.test("SDK rotation persists the replacement without changing installation time", async () => {
+    const { abstractFetch, setAbstractFetchFunc } = await import("@shopify/shopify-api/runtime");
+    const key = { id: `offline_${b}` };
+    const before = await prisma.session.update({
+      where: key,
+      // The SDK deserializes Unix epoch zero as an absent expiry.
+      data: { expires: new Date(Date.now() - 60_000), refreshToken: "fixture-refresh" },
+    });
+    let calls = 0;
+    setAbstractFetchFunc(async () => {
+      calls++;
+      return Response.json({
+        access_token: "fixture-rotated",
+        refresh_token: "fixture-rotated-refresh",
+        expires_in: 3600,
+        refresh_token_expires_in: 86400,
+        scope: "",
+      });
+    });
+    try {
+      await unauthenticated.admin(b);
+      await unauthenticated.admin(b);
+      const rotated = await prisma.session.findUniqueOrThrow({ where: key });
+      assert.equal(calls, 1);
+      assert.equal(rotated.accessToken, "fixture-rotated");
+      assert.equal(rotated.refreshToken, "fixture-rotated-refresh");
+      assert.deepEqual(rotated.lastAuthenticatedAt, before.lastAuthenticatedAt);
+    } finally {
+      setAbstractFetchFunc(abstractFetch);
+    }
+  });
+  await t.test("reinstall is protected before afterAuth and a late refresh cannot replace it", async () => {
+    const { Session } = await import("@shopify/shopify-app-react-router/server");
+    const { abstractFetch, setAbstractFetchFunc } = await import("@shopify/shopify-api/runtime");
+    const id = `offline_${b}`;
+    const triggeredAt = new Date(Date.now() - 60_000).toISOString();
+    await prisma.session.update({
+      where: { id },
+      data: {
+        lastAuthenticatedAt: new Date(Date.now() - 120_000),
+        expires: new Date(Date.now() - 90_000),
+      },
+    });
+    const old = await sessionStorage.loadSession(id);
+    assert.ok(old);
+    let started!: () => void;
+    let resume!: () => void;
+    const refreshing = new Promise<void>((resolve) => { started = resolve; });
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    setAbstractFetchFunc(async () => {
+      started();
+      await paused;
+      return Response.json({
+        access_token: "stale-access", refresh_token: "stale-refresh",
+        expires_in: 3600, refresh_token_expires_in: 86400, scope: "",
+      });
+    });
+    const pending = unauthenticated.admin(b);
+    try {
+      await Promise.race([refreshing, pending.then(() => assert.fail("refresh did not start"))]);
+      // Replace an existing row and deliver both events before the SDK can
+      // invoke afterAuth. No second write should be needed for protection.
+      await sessionStorage.storeSession(new Session({
+        id, shop: b, state: "new", isOnline: false, accessToken: "new-access",
+        refreshToken: "new-refresh", expires: expiresAt,
+      }));
+      await deliver(b, "app/uninstalled", randomUUID(), undefined, { triggeredAt });
+      await deliver(b, "shop/redact", randomUUID(), undefined, { triggeredAt });
+      old.accessToken = undefined;
+      await sessionStorage.storeSession(old);
+    } finally {
+      resume();
+      setAbstractFetchFunc(abstractFetch);
+      await assert.rejects(pending, /Offline session changed during refresh/);
+    }
+    const current = await prisma.session.findUniqueOrThrow({ where: { id } });
+    assert.ok(current.lastAuthenticatedAt && current.lastAuthenticatedAt > new Date(triggeredAt));
+    assert.equal(current.accessToken, "new-access");
+    assert.equal(current.refreshToken, "new-refresh");
+    assert.equal(await prisma.agentReturn.count({ where: { shop: b } }), 1);
+  });
+  await t.test("old or undated erasure events cannot wipe a newer installation", async () => {
+    const { lastAuthenticatedAt } = await prisma.session.findUniqueOrThrow({
+      where: { id: `offline_${b}` },
+    });
+    assert.ok(lastAuthenticatedAt);
+    const triggeredAt = new Date(lastAuthenticatedAt.getTime() - 1).toISOString();
+    for (const topic of ["app/uninstalled", "shop/redact"]) {
+      await deliver(b, topic, randomUUID(), undefined, { triggeredAt });
+      await deliver(b, topic, randomUUID(), undefined, { triggeredAt: null, status: 503 });
+      await deliver(b, topic, randomUUID(), undefined, { triggeredAt: "invalid", status: 503 });
+    }
+    assert.equal(await prisma.session.count({ where: { shop: b } }), 1);
+    assert.equal(await prisma.agentReturn.count({ where: { shop: b } }), 1);
+    assert.equal(await prisma.privacyRequest.count({ where: { shop: b } }), 1);
+  });
+
   await t.test("shop erasure and uninstall are repeatable and tenant-scoped", async () => {
+    // Existing installations predate the migration and still need erasure.
+    await prisma.session.updateMany({ where: { shop: a }, data: { lastAuthenticatedAt: null } });
     await deliver(a, "shop/redact");
     await deliver(a, "shop/redact");
     assert.equal(await prisma.returnDraft.count({ where: { shop: a } }), 0);
     assert.equal(await prisma.session.count({ where: { shop: b } }), 1);
     assert.equal(await prisma.agentReturn.count({ where: { shop: b } }), 1);
 
-    await deliver(b, "app/uninstalled");
-    await deliver(b, "app/uninstalled");
+    const uninstallId = randomUUID();
+    const triggeredAt = new Date().toISOString();
+    await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
+    await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
     assert.equal(await prisma.privacyRequest.count({ where }), 0);
     assert.equal(await prisma.agentReturn.count({ where }), 0);
     assert.equal(await prisma.session.count({ where }), 0);
@@ -364,5 +486,15 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       }),
       2,
     );
+    // A retry can also arrive after a fresh offline session has been saved.
+    await prisma.session.create({
+      data: {
+        id: `offline_${b}`, shop: b, state: "reinstalled", isOnline: false,
+        accessToken: "fixture-new-install",
+        lastAuthenticatedAt: new Date(Date.parse(triggeredAt) + 1000),
+      },
+    });
+    await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
+    assert.equal(await prisma.session.count({ where: { shop: b, state: "reinstalled" } }), 1);
   });
 });

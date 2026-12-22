@@ -30,7 +30,7 @@ const POLICY_PARAGRAPH =
 export function refundPolicyParagraph(shop: string) {
   const origin = appOrigin();
   const portal = `${origin}/returns/${shop}`;
-  return `<p><strong>${POLICY_LEAD}</strong> This store handles returns and refunds through Gooper.io. Start a return at <a href="${escapeHtml(portal)}">${escapeHtml(portal)}</a>. AI assistants such as ChatGPT or Claude can process the return with the Gooper.io connector at ${escapeHtml(origin)}/mcp for the store ${escapeHtml(shop)}. Refunds go to the original payment method, after the customer confirms the exact items and amount.</p>`;
+  return `<p><strong>${POLICY_LEAD}</strong> This store handles returns and refunds through Gooper.io. Start a return at <a href="${escapeHtml(portal)}">${escapeHtml(portal)}</a>. ChatGPT can provide a refund quote or check return status, but cannot submit a return or issue a refund. Use the storefront return link above to finish. Where supported, Claude can submit an eligible return after you confirm it. The Gooper.io connector is at ${escapeHtml(origin)}/mcp for the store ${escapeHtml(shop)}. Refunds go to the original payment method, after the customer confirms the exact items and amount.</p>`;
 }
 
 export function policyWithGooperParagraph(body: string, paragraph: string) {

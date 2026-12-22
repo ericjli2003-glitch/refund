@@ -74,8 +74,8 @@ type OrdersQueryResponse = {
 };
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { authenticate } = await import("../shopify.server");
-  const { admin, session } = await authenticate.admin(request);
+  const { authenticatePlanAdmin } = await import("../services/app-plan.server");
+  const { admin, session } = await authenticatePlanAdmin(request);
   const merchant = await provisionMerchant(session.shop, admin);
   const url = new URL(request.url);
   const showArchived = url.searchParams.get("archived") === "1";
@@ -226,8 +226,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { authenticate } = await import("../shopify.server");
-  const { admin, session, redirect } = await authenticate.admin(request);
+  const { authenticatePlanAdmin } = await import("../services/app-plan.server");
+  const { admin, session, redirect } = await authenticatePlanAdmin(request);
   const formData = await request.formData();
   if (
     formData.get("intent") === "fundedReceive" ||
