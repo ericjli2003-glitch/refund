@@ -7,6 +7,7 @@ import {
 import { PublicShell } from "../components/PublicShell";
 import prisma from "../db.server";
 import { requireInstalledShop } from "../services/customer-session.server";
+import { canListShop } from "../services/directory-visibility.server";
 import { appOrigin } from "../services/customer-security.server";
 import { merchantProfilePath } from "../services/merchant-directory.server";
 import { publicReturnGuidance } from "../services/return-guidance.server";
@@ -24,7 +25,7 @@ export async function loader({ params }: LoaderFunctionArgs) {
     where: { shop },
     select: { shop: true, name: true, primaryDomain: true, discoveryPublished: true },
   });
-  if (!merchant?.discoveryPublished)
+  if (!merchant?.discoveryPublished || !canListShop(shop))
     throw new Response("Store not published.", { status: 404 });
   const origin = appOrigin();
   // Always the store's own name as Shopify reports it. A public profile must
@@ -53,7 +54,7 @@ export const meta: MetaFunction<typeof loader> = ({ data: value }) =>
         { title: `${value.displayName} returns | Gooper.io` },
         {
           name: "description",
-          content: `Return a purchase from ${value.displayName} with Gooper.io in ChatGPT or Claude. Find your items and review a return quote.`,
+          content: `Get a return quote for ${value.displayName} in ChatGPT or Claude. Where supported, confirm an eligible return in Claude.`,
         },
         { tagName: "link", rel: "canonical", href: value.canonical },
       ]
@@ -133,7 +134,10 @@ function ShopifyMerchantReturns({
           Tell your assistant which item you want to return from {displayName}.
           Not connected yet?{" "}
           <a href="/connect">Use Gooper.io in ChatGPT or Claude</a>. One
-          connection works with every store that uses Gooper.io.
+          connection works with every store that uses Gooper.io. Confirm
+          your checkout email to find orders. ChatGPT can quote and check
+          status only. Claude can submit eligible returns after you confirm
+          the exact quote.
         </p>
         {(guidance.returnPolicyUrl || guidance.returnInstructions) && (
           <section aria-label={`${displayName} return policy`}>
@@ -153,7 +157,7 @@ function ShopifyMerchantReturns({
           </section>
         )}
         <p>
-          Complete Shopify verification yourself. Review the exact item and
+          In the browser portal, complete Shopify verification yourself. Review the exact item and
           quote before any further action. A quote is an estimate; it does not
           send a return request or guarantee merchant approval.
         </p>

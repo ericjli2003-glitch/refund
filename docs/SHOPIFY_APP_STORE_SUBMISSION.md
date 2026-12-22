@@ -16,19 +16,23 @@ return fees.
 **Description:**
 
 Gooper.io connects your Shopify return workflow to compatible AI assistants.
-Customers authenticate with their Shopify customer account, choose eligible
-items from their own orders, review Shopify's calculated amount, and explicitly
-confirm before anything is submitted.
+Customers verify their checkout email through Gooper.io to find eligible
+items. ChatGPT can quote and check status but cannot submit a return or
+issue a refund. Where enabled, Claude can submit after the customer confirms
+the exact items, fees and refund amount. The separate browser portal uses
+Shopify customer account sign-in.
 
 You control which returns can complete automatically with a master enable switch,
 return-window limit, maximum automatic refund amount, and currency setting.
 Gooper.io rechecks eligibility before execution, prevents duplicate refunds with
-idempotency controls, and reconciles status through Shopify webhooks. Attempts
-that need human review remain visible in the merchant activity dashboard.
+idempotency controls, and reconciles status through Shopify webhooks. Refunds may wait
+until the store receives the items. With automatic refunds off, customers
+can get quotes only. Amounts above the limit are blocked. Neither case
+submits a return or adds one to a manual review queue.
 
 **Feature bullets:**
 
-- Customer Account authentication limits access to the customer's own orders.
+- Email verification for assistant access and Shopify sign-in for the portal.
 - Exact return quote is recalculated before confirmation.
 - Merchant-controlled return window and maximum automatic amount.
 - Duplicate-safe return and refund execution.
@@ -102,12 +106,16 @@ to name them. Off-platform billing is prohibited (1.2.1).
 | `customer_read_customers` | Verify the signed-in customer's identity in their own account. |
 | `customer_read_orders` | Read that customer's purchases and calculate return quotes. |
 | `customer_write_customers` | Shopify requires it to request a return in the signed-in customer's account (`orderRequestReturn`). |
-| `customer_write_orders` | Request the customer-confirmed return in their own account. |
+| `write_app_proxy` | Serve the store's return guide and entry points through its Shopify app proxy. |
+
+Optional access is separate from installation. Request `write_legal_policies`
+only when the merchant chooses to publish return guidance in the store's
+refund policy. Declining that optional permission leaves core returns available.
 
 Request protected customer data access for order and customer fields used in the
 workflow, including Level 2 access to the order email: Gooper.io matches the email
-a customer gives their assistant against the store's orders before emailing
-that address a one-tap confirmation. The app hashes the customer identifier in operational records and does
+confirmed during setup to the store's orders. An additional checkout
+address can be verified using an email confirmation link. The app hashes the customer identifier in operational records and does
 not store Customer Account access tokens there.
 Short-lived portal tokens are encrypted in `CustomerReturnSession`, separate
 from operational records, and are purged by redaction and uninstall handlers.
@@ -131,8 +139,9 @@ you submit. The review needs:
 - **A dedicated review inbox for that customer.** Verify access in a clean
   browser. Gooper.io sends its own six-digit consent code. Any Shopify customer
   sign-in code is separate. Keep credentials, codes and links out of logs.
-- **An AI assistant account** that can add a custom connector (Claude or
-  ChatGPT), unless the reviewer is told to use their own.
+- **A Claude account** that can add a custom connector for the submission
+  test, unless the reviewer is told to use their own. ChatGPT is suitable
+  only for the quote and status checks.
 
 Draft text for the testing-instructions field (fill the bracketed values):
 
@@ -154,12 +163,15 @@ Draft text for the testing-instructions field (fill the bracketed values):
 >    from Gooper.io within 15 minutes and select **Confirm**. Alternatively,
 >    open the email on another device and choose the number shown on the
 >    consent page. Select **Allow Claude access** and finish connecting.
-> 5. Ask: "I'd like to return my [product] from [store name]." The assistant
->    shows the items, any fees and the refund total, and asks before
->    submitting. Say yes. The refund goes to the original (test) payment.
+> 5. Ask Claude: "I'd like to return my [product] from
+>    testing-bl7vdfur.myshopify.com." Use that exact domain because the test
+>    store is private. Check the items, fees, total and refund timing before
+>    saying yes. If the store refunds on receipt, expect a pending refund
+>    until receipt. Otherwise verify the refund to the test payment method.
 > 6. In Gooper.io in the test store's admin, the return appears under Recent
->    returns. Turning automatic refunds off, or a refund above the maximum,
->    leaves the return for the store to review instead.
+>    returns. With automatic refunds off, expect a quote only. Above the
+>    maximum, expect rejection. Neither creates a return or manual review
+>    case. For human help, contact the store using the receipt.
 
 Before each submission, walk these steps yourself with the exact credentials in
 the field, and replace any order that has already been returned.
@@ -170,13 +182,13 @@ The full checks the run should cover:
    admin.
 2. In **Policy**, enable automatic refunds, set a return window that includes the
    test order, set a maximum above the test line-item amount, and save.
-3. Open the test assistant connector and authenticate with the provided Shopify
-   customer account.
+3. Open Claude and verify the checkout email on the Gooper.io consent page.
+   Use the exact private store domain. Test Shopify sign-in separately in the portal.
 4. Ask the assistant to return the test item, or items from two orders at once.
 5. Verify the assistant shows the exact items, any fees and the refund total,
    and asks for confirmation before submitting anything.
 6. Confirm once. Verify each order reports its own Shopify return/refund status
-   and the refund matches the quoted amount in Shopify admin.
+   and, at the configured refund time, verify the amount in Shopify admin.
 7. Repeat with the same request UUID and verify no second refund is created.
 8. Return to Gooper.io in Shopify admin and verify the attempt appears in Activity.
 9. Demonstrate the disabled state or a quote above the configured maximum to show

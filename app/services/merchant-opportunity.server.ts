@@ -2,6 +2,7 @@ import * as z from "zod/v4";
 import prisma from "../db.server";
 import { digest } from "./customer-security.server";
 import { installedStores } from "./store-platform.server";
+import { publishedDirectory } from "./directory-visibility.server";
 import {
   merchantHost,
   normalizeMerchantName,
@@ -71,7 +72,7 @@ export async function recordMerchantOpportunity(
   writes++;
   const profiles = await prisma.merchantDirectory.findMany({
     where: {
-      discoveryPublished: true,
+      ...publishedDirectory,
       OR: [
         { shop: merchantLabel },
         { primaryDomain: merchantLabel },

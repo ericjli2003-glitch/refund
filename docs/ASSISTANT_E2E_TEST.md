@@ -3,7 +3,14 @@
 A manual acceptance run for the customer connection at `https://gooper.io/mcp`,
 done once in each host. It checks what automated tests can't: the host's own
 connector UI, the consent page in a real browser, real email delivery, and a
-real return reaching Shopify.
+real return reaching Shopify in a submission-capable host.
+
+**ChatGPT** can quote and check status only. In step 3 verify the estimate
+without a submission prompt. Try asking to submit and verify that nothing is
+created. Skip steps 4 and 6 and use an existing test return for status checks.
+Use Claude for the end-to-end submission test. For every sample prompt below
+replace "Pied Piper" with `testing-bl7vdfur.myshopify.com`. QA stores are
+excluded from public search.
 
 Run it before submitting to a host's directory, after any change to the OAuth
 flow, the consent page or the connection tools, and after Shopify API version
@@ -23,7 +30,7 @@ gateway, never a real store or a real card.
   on. "AI-assisted returns" shows **Enabled**.
 - "Authorize eligible refunds to the original payment method on customer
   confirmation" on, for the submission steps. With it off, the assistant quotes
-  and the store reviews the return, which is also worth one run.
+  only. Above the limit, expect rejection. Neither creates a manual review case.
 - Note the restocking fee, return shipping fee and final-sale collections, so
   you know what the quote should deduct.
 
@@ -136,8 +143,8 @@ Expect:
 - The assistant confirms the return was submitted and gives the refund
   amount. 📸
 - Gooper.io's dashboard shows the order under Recent returns.
-- Shopify admin shows a return on Order A, and, with automatic refunds on, a
-  refund to the test payment. 📸
+- Shopify admin shows a return on Order A. Verify the test refund immediately
+  or after receipt according to the store's refund timing. 📸
 
 Fail if: the assistant submits before your "Yes", the amounts differ between
 chat, dashboard and Shopify, or the chat says it's submitted but Shopify has

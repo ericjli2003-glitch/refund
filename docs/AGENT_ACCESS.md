@@ -4,8 +4,9 @@
 
 One remote MCP connection reaches every store that uses Gooper.io, through the
 authorization-code flow: assistant → Gooper.io consent (with email confirmation) →
-code exchange → return tools in the chat that find orders, quote, and submit
-returns and refunds after the customer confirms each one. Public intake and the
+code exchange → order lookup, quotes and status in chat. ChatGPT cannot
+submit returns or issue refunds. In Claude, supported returns require explicit
+confirmation of the exact quote before submission. Public intake and the
 existing browser tools remain separate and available.
 
 This is a backend implementation for host acceptance testing, not a claim that
@@ -152,11 +153,10 @@ Do not use `/mcp/public` or `/apps/refund/mcp` for this customer connection:
 those expose anonymous intake only. The browser flow remains an alternative, not
 a prerequisite for using the connected assistant after authorization.
 
-The consent page names no merchant: it connects every Gooper.io store and says the
-assistant can submit returns and refunds, each after the customer confirms it in
-chat, to the original payment method. For submission to work at a store, its
-merchant must turn on automatic refunds in the Gooper.io dashboard; otherwise the
-assistant quotes and the store reviews the return.
+The consent page covers participating stores and shows the host's capabilities.
+Automatic refunds must be enabled for submission. With them off, the assistant
+can quote only. An over-limit amount is rejected. Neither creates a manual
+review request. Refunds go to the original payment method at the configured time.
 
 For a first test, ask the assistant to find an order at Pied Piper
 (testing-bl7vdfur.myshopify.com) and quote it. Submitting refunds the original
@@ -169,8 +169,7 @@ Muse is Meta's agent. Since 2026-09-18 it can add third-party connectors,
 including remote MCP servers that sign in with OAuth and DCR. Gooper.io accepts
 exactly one Muse callback, `https://agent.meta.ai/api/hatch/oauth/callback`
 (HTTPS, no port, query or fragment; look-alike hosts and paths are rejected),
-and treats it like Claude and ChatGPT: same consent page, email confirmation,
-scopes, quote and confirm tools, and tokens. A client registers for one
+and supports email verification and confirmed submission like Claude. A client registers for one
 assistant only, so a Muse client can't use another host's callback.
 
 That callback comes from other MCP server operators who allowlisted it, not

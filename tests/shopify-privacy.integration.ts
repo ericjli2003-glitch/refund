@@ -21,7 +21,7 @@ const { authenticate, unauthenticated, sessionStorage } = await import("../app/s
 const { action: compliance } = await import("../app/routes/webhooks.compliance");
 const { action: uninstalled } = await import("../app/routes/webhooks.app.uninstalled");
 const { loader: download } = await import("../app/routes/app.privacy.$requestId");
-const { loader: dashboard } = await import("../app/routes/app._index");
+const { loader: dashboard, action: updateDashboard } = await import("../app/routes/app._index");
 const prefix = `privacy-${randomUUID()}`;
 const a = `${prefix}-a.myshopify.com`;
 const b = `${prefix}-b.myshopify.com`;
@@ -210,6 +210,7 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     if (!merchant) throw new Response(null, { status: 401 });
     return {
       session: { shop: merchant },
+      redirect: (path: string) => Response.redirect(new URL(path, "https://refund.test")),
       admin: {
         graphql: async () =>
           Response.json({
@@ -317,6 +318,30 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       ).map((row) => row.id),
     );
   });
+  await t.test("completion closes downloads and a retry cannot rebuild the report", async () => {
+    const id = randomUUID();
+    await deliver(a, "customers/data_request", id);
+    const complete = () => updateDashboard({
+      request: new Request("https://refund.test/app", {
+        method: "POST",
+        body: new URLSearchParams({ intent: "resolvePrivacyRequest", requestId: id }),
+      }),
+      url: new URL("https://refund.test/app"), pattern: "/app", params: {}, context: {},
+    });
+    const receipt = () => prisma.privacyRequest.findUniqueOrThrow({ where: { id } });
+    merchant = b;
+    await complete();
+    assert.equal((await receipt()).status, "PENDING");
+    merchant = a;
+    await complete();
+    await deliver(a, "customers/data_request", id);
+    const closed = await receipt();
+    assert.equal(closed.status, "COMPLETED");
+    assert.ok(closed.completedAt);
+    assert.equal(closed.customerSubjectHash, null);
+    assert.deepEqual(closed.reportData, {});
+    await assert.rejects(exportFor(id), (e: unknown) => e instanceof Response && e.status === 404);
+  });
   await t.test(
     "customer redaction spans rotated keys, not the other customer or store",
     async () => {
@@ -324,7 +349,7 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       await deliver(a, "customers/redact");
       for (const shop of shops) {
         const expected = shop === a ? 0 : 1;
-        assert.equal(await prisma.privacyRequest.count({ where: { shop } }), expected);
+        assert.equal(await prisma.privacyRequest.count({ where: { shop, status: "PENDING" } }), expected);
         assert.equal(await prisma.agentReturn.count({ where: { shop } }), expected);
         assert.equal(await prisma.customerReturnSession.count({ where: { shop } }), expected);
         assert.equal(

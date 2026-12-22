@@ -14,7 +14,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     });
   if (!params.requestId) throw notFound();
   const privacyRequest = await prisma.privacyRequest.findFirst({
-    where: { id: params.requestId, shop: session.shop },
+    where: { id: params.requestId, shop: session.shop, status: "PENDING" },
   });
   if (!privacyRequest) {
     throw notFound();

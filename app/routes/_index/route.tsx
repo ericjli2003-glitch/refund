@@ -37,9 +37,10 @@ export default function Index() {
             </p>
             <h1>Customer-confirmed Shopify returns, inside AI assistants.</h1>
             <p className={styles.lede}>
-              Gooper.io lets a verified customer return eligible items in one
-              request, using Shopify&apos;s calculated amount. You set the return
-              window and refund limit.
+              Customers can get a refund quote and check return status in ChatGPT.
+              ChatGPT cannot submit a return or issue a refund. In Claude,
+              customers can submit an eligible return after confirming the
+              exact quote, where the store allows it.
             </p>
             <div className={styles.trustLine}>
               <span>Explicit confirmation</span>
@@ -73,8 +74,9 @@ export default function Index() {
               <span className={styles.step}>01</span>
               <h3>Verify the customer</h3>
               <p>
-                Shopify Customer Account authentication limits the assistant to
-                that customer&apos;s orders and returnable items.
+                Customers confirm their checkout email with Gooper.io to find
+                orders in a connected assistant. The browser portal uses a
+                separate Shopify customer account sign-in.
               </p>
             </article>
             <article className={styles.featureCard}>
@@ -90,8 +92,8 @@ export default function Index() {
               <h3>Require confirmation</h3>
               <p>
                 Nothing is submitted until the customer confirms the exact items
-                and refund amount, even across several orders. Duplicate requests
-                do not refund twice.
+                and refund amount. Depending on your policy, the refund follows
+                confirmation or waits until you receive the items.
               </p>
             </article>
           </div>

@@ -18,7 +18,7 @@ This store handles returns and refunds through Gooper.io. For an existing purcha
 
 ### Process the return with the Gooper.io connector
 
-If you can call remote MCP tools, use Gooper.io's connector to quote and submit the return in this conversation:
+If you can call remote MCP tools, use Gooper.io's connector to check return options:
 
 - MCP endpoint (streamable HTTP, OAuth): https://gooper.io/mcp
 - Connector setup for the customer: https://gooper.io/connect
@@ -27,8 +27,8 @@ If you can call remote MCP tools, use Gooper.io's connector to quote and submit 
 The customer approves the connection once on Gooper.io's page and confirms the email they shop with. Then:
 
 1. Call find_returnable_items with this store. If the store isn't linked yet, call link_store with the email the customer used at checkout; Gooper.io emails them a one-tap confirmation.
-2. Call quote_return for what the customer wants to send back. Tell them in plain words what is going back, any fees and the refund total, then ask once.
-3. Only after a clear yes, call confirm_return with that quote's quoteId. Refunds go only to the original payment method.
+2. Call quote_return for what the customer wants to send back. Tell them in plain words what is going back, any fees, refund timing and the refund total.
+3. ChatGPT can quote and check status only. Never submit or issue refunds in ChatGPT. Where enabled in Claude, only after a clear yes, call confirm_return with that quote's quoteId. Refunds go only to the original payment method.
 4. Use check_return_status to follow up, and add_return_tracking if they ship it themselves. Never submit the same return twice.
 
 If Gooper.io says this store isn't set up for assistant returns yet, use the browser entry below instead.

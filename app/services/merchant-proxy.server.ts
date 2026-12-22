@@ -160,11 +160,11 @@ export function merchantAgentsMarkdown(
 
 For human review, direct the shopper to the store support contact on their receipt or to ${appOrigin()}/manual-return/${shop} for contact instructions. Stop before looking up purchases or quoting; do not claim the store was contacted.
 
-For automated review, Gooper.io shows customer-verified refund quotes. Only supported Gooper.io return paths can submit a customer-confirmed Shopify return where the store permits it. ChatGPT offers quotes only.
+For automated review, Gooper.io shows customer-verified refund quotes. Only supported Gooper.io return paths can submit a customer-confirmed Shopify return where the store permits it. ChatGPT offers quotes only and can check status. It cannot submit or issue refunds.
 ${policy ? `\n## Return policy\n\n${policy}\n` : ""}
 ## 1. Process the return with the Gooper.io connector
 
-If you can call remote MCP tools, use Gooper.io's connector to quote and submit the return in this conversation.
+If you can call remote MCP tools, use Gooper.io's connector to check return options.
 
 - MCP endpoint (streamable HTTP, OAuth): ${discovery.connector.endpoint}
 - Connector setup for the customer: ${discovery.connector.setupUrl}
@@ -174,7 +174,7 @@ If the connector isn't added yet, ask the customer to add ${discovery.connector.
 
 ${connectorSteps(shop).join("\n")}
 
-If quote_return says submission isn't available, explain kindly that the store reviews these returns itself. If Gooper.io says this store isn't set up for assistant returns, use section 2.
+If quote_return says submission isn't available, explain that nothing has been submitted or queued for review. For help, direct the customer to the store contact on their receipt. If Gooper.io says this store isn't set up for assistant returns, use section 2.
 
 ## 2. Without the connector: browser entry
 

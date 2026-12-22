@@ -17,7 +17,7 @@ export default function Privacy() {
       <main className={styles.legal}>
         <p className={styles.eyebrow}>Legal</p>
         <h1>Privacy policy</h1>
-        <p className={styles.updated}>Effective September 25, 2026</p>
+        <p className={styles.updated}>Effective December 21, 2026</p>
 
         <p>
           Gooper.io helps Shopify merchants offer customer-confirmed returns
@@ -65,6 +65,21 @@ export default function Privacy() {
           unverified, and expire after 90 days; expired records are removed
           during subsequent reporting activity.
         </p>
+        <h2>Assistant connections and email verification</h2>
+        <p>
+          When you connect an assistant, you can verify your checkout email
+          with a code on Gooper.io or a confirmation link. We use confirmed
+          addresses to look up purchases at the store you choose. We store
+          confirmed addresses and the customer ID or email used for a store
+          link encrypted, with keyed hashes for matching.
+        </p>
+        <p>
+          Your connected assistant can receive store and order details,
+          eligible items, quotes, fees and return status. Supported assistants
+          can also send your confirmed return instructions. The assistant
+          provider handles the conversation under its own privacy policy.
+          Never share sign-in or verification codes in chat.
+        </p>
         <h2>Customer authentication and payments</h2>
         <p>
           Customer Account access tokens are used to validate the request and
@@ -84,10 +99,10 @@ export default function Privacy() {
 
         <h2>Sharing and service providers</h2>
         <p>
-          Information is shared with Shopify when needed to operate the app. We
-          may use infrastructure providers to host the app and database. We do
-          not sell personal information or use it for cross-context behavioral
-          advertising.
+          Shopify provides store, order and refund services. Render hosts
+          the app and database. Resend processes the destination address and
+          message content to deliver verification emails. We do not sell
+          personal information or use it for cross-context behavioral advertising.
         </p>
 
         <h2>Retention and deletion</h2>
@@ -95,8 +110,25 @@ export default function Privacy() {
           We retain records only as long as needed to operate, secure, and
           support the service or meet legal obligations. Gooper.io processes
           Shopify&apos;s mandatory customer data request, customer redaction,
-          and shop redaction webhooks. Local shop data is also deleted when the
-          app receives an uninstall webhook.
+          and shop redaction webhooks. A requested export stays available
+          to the merchant while pending. Marking it complete clears the report
+          and customer reference and retains a completion receipt to prevent
+          duplicate processing.
+        </p>
+        <p>
+          Uninstall and shop redaction remove that store&apos;s data, including
+          links and addresses confirmed in chat for that store. An address
+          verified independently during setup can still serve other stores.
+          Customer redaction removes the matching confirmed address across
+          connections. Store links and assistant connections expire after
+          365 days of inactivity and are removed during cleanup.
+        </p>
+        <p>
+          In the browser you used to connect, visit{" "}
+          <a href="/connect/manage">Manage connections</a> to remove a
+          confirmed email or disconnect. Disconnecting removes stored
+          addresses and links. A revoked connection record remains for one
+          day before cleanup to prevent reuse.
         </p>
 
         <h2>Security</h2>

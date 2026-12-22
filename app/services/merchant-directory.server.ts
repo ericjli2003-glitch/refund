@@ -1,5 +1,6 @@
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 import prisma from "../db.server";
+import { publishedDirectory } from "./directory-visibility.server";
 import { normalizeShopDomain } from "./customer-account.server";
 import {
   installedStores,
@@ -26,7 +27,7 @@ export async function findPublishedMerchants(query = "") {
   }
   const profiles = await prisma.merchantDirectory.findMany({
     where: {
-      discoveryPublished: true,
+      ...publishedDirectory,
       ...(name
         ? {
             OR: [

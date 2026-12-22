@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
 import { pruneAccessLog } from "./access-log.server";
+import { isReviewShop } from "./directory-visibility.server";
 import { pruneExpiredCustomerAccess } from "./agent-access.server";
 import { syncMerchantDirectory } from "./merchant-directory.server";
 import { prunePublicRateLimits } from "./public-rate-limit.server";
@@ -44,23 +45,35 @@ export async function refreshShop(shop: string) {
     await prisma.merchantDirectory.deleteMany({ where: { shop } });
 }
 
+function shopifyPage(cursor?: string) {
+  return prisma.session.groupBy({
+    by: ["shop"],
+    _max: { expires: true, lastAuthenticatedAt: true },
+    where: { isOnline: false, ...(cursor ? { shop: { gt: cursor } } : {}) },
+    orderBy: { shop: "asc" },
+    take: 50,
+  });
+}
+
 export async function refreshInstalledMerchants(
   refresh = refreshShop,
   renew: () => Promise<void> = async () => {},
 ) {
   let cursor: string | undefined;
-  const result = { refreshed: 0, failed: 0 };
+  const result = { refreshed: 0, failed: 0, deferredReview: 0 };
+  // Give recently active fixtures the same recovery window as live stores.
+  // A long-expired token is not evidence of uninstall. Only defer the
+  // directory sweep for private review fixtures, never webhooks or sign-in.
+  const dormantBefore = Date.now() - 7 * 86_400_000;
   // Shopify stores first, then Wix sites, each in key order.
   let platform: "shopify" | "wix" = "shopify";
   for (;;) {
-    const shops =
+    const shops: Array<{
+      shop: string;
+      _max?: { expires: Date | null; lastAuthenticatedAt: Date | null };
+    }> =
       platform === "shopify"
-        ? await prisma.session.groupBy({
-            by: ["shop"],
-            where: { isOnline: false, ...(cursor ? { shop: { gt: cursor } } : {}) },
-            orderBy: { shop: "asc" },
-            take: 50,
-          })
+        ? await shopifyPage(cursor)
         : await prisma.wixInstallation.findMany({
             where: cursor ? { shop: { gt: cursor } } : {},
             orderBy: { shop: "asc" },
@@ -73,8 +86,18 @@ export async function refreshInstalledMerchants(
       cursor = undefined;
       continue;
     }
-    for (const { shop } of shops) {
+    for (const row of shops) {
+      const { shop } = row;
       await renew();
+      cursor = shop;
+      if (
+        isReviewShop(shop) &&
+        row._max?.expires && row._max.expires.getTime() < dormantBefore &&
+        (row._max.lastAuthenticatedAt?.getTime() ?? 0) < dormantBefore
+      ) {
+        result.deferredReview++;
+        continue;
+      }
       try {
         await refresh(shop);
         result.refreshed++;
@@ -82,7 +105,6 @@ export async function refreshInstalledMerchants(
         // A revoked installation or Shopify outage must not block other shops.
         result.failed++;
       }
-      cursor = shop;
     }
   }
 }

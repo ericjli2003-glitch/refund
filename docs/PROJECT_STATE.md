@@ -517,11 +517,10 @@ store and to submit returns and refunds.
 - Single-store grants (tied to one store's customer sign-in) are retired. Their
   tokens stop working and the host reconnects through the network consent page.
   `/connect/:shop` redirects to `/connect`, and the return portal links there.
-- The consent page names no merchant. It says the assistant can submit returns
-  and refunds, each after the customer confirms it in chat, to the original
-  payment method, under each store's return rules.
-- Submitting at a store still needs that store's automatic refunds turned on;
-  otherwise the assistant quotes and the store reviews the return.
+- The consent page names no merchant. ChatGPT can quote and check status
+  only. Claude can submit eligible returns after explicit confirmation.
+- With automatic refunds off the assistant quotes only. Amounts over the
+  maximum are blocked. Neither case opens a manual review request.
 
 ### 13. Email is the only customer check in chat (decided and implemented)
 

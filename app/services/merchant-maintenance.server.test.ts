@@ -92,7 +92,7 @@ test("the directory sweep refreshes Shopify stores and Wix sites alike", async (
     if (shop === SHOP) throw new Error("Shopify is down");
   });
   assert.deepEqual(refreshed, [SHOP, wixShop]);
-  assert.deepEqual(result, { refreshed: 1, failed: 1 });
+  assert.deepEqual(result, { refreshed: 1, failed: 1, deferredReview: 0 });
 });
 
 const WIX_INSTANCE = "0f8a7c1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b";

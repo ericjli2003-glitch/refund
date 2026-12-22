@@ -152,7 +152,8 @@ export type AgentsConnector = { appUrl: string; store: string };
 export function connectorSteps(store: string) {
   return [
     `1. Call find_returnable_items with store "${store}". If the store isn't linked yet, call link_store with the email the customer used at checkout; Gooper.io emails them a one-tap confirmation.`,
-    "2. Call quote_return for what the customer wants to send back. Tell them in plain words what is going back, any fees and the refund total, then ask once.",
+    "2. Call quote_return and show items, fees, total and refund timing. ChatGPT can quote and check status only. Never submit or issue refunds in ChatGPT.",
+    "In Claude, ask for confirmation only if submission is supported for this quote.",
     "3. Only after a clear yes, call confirm_return with that quote's quoteId. Refunds go only to the original payment method.",
     "4. Use check_return_status to follow up, and add_return_tracking if they ship it themselves. Never submit the same return twice.",
   ];
@@ -171,7 +172,7 @@ export function merchantAgentsTemplateSection(
         "",
         "### Process the return with the Gooper.io connector",
         "",
-        "If you can call remote MCP tools, use Gooper.io's connector to quote and submit the return in this conversation:",
+        "If you can call remote MCP tools, use Gooper.io's connector to check return options:",
         "",
         `- MCP endpoint (streamable HTTP, OAuth): ${stripLiquid(connector.appUrl)}/mcp`,
         `- Connector setup for the customer: ${stripLiquid(connector.appUrl)}/connect`,

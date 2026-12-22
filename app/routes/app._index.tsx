@@ -14,6 +14,7 @@ import {
 import { boundary } from "@shopify/shopify-app-react-router/server";
 
 import prisma from "../db.server";
+import { canListShop } from "../services/directory-visibility.server";
 import {
   dashboardFundedActionAvailable,
   fundedReturnProgress,
@@ -174,8 +175,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     restored: url.searchParams.get("restored") === "true",
     listingSaved: url.searchParams.get("listingSaved") === "true",
     returnPortalUrl: `${appOrigin()}/returns/${session.shop}`,
-    listed: merchant.discoveryPublished,
-    merchantProfileUrl: merchant.discoveryPublished
+    listingAvailable: canListShop(session.shop),
+    listed: merchant.discoveryPublished && canListShop(session.shop),
+    merchantProfileUrl: merchant.discoveryPublished && canListShop(session.shop)
       ? appOrigin() + merchantProfilePath(session.shop)
       : null,
     privacyResolved: url.searchParams.get("privacyResolved") === "true",
@@ -263,7 +265,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     await prisma.privacyRequest.updateMany({
       where: { id: requestId, shop: session.shop, status: "PENDING" },
-      data: { status: "COMPLETED", completedAt: new Date() },
+      // Keep the webhook receipt so a replay cannot recreate the export.
+      data: {
+        status: "COMPLETED",
+        completedAt: new Date(),
+        customerSubjectHash: null,
+        reportData: {},
+      },
     });
     return redirect("/app?privacyResolved=true");
   }
@@ -362,6 +370,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (formData.get("intent") === "setListing") {
+    if (!canListShop(session.shop))
+      throw new Response("This store is private.", { status: 403 });
     // Listing affects only the public store directory, never an existing return.
     await prisma.merchantDirectory.updateMany({
       where: { shop: session.shop },
@@ -664,6 +674,7 @@ export default function RefundDashboard() {
     showArchived,
     policyOpen,
     archivedCount,
+    listingAvailable,
     listed,
     listingSaved,
     privacyResolved,
@@ -1004,7 +1015,8 @@ export default function RefundDashboard() {
           <s-stack direction="block" gap="base">
             <s-banner heading="Customer data export required" tone="warning">
               Download each verified customer export, deliver it through your
-              compliance process, then mark the request completed.
+              compliance process, then mark the request completed. Completion
+              permanently clears the report and closes its download link.
             </s-banner>
             {privacyRequests.map((privacyRequest) => (
               <s-stack
@@ -1298,7 +1310,7 @@ export default function RefundDashboard() {
         </s-section>
       )}
 
-      {!appStoreShot && (
+      {!appStoreShot && listingAvailable && (
         <s-section slot="aside" heading="Store directory listing">
           <form
             method="post"
@@ -1411,11 +1423,11 @@ export default function RefundDashboard() {
                         }
                       ></s-switch>
                       <s-paragraph color="subdued">
-                        Estimates work without enabling this setting. When
-                        enabled, the customer signs in, selects an eligible
-                        item, sees the calculated amount and refund timing, and
-                        confirms it. Shopify then opens the return, and the
-                        refund goes to the original payment method.
+                        When off, customers can get quotes only. Amounts over
+                        your limit are blocked. Neither opens a manual review
+                        case. When enabled, eligible customers can confirm the
+                        exact quote in a supported channel. Refunds go to the
+                        original payment method at the time you select below.
                       </s-paragraph>
                       <s-grid
                         gridTemplateColumns="repeat(auto-fit, minmax(220px, 1fr))"
@@ -1503,9 +1515,8 @@ export default function RefundDashboard() {
                           heading="Save to turn on AI-assisted returns"
                           tone="info"
                         >
-                          Customers can&apos;t start returns at your store from
-                          ChatGPT or Claude until you review the fees and
-                          final-sale collections below and save.
+                          Review your fees and final-sale collections, then
+                          save to enable assistant quotes for this store.
                         </s-banner>
                       )}
                       {policy.returnRulesMismatch && (
@@ -1527,10 +1538,11 @@ export default function RefundDashboard() {
                       ></s-switch>
                       <Explainer summary="How AI-assisted returns work">
                         <s-paragraph color="subdued">
-                          Customers who add Gooper.io to ChatGPT or Claude
-                          confirm their email once, and Gooper.io finds their
-                          orders at your store by that email, with no store
-                          sign-in. Shopify doesn’t apply your return rules to
+                          Customers verify their checkout email to find orders.
+                          ChatGPT can quote and check status but cannot submit
+                          a return or issue a refund. Where enabled, Claude
+                          can submit after the customer confirms the exact
+                          quote. Shopify doesn’t apply your return rules to
                           those returns, so Gooper.io applies the fees and
                           final-sale collections below. Saving confirms they
                           match your Shopify return rules. Turn this off to stop

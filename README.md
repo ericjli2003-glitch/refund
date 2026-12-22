@@ -5,9 +5,10 @@
 Customers connect Gooper.io to hosted ChatGPT or Claude once, at `/connect` with the
 MCP URL `/mcp` (earlier `/mcp/stores` links still work), and the connection works with every store that uses
 Gooper.io. Store addresses (`/mcp/:shop`) saved from earlier setup pages open the
-same connection. The assistant can find orders, quote, and submit returns and
-refunds to the original payment method, each one after the customer confirms it
-in chat. Stores are reached through the email the customer confirms when
+same connection. ChatGPT can find orders, quote and check status but cannot
+submit returns or issue refunds. Where enabled, Claude can submit after
+explicit confirmation. Refunds go to the original payment method at the
+configured time, which may be after item receipt. Stores are reached through the email the customer confirms when
 connecting, a one-tap email confirmation for another address, or a Shopify
 sign-in where a store needs one. By default a linked store stays linked without
 another sign-in, using return rules the merchant confirms in Gooper.io. See
@@ -38,15 +39,15 @@ acceptance checklist.
 
 ## What the app does
 
-1. `find_returnable_items` reads recent returnable purchases from the
-   authenticated customer's Shopify Customer Account API context.
+1. `find_returnable_items` reads recent returnable purchases from a
+   verified assistant store link or the portal's customer account session.
 2. `quote_return` recalculates Shopify's expected total for the exact line items
    and quantities.
 3. `confirm_return` is authorized by the signed quote from `quote_return`: in
    chat it takes the short `quoteId` and reads the sealed token from the
    customer's own draft, and the portal passes the `quoteToken` itself.
-   In chat, the customer's request is the go-ahead when nothing is deducted
-   (`goAheadWithoutAsking`); a return fee gets one confirmation first. The quote supplies a stable retry key. It rechecks
+   A supported assistant must obtain explicit confirmation of the exact quote
+   even when there are no fees. The quote supplies a stable retry key. It rechecks
    customer ownership, returnability, store policy, currency, and amount before
    creating the return and refund.
 4. Webhooks reconcile return and refund status. Duplicate requests and duplicate
