@@ -23,7 +23,19 @@ export function refundSecrets() {
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
-  return [...new Set([primary, ...previous])];
+  // JSON preserves commas and significant whitespace in legacy values.
+  const encoded = process.env.REFUND_PREVIOUS_SECRETS_JSON;
+  let exact: unknown = [];
+  if (encoded) {
+    try {
+      exact = JSON.parse(encoded);
+    } catch {
+      throw new Error("Invalid REFUND_PREVIOUS_SECRETS_JSON.");
+    }
+  }
+  if (!Array.isArray(exact) || exact.some((item) => typeof item !== "string" || !item))
+    throw new Error("Invalid REFUND_PREVIOUS_SECRETS_JSON.");
+  return [...new Set<string>([primary, ...previous, ...exact])];
 }
 
 function key(purpose: string, secret: string) {
@@ -113,7 +125,7 @@ export function verifyQuoteSignature(token: string): unknown {
   if (
     !body ||
     !signature ||
-    extra ||
+    extra !== undefined ||
     !refundSecrets().some((secret) =>
       safeEqual(
         signature,

@@ -5,13 +5,13 @@ import type { RequestedItem } from "./return-guards.server";
 export type ReturnLineItemNode = {
   id: string;
   quantity: number;
-  fulfillmentLineItem: { lineItem: { id: string } } | null;
+  fulfillmentLineItem: { id?: string; lineItem: { id: string } } | null;
 };
 
 export type ReverseFulfillmentLineItemNode = {
   id: string;
   totalQuantity: number;
-  fulfillmentLineItem: { lineItem: { id: string } } | null;
+  fulfillmentLineItem: { id?: string; lineItem: { id: string } } | null;
 };
 
 export type ReturnDisposition = {
@@ -78,62 +78,52 @@ export function buildReturnProcessLineItems({
   locationId: string | null;
   unlocatedDisposition?: "NOT_RESTOCKED";
 }): ReturnProcessLineItem[] {
-  const byOrderLineItem = (lineItemId: string) =>
-    returnLineItems.find(
-      (node) => node.fulfillmentLineItem?.lineItem.id === lineItemId,
-    );
-
-  // Reverse fulfillment quantities are consumed as they are allocated, so a
-  // line item split across several reverse fulfillment orders is covered once
-  // and only once.
   const remaining = new Map(
     reverseFulfillmentLineItems.map((node) => [node.id, node.totalQuantity]),
   );
   const dispositionType = locationId ? "RESTOCKED" : unlocatedDisposition;
+  const allocated = new Set<string>();
+  return items.flatMap((item) => {
+    const lines: ReturnProcessLineItem[] = [];
+    let needed = item.quantity;
+    let incomplete = false;
+    for (const line of returnLineItems) {
+      if (!needed) break;
+      const fulfillment = line.fulfillmentLineItem;
+      if (fulfillment?.lineItem.id !== item.lineItemId || allocated.has(line.id)) continue;
+      allocated.add(line.id);
+      if (!Number.isInteger(line.quantity) || line.quantity <= 0) continue;
+      const quantity = Math.min(needed, line.quantity);
+      needed -= quantity;
+      const dispositions: ReturnDisposition[] = [];
+      lines.push({ id: line.id, quantity, dispositions });
+      if (!dispositionType) continue;
 
-  return items.map((item) => {
-    const returnLineItem = byOrderLineItem(item.lineItemId);
-    if (!returnLineItem) {
-      throw new Error(
-        "Shopify's approved return does not cover every confirmed item. No refund was issued.",
-      );
-    }
-    if (returnLineItem.quantity < item.quantity) {
-      throw new Error(
-        "Shopify approved a smaller quantity than the customer confirmed. No refund was issued.",
-      );
-    }
-
-    const dispositions: ReturnDisposition[] = [];
-    if (dispositionType) {
-      let outstanding = item.quantity;
+      let outstanding = quantity;
       for (const candidate of reverseFulfillmentLineItems) {
-        if (outstanding <= 0) break;
-        if (candidate.fulfillmentLineItem?.lineItem.id !== item.lineItemId) {
-          continue;
-        }
+        if (!outstanding) break;
+        const reverse = candidate.fulfillmentLineItem;
+        if (reverse?.lineItem.id !== item.lineItemId || reverse.id !== fulfillment.id) continue;
         const available = remaining.get(candidate.id) ?? 0;
         if (available <= 0) continue;
-        const quantity = Math.min(available, outstanding);
-        remaining.set(candidate.id, available - quantity);
-        outstanding -= quantity;
+        const count = Math.min(available, outstanding);
+        remaining.set(candidate.id, available - count);
+        outstanding -= count;
         dispositions.push({
           reverseFulfillmentOrderLineItemId: candidate.id,
-          quantity,
+          quantity: count,
           ...(locationId ? { locationId } : {}),
           dispositionType,
         });
       }
-      // A partial allocation would dispose less than was returned. Dispose
-      // nothing for this line rather than a misleading fraction; the refund
-      // still proceeds and the merchant reconciles inventory manually.
-      if (outstanding > 0) dispositions.length = 0;
+      if (outstanding) incomplete = true;
     }
-
-    return {
-      id: returnLineItem.id,
-      quantity: item.quantity,
-      dispositions,
-    };
+    if (needed)
+      throw new Error(lines.length
+        ? "Shopify approved a smaller quantity than the customer confirmed. No refund was issued."
+        : "Shopify's approved return does not cover every confirmed item. No refund was issued.");
+    // Do not silently restock a fraction of an order line.
+    if (incomplete) for (const line of lines) line.dispositions = [];
+    return lines;
   });
 }

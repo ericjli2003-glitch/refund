@@ -27,10 +27,11 @@ export async function createFundedSandbox(
   id: string,
   currency: "CAD" | "USD",
   options: Parameters<typeof createSandboxState>[2] = {},
+  client: Prisma.TransactionClient = prisma,
 ) {
   requireFundedSandbox();
   const state = createSandboxState(id, currency, options);
-  const row = await prisma.fundedReturnSandbox.upsert({
+  const row = await client.fundedReturnSandbox.upsert({
     where: { shop_id: { shop, id } },
     create: { shop, id, snapshot: state },
     update: {},

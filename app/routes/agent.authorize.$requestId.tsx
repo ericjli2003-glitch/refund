@@ -318,7 +318,7 @@ function PendingEmail({ entry, csrf }: { entry: EmailEntry; csrf: string }) {
       </verify.Form>
       <Note result={verify.data} />
       <p className="consent-email-hint">
-        Opened the email on another device? Tap the button there and choose{" "}
+        Opened the email on another device? Tap the button there and enter{" "}
         <strong>{entry.matchNumber}</strong>. This page will update on its own.
       </p>
       <resend.Form method="post">

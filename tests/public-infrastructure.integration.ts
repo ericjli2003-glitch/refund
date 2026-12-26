@@ -91,6 +91,8 @@ test("public infrastructure enforces shared limits and maintains installed merch
       );
       assert.equal(publicRatePolicy("/REGISTER/")?.bucket, "register");
       assert.equal(publicRatePolicy("/start-return.data")?.bucket, "intake");
+      assert.equal(publicRatePolicy("/start-return/.data")?.bucket,"intake");
+      assert.equal(publicRatePolicy("/stores/.data")?.bucket,"discovery");
       assert.equal(publicRatePolicy("/health"), null);
       for (const path of [
         "/customer/login",

@@ -16,13 +16,15 @@ test("opportunity ingestion stores only bounded business labels or URL hosts", (
     opportunityLabel("https://EXAMPLE.com/orders/secret?email=private#token"),
     "example.com",
   );
+  assert.equal(opportunityLabel("http://example.com"),"example.com");
+  assert.equal(opportunityLabel("1822"),"1822");
   assert.equal(opportunityLabel("Café & Co"), "Café & Co");
   for (const input of [
     "person@example.com",
     "https://user:password@example.com",
     "Testing\nsecret",
     "Store\u202Ehidden",
-    "http://example.com",
+
     "https://127.0.0.1",
     "x".repeat(121),
     "",

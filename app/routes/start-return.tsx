@@ -2,6 +2,8 @@ import {
   data,
   redirect,
   useLoaderData,
+  useActionData,
+  type ActionFunctionArgs,
   type LoaderFunctionArgs,
 } from "react-router";
 import {
@@ -14,12 +16,25 @@ import "../styles/customer-returns.css";
 export const headers = () => privateHeaders;
 export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
-  if (!url.searchParams.has("merchant"))
-    return data({ error: "" }, { headers: privateHeaders });
+  return data(
+    {
+      merchant: url.searchParams.get("merchant")?.slice(0, 2048) ?? "",
+      orderName: url.searchParams.get("orderName")?.slice(0, 120) ?? "",
+      itemName: url.searchParams.get("itemName")?.slice(0, 120) ?? "",
+    },
+    { headers: privateHeaders },
+  );
+}
+export async function action({ request }: ActionFunctionArgs) {
+  if (request.method !== "POST") throw new Response(null, { status: 405 });
+  const origin = request.headers.get("origin");
+  if (origin && origin !== new URL(request.url).origin)
+    throw new Response(null, { status: 403 });
+  const form = await request.formData();
   const parsed = intakeSchema.safeParse({
-    merchant: url.searchParams.get("merchant"),
-    orderName: url.searchParams.get("orderName") || undefined,
-    itemName: url.searchParams.get("itemName") || undefined,
+    merchant: form.get("merchant"),
+    orderName: form.get("orderName") || undefined,
+    itemName: form.get("itemName") || undefined,
   });
   if (!parsed.success)
     return data(
@@ -37,8 +52,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   } catch {
     return data(
       {
-        error:
-          "We could not identify that store. Nothing has been submitted.",
+        error: "We could not identify that store. Nothing has been submitted.",
       },
       { status: 503, headers: privateHeaders },
     );
@@ -46,7 +60,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 }
 
 export default function StartReturn() {
-  const { error } = useLoaderData<typeof loader>();
+  const initial = useLoaderData<typeof loader>();
+  const error = useActionData<typeof action>()?.error;
   return (
     <main className="customer-returns">
       <header>
@@ -54,8 +69,8 @@ export default function StartReturn() {
       </header>
       <h1>Where did you buy it?</h1>
       <p>
-        Enter the store name or website to find its return service. You’ll verify your
-        purchase with the store before reviewing a refund.
+        Enter the store name or website to find its return service. You’ll
+        verify your purchase with the store before reviewing a refund.
       </p>
       {error && (
         <section className="return-error" role="alert">
@@ -63,11 +78,16 @@ export default function StartReturn() {
         </section>
       )}
       <section>
-        <form method="get" className="return-intake-form">
+        <form
+          method="post"
+          action="/start-return"
+          className="return-intake-form"
+        >
           <label>
             Store name or website
             <input
               name="merchant"
+              defaultValue={initial.merchant}
               type="text"
               required
               maxLength={2048}
@@ -79,6 +99,7 @@ export default function StartReturn() {
             Order number (optional)
             <input
               name="orderName"
+              defaultValue={initial.orderName}
               type="text"
               maxLength={120}
               placeholder="#1001"
@@ -88,6 +109,7 @@ export default function StartReturn() {
             Item (optional)
             <input
               name="itemName"
+              defaultValue={initial.itemName}
               type="text"
               maxLength={120}
               placeholder="Snowboard"

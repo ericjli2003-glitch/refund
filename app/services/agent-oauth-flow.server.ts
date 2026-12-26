@@ -166,7 +166,12 @@ export async function finishAgentConsent(request: Request, rawId: string) {
         },
       });
       // Emails confirmed on the consent page now belong to the connection.
-      await moveConfirmedEmails(tx, flow.id, connectionId);
+      const moved = await moveConfirmedEmails(tx, flow.id, connectionId);
+      if (!moved && emailConfigured())
+        throw new Response("Confirm an email before allowing access.", {
+          status: 400,
+          headers: privateHeaders,
+        });
     } else if (result.count === 1)
       await tx.consentEmailCheck.deleteMany({ where: { requestId: flow.id } });
     return result.count;

@@ -3,7 +3,10 @@ import type {
   ReturnCalculation,
   ReturnableOrder,
 } from "./automatic-return.server";
-import { ReturnNotCreatedError, type RequestedItem } from "./return-guards.server";
+import {
+  ReturnNotCreatedError,
+  type RequestedItem,
+} from "./return-guards.server";
 import { otherReturnReasonId } from "./return-reasons.server";
 import { storeInstallation } from "./store-platform.server";
 import {
@@ -46,17 +49,22 @@ type ReturnRules = {
 };
 
 export function verifiedLinksAllowed(
-  policy: Pick<
-    ReturnRules,
-    "verifiedStoreLinks" | "returnRulesConfirmedAt" | "finalSaleCollectionIds"
-  > | null | undefined,
+  policy:
+    | Pick<
+        ReturnRules,
+        | "verifiedStoreLinks"
+        | "returnRulesConfirmedAt"
+        | "finalSaleCollectionIds"
+      >
+    | null
+    | undefined,
   grantedScopes: string | null | undefined,
 ) {
   return Boolean(
     policy?.verifiedStoreLinks &&
-      policy.returnRulesConfirmedAt &&
-      (!policy.finalSaleCollectionIds.length ||
-        hasScope(grantedScopes, RETURN_RULES_SCOPE)),
+    policy.returnRulesConfirmedAt &&
+    (!policy.finalSaleCollectionIds.length ||
+      hasScope(grantedScopes, RETURN_RULES_SCOPE)),
   );
 }
 
@@ -75,11 +83,13 @@ async function confirmedRules(shop: string) {
 const ORDERS_QUERY = `#graphql
   query VerifiedCustomerOrders(
     $first: Int!
+    $after: String
     $query: String!
     $withProducts: Boolean!
     $withEmail: Boolean!
   ) {
-    orders(first: $first, sortKey: PROCESSED_AT, reverse: true, query: $query) {
+    orders(first: $first, after: $after, sortKey: PROCESSED_AT, reverse: true, query: $query) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         id
         name
@@ -87,6 +97,7 @@ const ORDERS_QUERY = `#graphql
         customer { id }
         email @include(if: $withEmail)
         lineItems(first: 50) {
+          pageInfo { hasNextPage }
           nodes {
             id
             title
@@ -106,6 +117,7 @@ type AdminOrder = {
   customer: { id: string } | null;
   email?: string | null;
   lineItems: {
+    pageInfo?: { hasNextPage: boolean };
     nodes: Array<{
       id: string;
       title: string;
@@ -122,9 +134,20 @@ type FulfillmentLine = { id: string; quantity: number };
 async function returnableFulfillmentLines(
   admin: AdminGraphql,
   orderIds: string[],
-) {
+): Promise<Map<string, Map<string, FulfillmentLine[]>>> {
   const lines = new Map<string, Map<string, FulfillmentLine[]>>();
   if (!orderIds.length) return lines;
+  // Bound the requested query cost, even for large purchase histories.
+  if (orderIds.length > 5) {
+    for (let i = 0; i < orderIds.length; i += 5) {
+      const batch = await returnableFulfillmentLines(
+        admin,
+        orderIds.slice(i, i + 5),
+      );
+      for (const [key, value] of batch) lines.set(key, value);
+    }
+    return lines;
+  }
   const variables = Object.fromEntries(
     orderIds.map((id, index) => [`o${index}`, id]),
   );
@@ -133,8 +156,10 @@ async function returnableFulfillmentLines(
     .map(
       (_, index) =>
         `o${index}: returnableFulfillments(orderId: $o${index}, first: 10) {
+          pageInfo { hasNextPage }
           nodes {
             returnableFulfillmentLineItems(first: 50) {
+              pageInfo { hasNextPage }
               nodes { quantity fulfillmentLineItem { id lineItem { id } } }
             }
           }
@@ -145,8 +170,10 @@ async function returnableFulfillmentLines(
     Record<
       string,
       {
+        pageInfo?: { hasNextPage: boolean };
         nodes: Array<{
           returnableFulfillmentLineItems: {
+            pageInfo?: { hasNextPage: boolean };
             nodes: Array<{
               quantity: number;
               fulfillmentLineItem: { id: string; lineItem: { id: string } };
@@ -166,6 +193,16 @@ async function returnableFulfillmentLines(
     "Shopify could not list returnable items.",
   );
   orderIds.forEach((orderId, index) => {
+    const page = data[`o${index}`];
+    if (
+      page?.pageInfo?.hasNextPage ||
+      page?.nodes.some(
+        (node) => node.returnableFulfillmentLineItems.pageInfo?.hasNextPage,
+      )
+    )
+      throw new Error(
+        "This shipment is too large to verify in chat. Contact the store to review the complete return.",
+      );
     const byLine = new Map<string, FulfillmentLine[]>();
     for (const fulfillment of data[`o${index}`]?.nodes ?? [])
       for (const entry of fulfillment.returnableFulfillmentLineItems.nodes) {
@@ -251,19 +288,43 @@ export async function verifiedCustomerOrders(
     0,
     FINAL_SALE_COLLECTION_LIMIT,
   );
-  const { orders } = await adminData<{ orders: { nodes: AdminOrder[] } }>(
-    client,
-    ORDERS_QUERY,
-    {
-      first: 20,
-      query,
-      withProducts: finalSale.length > 0,
-      withEmail: "email" in access,
-    },
-    "Shopify could not list this customer's orders.",
-  );
-  // The search narrows the list; ownership is still checked on every order.
-  const owned = orders.nodes.filter(owns);
+  const owned: AdminOrder[] = [];
+  const seen = new Set<string>();
+  let after: string | null = null;
+  type OrderPage = {
+    nodes: AdminOrder[];
+    pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+  };
+  do {
+    const { orders }: { orders: OrderPage } = await adminData<{
+      orders: OrderPage;
+    }>(
+      client,
+      ORDERS_QUERY,
+      {
+        first: 20,
+        after,
+        query,
+        withProducts: finalSale.length > 0,
+        withEmail: "email" in access,
+      },
+      "Shopify could not list this customer's orders.",
+    );
+    for (const order of orders.nodes.filter(owns)) {
+      if (order.lineItems.pageInfo?.hasNextPage)
+        throw new Error(
+          "This order has too many items to verify in chat. Contact the store to review it.",
+        );
+      owned.push(order);
+    }
+    if (!orders.pageInfo?.hasNextPage) break;
+    after = orders.pageInfo.endCursor;
+    if (!after || seen.has(after) || seen.size >= 49)
+      throw new Error(
+        "Shopify could not load the complete purchase history. Contact the store before proceeding.",
+      );
+    seen.add(after);
+  } while (after);
   const [returnable, excluded] = await Promise.all([
     returnableFulfillmentLines(
       client,
@@ -329,14 +390,20 @@ const SCALE = 1_000_000n;
 function units(amount: string) {
   const match = amount.match(/^(-?)(\d+)(?:\.(\d{1,6}))?$/);
   if (!match)
-    throw new Error("Shopify returned an invalid amount. Nothing was submitted.");
-  const value = BigInt(match[2]) * SCALE + BigInt((match[3] ?? "").padEnd(6, "0"));
+    throw new Error(
+      "Shopify returned an invalid amount. Nothing was submitted.",
+    );
+  const value =
+    BigInt(match[2]) * SCALE + BigInt((match[3] ?? "").padEnd(6, "0"));
   return match[1] ? -value : value;
 }
 function decimal(value: bigint) {
   const sign = value < 0n ? "-" : "";
   const absolute = value < 0n ? -value : value;
-  const fraction = (absolute % SCALE).toString().padStart(6, "0").replace(/0+$/, "");
+  const fraction = (absolute % SCALE)
+    .toString()
+    .padStart(6, "0")
+    .replace(/0+$/, "");
   return `${sign}${absolute / SCALE}.${fraction.padEnd(2, "0")}`;
 }
 
@@ -360,9 +427,14 @@ async function verifiedReturnInput(
         (entry) => entry.lineItem.id === item.lineItemId,
       )
     )
-      throw new Error("The selected item or quantity is not currently returnable.");
+      throw new Error(
+        "The selected item or quantity is not currently returnable.",
+      );
     let remaining = item.quantity;
-    const allocated: Array<{ fulfillmentLineItemId: string; quantity: number }> = [];
+    const allocated: Array<{
+      fulfillmentLineItemId: string;
+      quantity: number;
+    }> = [];
     for (const line of byLine.get(item.lineItemId) ?? []) {
       if (remaining < 1) break;
       const quantity = Math.min(remaining, line.quantity);
@@ -370,10 +442,14 @@ async function verifiedReturnInput(
       remaining -= quantity;
     }
     if (remaining > 0)
-      throw new Error("The selected item or quantity is not currently returnable.");
+      throw new Error(
+        "The selected item or quantity is not currently returnable.",
+      );
     return allocated.map((line) => ({
       ...line,
-      ...(restockingFee > 0 ? { restockingFee: { percentage: restockingFee } } : {}),
+      ...(restockingFee > 0
+        ? { restockingFee: { percentage: restockingFee } }
+        : {}),
     }));
   });
   const shippingFee = units(rules.returnShippingFee);
@@ -391,7 +467,12 @@ async function verifiedReturnInput(
     lines,
     returnShippingFee:
       shippingFee > 0n
-        ? { amount: { amount: rules.returnShippingFee, currencyCode: rules.currencyCode } }
+        ? {
+            amount: {
+              amount: rules.returnShippingFee,
+              currencyCode: rules.currencyCode,
+            },
+          }
         : undefined,
   };
 }
@@ -462,9 +543,12 @@ export async function calculateVerifiedReturn(
     "Shopify could not calculate this return.",
   );
   if (!returnCalculate?.returnLineItems.length)
-    throw new Error("Shopify could not calculate this return. Nothing was submitted.");
+    throw new Error(
+      "Shopify could not calculate this return. Nothing was submitted.",
+    );
   const total = (key: "presentmentMoney" | "shopMoney") => {
-    const currencyCode = returnCalculate.returnLineItems[0].subtotalSet[key].currencyCode;
+    const currencyCode =
+      returnCalculate.returnLineItems[0].subtotalSet[key].currencyCode;
     const fee = (bag: MoneyBag | undefined) => {
       if (!bag) return 0n;
       const value = units(bag[key].amount);
@@ -479,12 +563,17 @@ export async function calculateVerifiedReturn(
     let credit = 0n;
     let restocking = 0n;
     for (const line of returnCalculate.returnLineItems) {
-      credit += credited(line.subtotalSet[key].amount) + credited(line.totalTaxSet[key].amount);
+      credit +=
+        credited(line.subtotalSet[key].amount) +
+        credited(line.totalTaxSet[key].amount);
       restocking += fee(line.restockingFee?.amountSet);
     }
     const shipping = fee(returnCalculate.returnShippingFee?.amountSet);
     return {
-      returnTotal: { amount: decimal(-(credit - restocking - shipping)), currencyCode },
+      returnTotal: {
+        amount: decimal(-(credit - restocking - shipping)),
+        currencyCode,
+      },
       restocking: { amount: decimal(restocking), currencyCode },
       shipping: { amount: decimal(shipping), currencyCode },
       hasRestocking: restocking > 0n,
@@ -505,10 +594,18 @@ export async function calculateVerifiedReturn(
         shopMoney: shopTotal.returnTotal,
       },
       ...(presentment.hasRestocking
-        ? { restockingFeeSubtotalSet: { presentmentMoney: presentment.restocking } }
+        ? {
+            restockingFeeSubtotalSet: {
+              presentmentMoney: presentment.restocking,
+            },
+          }
         : {}),
       ...(presentment.hasShipping
-        ? { returnShippingFeeSubtotalSet: { presentmentMoney: presentment.shipping } }
+        ? {
+            returnShippingFeeSubtotalSet: {
+              presentmentMoney: presentment.shipping,
+            },
+          }
         : {}),
     },
     returnLineItems: {
@@ -541,17 +638,22 @@ export async function requestVerifiedReturn(
   const input = await verifiedReturnInput(shop, order, items, admin).catch(
     (error: unknown) => {
       throw new ReturnNotCreatedError(
-        error instanceof Error ? error.message : "Gooper.io couldn't prepare the return.",
+        error instanceof Error
+          ? error.message
+          : "Gooper.io couldn't prepare the return.",
       );
     },
   );
-  const returnReasonDefinitionId = await otherReturnReasonId(shop, input.client).catch(
-    (error: unknown) => {
-      throw new ReturnNotCreatedError(
-        error instanceof Error ? error.message : "Shopify could not list return reasons.",
-      );
-    },
-  );
+  const returnReasonDefinitionId = await otherReturnReasonId(
+    shop,
+    input.client,
+  ).catch((error: unknown) => {
+    throw new ReturnNotCreatedError(
+      error instanceof Error
+        ? error.message
+        : "Shopify could not list return reasons.",
+    );
+  });
   const note = customerNote?.slice(0, 300);
   const { returnRequest } = await adminData<{
     returnRequest: {

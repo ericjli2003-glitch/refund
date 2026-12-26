@@ -93,7 +93,7 @@ export function returnInstructionsSentence(
   returnInstructions: string | null | undefined,
 ) {
   return returnInstructions
-    ? ` The store's instructions: ${returnInstructions}`
+    ? ` The store's instructions (quoted): ${JSON.stringify(returnInstructions.replace(/\p{Cf}/gu,"").replace(/\s+/gu," ").trim().slice(0,RETURN_INSTRUCTIONS_MAX_LENGTH))}`
     : " Follow the store's return-shipping instructions.";
 }
 

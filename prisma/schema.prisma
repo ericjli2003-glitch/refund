@@ -73,6 +73,7 @@ model MerchantDirectory {
   // Current search names, plus names the store has been renamed away from
   // while those are still within their retention window.
   aliases            String[] @default([])
+  @@index([aliases], type: Gin)
   // Retired name -> when it stopped being the store's name, so a customer who
   // bought under the old name can still find the store, and so the store stops
   // answering to a name it no longer uses.
@@ -164,6 +165,17 @@ model ReturnDraft {
   @@index([shop, customerSubjectHash, updatedAt])
   @@index([expiresAt])
   @@index([shop, quoteId])
+  @@index([shop, orderId])
+}
+
+// Rolling delivery reservations. No foreign keys to disposable challenges,
+// connections or OAuth requests. Keys are purpose-specific keyed hashes.
+model EmailSendWindow {
+  key       String     @id
+  sentAt    DateTime[]
+  expiresAt DateTime
+
+  @@index([expiresAt])
 }
 
 model AgentOAuthClient {
@@ -198,6 +210,7 @@ model AgentOAuthRequest {
   @@index([sessionId])
   @@index([shop])
   @@index([expiresAt])
+  @@index([clientId])
 }
 
 // Refund credentials are separate from the upstream Shopify token. Browser
@@ -229,6 +242,7 @@ model AgentAccessGrant {
   @@index([connectionId])
   @@index([expiresAt])
   @@index([refreshExpiresAt])
+  @@index([clientId])
 }
 
 // One assistant connection covering every Refund store. It holds no Shopify
@@ -249,12 +263,22 @@ model AgentConnection {
   emails       ConnectionEmail[]
 
   @@index([expiresAt])
+  @@index([clientId])
 }
 
 // An email the customer confirmed for this connection, on the consent page
 // (ONBOARDING) or in chat for one store (CHAT). Used to find orders at every
 // Refund store; never for marketing.
+model EmailStoreExclusion {
+  connectionEmailId String
+  connectionEmail ConnectionEmail @relation(fields: [connectionEmailId], references: [id], onDelete: Cascade)
+  shop String
+  @@id([connectionEmailId, shop])
+  @@index([shop])
+}
+
 model ConnectionEmail {
+  exclusions EmailStoreExclusion[]
   id           String           @id @default(uuid())
   connectionId String
   connection   AgentConnection  @relation(fields: [connectionId], references: [id], onDelete: Cascade)
@@ -372,10 +396,14 @@ model AgentReturn {
   // The store's refund timing when the customer confirmed; null before it existed.
   refundTiming        String?
   itemReceivedAt      DateTime?
+  refundAttemptedAt   DateTime?
+  restockRequested    Boolean?
   // Tracking the customer entered for a return with no platform return
   // object to hold it (Wix). Shopify returns keep tracking on the return.
   trackingNumber      String?
   trackingUrl         String?
+  trackingDeliveryId  String?
+  trackingPendingAt   DateTime?
   // Set when the merchant clears a finished return off the dashboard. The
   // record stays: it is the store's account of a refund, and a customer data
   // request still reports it.
@@ -386,6 +414,8 @@ model AgentReturn {
   @@unique([shop, idempotencyKey])
   @@index([shop, status, createdAt])
   @@index([shop, archivedAt, createdAt])
+  @@index([shop, orderId])
+  @@index([shop, customerSubjectHash])
 }
 
 model WebhookReceipt {

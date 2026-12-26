@@ -628,6 +628,38 @@ export async function ingestProviderEvent(
   return recordObservation(provider, "WEBHOOK", event.eventId, event.observation);
 }
 
+// Explicit operator action only. Re-read the sandbox provider rather than
+// accepting a manually supplied outcome. Never override a prior settlement.
+export async function resolveReviewedPayment(shop:string,id:string){
+  const provider=fundedPaymentProvider();
+  const held=await prisma.fundedPaymentIntent.findFirst({where:{id,shop,status:"REVIEW",provider:provider.name}});
+  if(!held)throw new SandboxError("This payment is not awaiting review at this store.");
+  const lookup=await provider.lookup(id);
+  if(lookup.kind!=="FOUND")throw new SandboxError("A confirmed payment outcome is required. The hold remains.");
+  const observation=lookup.observation;
+  const match=matchPaymentObservation({...held,operation:paymentOperationSchema.parse(held.operation),status:"PENDING"},observation);
+  const outcome=match.outcome;
+  if(!outcome || !held.submissions)throw new SandboxError("The provider record is incomplete or inconsistent. The hold remains.");
+  return prisma.$transaction(async tx=>{
+    const prior=await tx.fundedPaymentEvent.findFirst({where:{shop,intentId:id,disposition:"APPLIED"}});
+    if(prior && prior.status!==outcome)throw new SandboxError("The provider disagrees with a settled payment. The hold remains.");
+    const changed=await tx.fundedPaymentIntent.updateMany({
+      where:{id,shop,status:"REVIEW",version:held.version},
+      data:{status:outcome,providerReference:observation.providerReference,reviewReason:null,
+        resolvedAt:new Date(),version:{increment:1},lookups:{increment:1}}
+    });
+    if(!changed.count)throw new SandboxError("Payment changed. Refresh and review again.");
+    if(!prior)await applyCaseCommand(tx,shop,held.caseId,null,{
+      id:derivedId("funded-outcome",id,outcome),
+      action:caseActionFor(paymentOperationSchema.parse(held.operation),outcome),payment:bindingFor(held)
+    });
+    await writeEvent(tx,provider,{providerEventId:`review:${id}:${held.version}`,source:"LOOKUP",
+      intent:held,status:outcome,disposition:prior?"ALREADY_APPLIED":"APPLIED",
+      detail:"Operator requested a fresh provider lookup to resolve a held payment.",payload:observation});
+    return outcome;
+  });
+}
+
 export async function listSandboxPayments(shop: string, caseIds: string[]) {
   requireFundedSandbox();
   const [intents, events] = await Promise.all([

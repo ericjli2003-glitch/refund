@@ -59,16 +59,31 @@ export async function fundingLimitProblem(
   if (amountMinor > limits.perReturnMinor)
     return `This return is above the ${(limits.perReturnMinor / 100).toFixed(2)} per-return limit.`;
   await lockFunding(transaction, "portfolio", "limits");
+  const held = await transaction.fundedPaymentIntent.findMany({
+    where: { operation: "PAYOUT", status: "REVIEW", currency },
+    select: { id: true, shop: true, amountMinor: true },
+  });
   const rows = await transaction.fundedReturnSandbox.findMany({
     select: { shop: true, snapshot: true },
   });
+  // Count every disputed attempt, including a late success after a failed
+  // payout. The current attempt may already be included in the case balance.
+  const included = new Set<string>();
   let merchant = 0;
   let portfolio = 0;
   for (const row of rows) {
     const outstanding = outstandingMinor(row.snapshot);
     if (outstanding.currency !== currency) continue;
+    const state = sandboxStateSchema.parse(row.snapshot);
+    if (outstanding.minor >= state.amountMinor && state.payoutIntentId)
+      included.add(state.payoutIntentId);
     portfolio += outstanding.minor;
     if (row.shop === shop) merchant += outstanding.minor;
+  }
+  for (const intent of held) {
+    if (included.has(intent.id)) continue;
+    portfolio += intent.amountMinor;
+    if (intent.shop === shop) merchant += intent.amountMinor;
   }
   if (merchant + amountMinor > limits.perMerchantMinor)
     return "This store has reached its limit of unrepaid funded returns.";

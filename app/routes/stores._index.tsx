@@ -49,12 +49,15 @@ export const meta: MetaFunction = () => [
 ];
 export async function loader({ request }: LoaderFunctionArgs) {
   const query = new URL(request.url).searchParams.get("q")?.trim() || "";
+  const index=Number(new URL(request.url).searchParams.get("page") || 0);
+  const page=Number.isSafeInteger(index) && index>0 && index<=100000 ? index:0;
   // Browsing lists every listed store; a search shows partial-name candidates.
   const merchants = query
     ? await searchPublishedMerchants(query)
-    : await findPublishedMerchants();
+    : await findPublishedMerchants("",page);
   return {
     query,
+    page,
     merchants: merchants.map((merchant) => ({
       ...merchant,
       profilePath: merchantProfilePath(merchant.shop),
@@ -94,6 +97,10 @@ export default function Stores() {
           </label>{" "}
           <button type="submit">Find store</button>
         </Form>
+        {!submitted && !query && <nav aria-label="Directory pages">
+          {initial.page>0 && <a href={`/stores?page=${initial.page-1}`}>Previous stores</a>}{" "}
+          {merchants.length===100 && <a href={`/stores?page=${initial.page+1}`}>Next stores</a>}
+        </nav>}
         {merchants.length ? (
           <ul>
             {merchants.map((merchant) => (

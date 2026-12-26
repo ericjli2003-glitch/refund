@@ -1,3 +1,4 @@
+import { carrierUrl } from "./carrier-url.server";
 import * as z from "zod/v4";
 import prisma from "../db.server";
 import {
@@ -29,10 +30,16 @@ export type ReturnShipping = {
   trackingUrl: string | null;
   carrierName: string | null;
   canAddTracking: boolean;
+  shippingUnavailable?: boolean;
 };
 
 // Returns the customer can still ship: approved, and not yet received.
-const SHIPPABLE = ["RETURN_OPEN", "AWAITING_ITEM", "REFUND_SUBMITTED", "REFUND_RECORDED"];
+const SHIPPABLE = [
+  "RETURN_OPEN",
+  "AWAITING_ITEM",
+  "REFUND_SUBMITTED",
+  "REFUND_RECORDED",
+];
 
 // Labels and tracking live on the return's reverse deliveries in Shopify,
 // whether the merchant created a label there or the customer added tracking.
@@ -101,36 +108,70 @@ async function readShipping(admin: AdminGraphql, returnId: string) {
         nodes: Array<{ id: string; reverseDeliveries: { nodes: Delivery[] } }>;
       };
     } | null;
-  }>(admin, SHIPPING_QUERY, { returnId }, "Shopify could not read this return's shipping.");
+  }>(
+    admin,
+    SHIPPING_QUERY,
+    { returnId },
+    "Shopify could not read this return's shipping.",
+  );
   if (!found) throw new Error("Shopify could not find this return.");
   const orders = found.reverseFulfillmentOrders.nodes;
+  if (
+    orders.length > 1 ||
+    orders.some((o) => o.reverseDeliveries.nodes.length > 1)
+  )
+    throw new Error("Multiple shipments require the store to update tracking.");
   return {
     reverseFulfillmentOrderId: orders[0]?.id ?? null,
-    delivery: orders.flatMap((order) => order.reverseDeliveries.nodes)[0] ?? null,
+    delivery:
+      orders.flatMap((order) => order.reverseDeliveries.nodes)[0] ?? null,
   };
 }
 
-// Only Shopify-hosted https links are shown to the customer.
-const httpsOrNull = (value?: string | null) =>
-  value && /^https:\/\//i.test(value) ? value : null;
+function labelUrl(value?: string | null) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" &&
+      !url.username &&
+      !url.password &&
+      !url.port &&
+      (url.hostname.endsWith(".shopify.com") ||
+        url.hostname.endsWith(".shopifycdn.com"))
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function describeShipping(
   agentReturnId: string,
   shipping: Awaited<ReturnType<typeof readShipping>>,
+  owner?: {
+    trackingDeliveryId?: string | null;
+    trackingNumber?: string | null;
+  },
 ): ReturnShipping {
   const deliverable = shipping.delivery?.deliverable;
   const trackingNumber = deliverable?.tracking?.number || null;
   return {
     agentReturnId,
-    labelUrl: httpsOrNull(deliverable?.label?.publicFileUrl),
+    labelUrl: labelUrl(deliverable?.label?.publicFileUrl),
     trackingNumber,
-    trackingUrl: httpsOrNull(deliverable?.tracking?.url),
+    trackingUrl: carrierUrl(deliverable?.tracking?.url),
     carrierName: deliverable?.tracking?.carrierName || null,
-    canAddTracking: !trackingNumber && Boolean(shipping.reverseFulfillmentOrderId),
+    canAddTracking:
+      Boolean(shipping.reverseFulfillmentOrderId) &&
+      ((!trackingNumber && !deliverable?.label) ||
+        (!deliverable?.label &&
+          !!owner?.trackingDeliveryId &&
+          owner.trackingDeliveryId === shipping.delivery?.id &&
+          owner.trackingNumber === trackingNumber)),
   };
 }
 
-// A return whose shipping can't be read is simply omitted; shipping details
+// A failed lookup is explicit. Shipping details
 // never block the rest of the customer's return status.
 export async function returnShippingFor(
   context: CustomerContext,
@@ -145,8 +186,14 @@ export async function returnShippingFor(
       status: { in: SHIPPABLE },
     },
     orderBy: { createdAt: "desc" },
-    take: 5,
-    select: { id: true, returnId: true, trackingNumber: true, trackingUrl: true },
+    take: 20,
+    select: {
+      id: true,
+      returnId: true,
+      trackingDeliveryId: true,
+      trackingNumber: true,
+      trackingUrl: true,
+    },
   });
   if (!records.length) return [];
   // Wix sends no return labels; the customer's own tracking is on the record.
@@ -155,35 +202,59 @@ export async function returnShippingFor(
       agentReturnId: record.id,
       labelUrl: null,
       trackingNumber: record.trackingNumber,
-      trackingUrl: httpsOrNull(record.trackingUrl),
+      trackingUrl: carrierUrl(record.trackingUrl),
       carrierName: null,
-      canAddTracking: !record.trackingNumber,
+      canAddTracking: true,
     }));
-  const client = admin ?? (await adminFor(context.shop));
-  const shipping = await Promise.all(
-    records.map(async (record) => {
-      try {
-        return describeShipping(record.id, await readShipping(client, record.returnId!));
-      } catch {
-        return null;
-      }
-    }),
-  );
-  return shipping.filter((entry): entry is ReturnShipping => entry !== null);
+  const client = admin ?? (await adminFor(context.shop).catch(() => null));
+  // Match the history page and bound concurrent Admin API reads.
+  const shipping: ReturnShipping[] = [];
+  for (let offset = 0; offset < records.length; offset += 3) {
+    const batch = await Promise.all(
+      records.slice(offset, offset + 3).map(async (record) => {
+        try {
+          if (!client) throw new Error("Unavailable");
+          return describeShipping(
+            record.id,
+            await readShipping(client, record.returnId!),
+            record,
+          );
+        } catch {
+          return {
+            agentReturnId: record.id,
+            labelUrl: null,
+            trackingNumber: null,
+            trackingUrl: null,
+            carrierName: null,
+            canAddTracking: false,
+            shippingUnavailable: true,
+          };
+        }
+      }),
+    );
+    shipping.push(...batch);
+  }
+  return shipping;
 }
 
-export const trackingInputSchema = z.object({
+export const trackingInputSchema = z.strictObject({
   agentReturnId: z.string().min(1).max(64),
   trackingNumber: z
     .string()
     .trim()
-    .regex(/^[A-Za-z0-9][A-Za-z0-9 -]{3,39}$/, "Enter the carrier's tracking number."),
+    .regex(
+      /^[A-Za-z0-9][A-Za-z0-9 -]{3,39}$/,
+      "Enter the carrier's tracking number.",
+    ),
   trackingUrl: z
     .string()
     .trim()
     .max(500)
     .url()
-    .refine((value) => value.startsWith("https://"), "Use an https:// tracking link.")
+    .refine(
+      (value) => Boolean(carrierUrl(value)),
+      "Use the carrier’s official HTTPS tracking link or omit the link.",
+    )
     .optional(),
 });
 
@@ -203,61 +274,147 @@ export async function addReturnTracking(
       customerSubjectHash: context.customerSubjectHash,
     },
   });
-  if (!record?.returnId || record.itemReceivedAt || !SHIPPABLE.includes(record.status))
+  if (
+    !record?.returnId ||
+    record.itemReceivedAt ||
+    !SHIPPABLE.includes(record.status)
+  )
     throw new Error(
       "Tracking can only be added to your own approved return before the store receives it.",
     );
+  const scope = {
+    id: record.id,
+    shop: context.shop,
+    customerSubjectHash: context.customerSubjectHash,
+    itemReceivedAt: null,
+    status: { in: SHIPPABLE },
+    returnId: record.returnId,
+  };
   if (isWixStore(context.shop)) {
-    if (record.trackingNumber)
-      throw new Error("This return already has a tracking number.");
     const saved = await prisma.agentReturn.update({
-      where: { id: record.id },
+      where: { ...scope, trackingNumber: record.trackingNumber },
       data: { trackingNumber, trackingUrl: trackingUrl ?? null },
     });
     return {
       agentReturnId: saved.id,
       labelUrl: null,
       trackingNumber: saved.trackingNumber,
-      trackingUrl: httpsOrNull(saved.trackingUrl),
+      trackingUrl: carrierUrl(saved.trackingUrl),
       carrierName: null,
-      canAddTracking: false,
+      canAddTracking: true,
     };
   }
   const client = admin ?? (await adminFor(context.shop));
-  const shipping = await readShipping(client, record.returnId);
-  if (shipping.delivery?.deliverable?.tracking?.number)
-    throw new Error("This return already has tracking from the store's label.");
-  const trackingInput = {
-    number: trackingNumber,
-    ...(trackingUrl ? { url: trackingUrl } : {}),
-  };
-  let errors: UserError[];
-  if (shipping.delivery) {
-    ({
-      reverseDeliveryShippingUpdate: { userErrors: errors },
-    } = await adminData<{ reverseDeliveryShippingUpdate: { userErrors: UserError[] } }>(
-      client,
-      UPDATE_TRACKING_MUTATION,
-      { reverseDeliveryId: shipping.delivery.id, trackingInput },
-      "Shopify could not save the tracking number.",
-    ));
-  } else if (shipping.reverseFulfillmentOrderId) {
-    ({
-      reverseDeliveryCreateWithShipping: { userErrors: errors },
-    } = await adminData<{ reverseDeliveryCreateWithShipping: { userErrors: UserError[] } }>(
-      client,
-      CREATE_TRACKING_MUTATION,
-      { reverseFulfillmentOrderId: shipping.reverseFulfillmentOrderId, trackingInput },
-      "Shopify could not save the tracking number.",
-    ));
-  } else {
+  const pendingAt = new Date();
+  const claimed = await prisma.agentReturn.updateMany({
+    where: {
+      ...scope,
+      trackingNumber: record.trackingNumber,
+      OR: [
+        { trackingPendingAt: null },
+        { trackingPendingAt: { lt: new Date(Date.now() - 120000) } },
+      ],
+    },
+    data: { trackingPendingAt: pendingAt },
+  });
+  if (!claimed.count)
     throw new Error(
-      "The store hasn't prepared this return for shipping yet. Try again later or contact the store.",
+      "Tracking changed or is being updated. Check the return status before retrying.",
     );
+  try {
+    const shipping = await readShipping(client, record.returnId);
+    const current = describeShipping(record.id, shipping, record);
+    if (!current.canAddTracking)
+      throw new Error(
+        "This return already has tracking or a label from the store, or is not ready for shipping.",
+      );
+    if (
+      current.trackingNumber === trackingNumber &&
+      (!trackingUrl || current.trackingUrl === trackingUrl)
+    )
+      return current;
+    const trackingInput = {
+      number: trackingNumber,
+      ...(trackingUrl ? { url: trackingUrl } : {}),
+    };
+    let errors: UserError[];
+    let delivery: { id: string } | null;
+    if (shipping.delivery) {
+      ({
+        reverseDeliveryShippingUpdate: {
+          reverseDelivery: delivery,
+          userErrors: errors,
+        },
+      } = await adminData<{
+        reverseDeliveryShippingUpdate: {
+          reverseDelivery: { id: string } | null;
+          userErrors: UserError[];
+        };
+      }>(
+        client,
+        UPDATE_TRACKING_MUTATION,
+        { reverseDeliveryId: shipping.delivery.id, trackingInput },
+        "Shopify could not save the tracking number.",
+      ));
+    } else if (shipping.reverseFulfillmentOrderId) {
+      ({
+        reverseDeliveryCreateWithShipping: {
+          reverseDelivery: delivery,
+          userErrors: errors,
+        },
+      } = await adminData<{
+        reverseDeliveryCreateWithShipping: {
+          reverseDelivery: { id: string } | null;
+          userErrors: UserError[];
+        };
+      }>(
+        client,
+        CREATE_TRACKING_MUTATION,
+        {
+          reverseFulfillmentOrderId: shipping.reverseFulfillmentOrderId,
+          trackingInput,
+        },
+        "Shopify could not save the tracking number.",
+      ));
+    } else {
+      throw new Error(
+        "The store hasn't prepared this return for shipping yet. Try again later or contact the store.",
+      );
+    }
+    if (errors.length)
+      throw new Error(
+        `Shopify could not save the tracking number: ${errors.map((error) => error.message).join("; ")}`,
+      );
+    if (!delivery?.id)
+      throw new Error(
+        "Tracking status is uncertain. Check return status before retrying.",
+      );
+    const saved = await prisma.agentReturn.updateMany({
+      where: { ...scope, trackingPendingAt: pendingAt },
+      data: {
+        trackingDeliveryId: delivery.id,
+        trackingNumber,
+        trackingUrl: trackingUrl ?? null,
+      },
+    });
+    if (!saved.count)
+      throw new Error(
+        "Tracking changed. Check with the store before retrying.",
+      );
+    return describeShipping(
+      record.id,
+      await readShipping(client, record.returnId),
+      { trackingNumber, trackingDeliveryId: delivery.id },
+    );
+  } finally {
+    await prisma.agentReturn.updateMany({
+      where: {
+        id: record.id,
+        shop: context.shop,
+        customerSubjectHash: context.customerSubjectHash,
+        trackingPendingAt: pendingAt,
+      },
+      data: { trackingPendingAt: null },
+    });
   }
-  if (errors.length)
-    throw new Error(
-      `Shopify could not save the tracking number: ${errors.map((error) => error.message).join("; ")}`,
-    );
-  return describeShipping(record.id, await readShipping(client, record.returnId));
 }

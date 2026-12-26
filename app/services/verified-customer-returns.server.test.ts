@@ -444,3 +444,23 @@ test("a signed-in quote with fees or final sale the saved rules miss pauses veri
   );
   assert.equal(updates.length, 2);
 });
+
+test("search follows cursors and re-checks ownership on later pages",async t=>{
+  confirmedRules(t);
+  const {admin,calls}=adminMock(({query,variables})=>{
+    if(query.includes("VerifiedCustomerOrders")){
+      const next=variables.after==="page-two";
+      return {orders:{pageInfo:{hasNextPage:!next,endCursor:next?null:"page-two"},
+        nodes:[{id:next?order.id:"other-order",name:"#77",processedAt:order.processedAt,
+          customer:{id:next?customerId:"another"},lineItems:{nodes:[]}}]}};
+    }
+    if(query.includes("VerifiedReturnableFulfillments")){
+      assert.deepEqual(variables,{o0:order.id});
+      return returnable;
+    }
+    throw new Error("Unexpected operation");
+  });
+  await verifiedCustomerOrders(shop,{customerId},admin);
+  assert.equal(calls[1].variables.after,"page-two");
+  assert.equal(calls.length,3);
+});

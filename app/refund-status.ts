@@ -21,8 +21,15 @@ export function describeRefundProgress(record: {
   status: string;
   refundStatus?: string | null;
   shop?: string | null;
+  itemReceivedAt?: Date | string | null;
 }) {
   const platform = platformName(record.shop);
+  if (record.status === "RESOLVED") {
+    return {
+      title: "Resolved by the store",
+      message: "The store marked this return resolved. Contact the store for payment or inventory details.",
+    };
+  }
   if (record.status === "NOT_SUBMITTED") {
     return {
       title: "Not submitted",
@@ -35,7 +42,13 @@ export function describeRefundProgress(record: {
       message: "This return needs the merchant's attention. A refund may be incomplete. Contact the merchant and do not submit another refund for these items.",
     };
   }
-  if (["AWAITING_ITEM", "RECEIVING"].includes(record.status)) {
+  if (record.status === "RECEIVING") {
+    return {
+      title: "Item received",
+      message: "The store is checking the refund. Check its status before taking any further action.",
+    };
+  }
+  if (record.status === "AWAITING_ITEM") {
     return {
       title: "Return approved, refund when the store receives it",
       message: "Your return is approved. This store refunds your original payment method after it receives the item. Follow the store's return instructions and keep any shipping receipt or tracking number.",
@@ -45,7 +58,7 @@ export function describeRefundProgress(record: {
     return {
       title: record.refundStatus === "SUCCESS" ? `Refund processed by ${platform}` : "Refund submitted",
       message: record.refundStatus === "SUCCESS"
-        ? `${platform} reports successful refund processing through the original payment processor. Your bank may still take time to post the credit. Follow the store's instructions for sending the item back.`
+        ? `${platform} reports successful refund processing through the original payment processor. Your bank may still take time to post the credit.${record.itemReceivedAt ? "" : " Follow the store's instructions for sending the item back."}`
         : `${platform} has recorded your refund request to the original payment method. Payment completion is not yet confirmed here. Bank posting time may vary. Follow the store's instructions for sending the item back.`,
     };
   }

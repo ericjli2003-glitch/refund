@@ -49,6 +49,10 @@ type Upsert = {
 function setup(t: TestContext, rows: () => Array<ReturnType<typeof row>>) {
   process.env.SHOPIFY_API_SECRET ||= "test-secret";
   mockDelegate(t, prisma.connectionEmail, "findMany", async () => rows());
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) =>
+    run(prisma));
+  mockDelegate(t, prisma.connectionEmail, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.emailStoreExclusion, "findUnique", async () => null);
   const links: Upsert[] = [];
   mockDelegate(t, prisma.agentStoreLink, "upsert", async (args: never) => {
     const value = args as unknown as Upsert;

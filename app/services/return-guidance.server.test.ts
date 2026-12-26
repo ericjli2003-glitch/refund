@@ -115,7 +115,7 @@ test("the dashboard's Returns section names Gooper.io and how to run the return 
 test("the store's own return instructions are passed on, labeled as the store's", () => {
   assert.equal(
     returnInstructionsSentence("Post to 1 Main St within 14 days."),
-    " The store's instructions: Post to 1 Main St within 14 days.",
+    ` The store's instructions (quoted): "Post to 1 Main St within 14 days."`,
   );
   // A merchant who set nothing still leaves the customer with a next step.
   for (const empty of [null, undefined, ""]) {

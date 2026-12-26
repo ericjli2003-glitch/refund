@@ -7,7 +7,7 @@ import { CustomerAccountApiError } from "./services/customer-account.server";
 import {
   chatQuoteNextStep,
   createReturnQuote,
-  readBoundQuote,
+  replaySavedQuote,
   submitReturnQuote,
 } from "./services/return-quote.server";
 import {
@@ -27,17 +27,29 @@ import {
   addReturnTracking,
   returnShippingFor,
 } from "./services/return-shipping.server";
-import { MerchantSelectionRequired, purchaseFollowUp, resolveStore, returningSchema } from "./services/return-wording.server";
+import { merchantLabel } from "./services/merchant-label.server";
+import {
+  matchingItems,
+  orderKey,
+  MerchantSelectionRequired,
+  purchaseFollowUp,
+  resolveStore,
+  returningSchema,
+} from "./services/return-wording.server";
 import type { CustomerAccess } from "./services/verified-customer-returns.server";
 import { returnsChatStyle } from "./services/chat-style.server";
 import { gooperMcpIcons } from "./mcp-icons.server";
-import { publicReturnGuidance, submittedReturnShipping } from "./services/return-guidance.server";
+import {
+  publicReturnGuidance,
+  submittedReturnShipping,
+} from "./services/return-guidance.server";
 
-const itemSchema = z.object({
+const itemSchema = z.strictObject({
   lineItemId: z
     .string()
     .min(1)
-    .describe("The Shopify line-item ID returned by find_returnable_items"),
+    .max(256)
+    .describe("The store line-item ID returned by find_returnable_items"),
   quantity: z.number().int().positive().describe("Quantity to return"),
 });
 
@@ -73,20 +85,33 @@ function toolError(error: unknown, resourceMetadataUrl: string) {
       linkRequired: true,
       shop: error.shop,
       reason: error.reason,
-      nextTool: error.reason === "store_not_ready" ? null : "link_store",
+      nextTool: ["store_not_ready", "lookup_unavailable"].includes(error.reason)
+        ? null
+        : "link_store",
       returnSubmitted: false,
       refundSubmitted: false,
     };
     return {
       isError: true as const,
       content: [
-        { type: "text" as const, text: `${error.message} ${JSON.stringify(detail)}` },
+        {
+          type: "text" as const,
+          text: `${error.message} ${JSON.stringify(detail)}`,
+        },
       ],
       structuredContent: detail,
     };
   }
   const message =
-    error instanceof Error ? error.message : "The return action failed.";
+    error instanceof Error &&
+    (/Prisma|Invalid `prisma|at .*\.ts:\d+/i.test(error.message) ||
+      error.name.startsWith("Prisma"))
+      ? "Return information is temporarily unavailable. Check status before retrying."
+      : error instanceof z.ZodError
+        ? "Check the requested fields, quantities and IDs, then try again."
+        : error instanceof Error
+          ? error.message
+          : "The return action failed.";
   return {
     isError: true as const,
     content: [{ type: "text" as const, text: message }],
@@ -102,14 +127,23 @@ function toolError(error: unknown, resourceMetadataUrl: string) {
   };
 }
 
-const json = (value: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
-});
+const json = (value: unknown) => {
+  const text = JSON.stringify(value, (key, v) =>
+    key === "idempotencyKey" ? undefined : v,
+  );
+  const output = JSON.parse(text);
+  if (output && typeof output === "object") delete output.quoteToken;
+  return {
+    content: [{ type: "text" as const, text }],
+    structuredContent: output as Record<string, unknown>,
+  };
+};
 
 const directoryResult = (value: unknown) =>
-  value && typeof value === "object" &&
+  value &&
+  typeof value === "object" &&
   (("selectionRequired" in value && value.selectionRequired === true) ||
-   ("manualReview" in value && value.manualReview === true))
+    ("manualReview" in value && value.manualReview === true))
     ? { ...json(value), structuredContent: { ...value } }
     : json(value);
 
@@ -125,6 +159,7 @@ const withoutToken = <T extends { quoteToken?: string }>(
 };
 
 export type StoreDirectoryTools = {
+  resolve?: (merchant: string) => Promise<string | undefined>;
   find: (merchant: string, manualReview?: boolean) => Promise<unknown>;
   link: (merchant: string, email?: string) => Promise<unknown>;
   emails: {
@@ -159,8 +194,11 @@ export function createCustomerReturnsMcpServer({
 }) {
   const server = new McpServer(
     { name: "Gooper.io returns", version: "0.5.0", icons: gooperMcpIcons() },
-    { instructions: canSubmit ? returnsChatStyle :
-      "Help the shopper check return eligibility, get a quote, or check an existing return. Nothing can be submitted from this connection. Before looking up purchases, offer to check here or let the shopper contact the store for human help; respect either choice. If a store or item match is uncertain, ask and wait for the shopper to confirm it. Never show tokens, raw IDs or JSON. Describe all quotes as estimates, not money sent. For a return request, direct the shopper to the store's return policy or support contact without claiming you contacted it." },
+    {
+      instructions: canSubmit
+        ? returnsChatStyle
+        : "Help the shopper check return eligibility, get a quote, or check an existing return. Nothing can be submitted from this connection. Before looking up purchases, offer to check here or let the shopper contact the store for human help; respect either choice. If a store or item match is uncertain, ask and wait for the shopper to confirm it. Never show tokens, raw IDs or JSON. Describe all quotes as estimates, not money sent. For a return request, direct the shopper to the store's return policy or support contact without claiming you contacted it.",
+    },
   );
   // Assistants show these arguments to the customer before they approve a
   // tool, so they are the words the customer used, not Shopify's IDs.
@@ -172,13 +210,20 @@ export function createCustomerReturnsMcpServer({
       'The store, in the customer\'s own words: its name or website, like "Testing" or "testing.com". Its myshopify.com domain works too.',
     );
   const withStore = <T extends z.ZodRawShape>(shape: T) =>
-    (stores ? { store: storeSchema, ...shape } : shape) as T & {
-      store?: typeof storeSchema;
-    };
+    z.strictObject({
+      ...shape,
+      ...(stores ? { store: storeSchema } : {}),
+    }) as z.ZodObject<T & { store: z.ZodOptional<typeof storeSchema> }>;
   // A store name that fits no store, or more than one, stops here rather than
   // reaching a store the customer never named.
   const storeAccess = async (scope: AgentScope, input: { store?: string }) =>
-    authorize(scope, input.store ? await resolveStore(input.store) : undefined);
+    authorize(
+      scope,
+      input.store
+        ? ((await stores?.resolve?.(input.store)) ??
+            (await resolveStore(input.store)))
+        : undefined,
+    );
 
   if (stores) {
     server.registerTool(
@@ -187,18 +232,28 @@ export function createCustomerReturnsMcpServer({
         title: "Find the store",
         description:
           "Search Gooper.io's directory by business name or website. For human review pass manualReview: true, direct them to the support contact on their receipt and stop. The optional link is instructions only, not a form. Otherwise follow nextStep. When selectionRequired is true, ask the question in the result (or list the candidate names and websites) and wait for the shopper to answer before connecting the store, looking up purchases, or quoting. Do not use a close match automatically, even if only one candidate was returned. After confirmation, pass the confirmed website or shop key to the other tools.",
+        outputSchema: z.looseObject({
+          status: z.string().optional(),
+          selectionRequired: z.boolean().optional(),
+          merchants: z.array(z.looseObject({})).optional(),
+          manualReview: z.boolean().optional(),
+          nextStep: z.string().optional(),
+        }),
         inputSchema: {
           merchant: z
             .string()
             .min(1)
             .max(120)
             .describe("Only the store's business name or website"),
-          manualReview: z.boolean().optional().describe(
-            "For a person to review the return instead of automation. No order lookup, store link, quote or submission.",
-          ),
+          manualReview: z
+            .boolean()
+            .optional()
+            .describe(
+              "For a person to review the return instead of automation. No order lookup, store link, quote or submission.",
+            ),
         },
         annotations: {
-          readOnlyHint: true,
+          readOnlyHint: false,
           destructiveHint: false,
           idempotentHint: true,
           openWorldHint: true,
@@ -220,6 +275,7 @@ export function createCustomerReturnsMcpServer({
         title: "See which stores are connected",
         description:
           "Lists the stores this connection is linked to and whether each link is still active. Reconnect an inactive link with link_store.",
+        outputSchema: z.looseObject({ stores: z.array(z.looseObject({})) }),
         inputSchema: {},
         annotations: {
           readOnlyHint: true,
@@ -243,6 +299,11 @@ export function createCustomerReturnsMcpServer({
         title: "Connect the store to this chat",
         description:
           "Connects a confirmed store so this connection can see the customer's orders there. If selectionRequired is true, ask the clarification question and wait for a reply; no store was connected. If an email the customer already confirmed has orders at the store, it connects right away with nothing for them to do. With a different email they used at checkout, Gooper.io emails them a one-tap confirmation, no Shopify sign-in and no account needed, and returns a number for them to pick on the confirmation page. Without an email, it asks you to get one. Says so if the store is already connected, or if the store hasn't set up returns through assistants yet; there's no Shopify sign-in to offer instead. Never ask for passwords or sign-in codes in chat.",
+        outputSchema: z.looseObject({
+          status: z.string().optional(),
+          nextStep: z.string().optional(),
+          matchNumber: z.number().optional(),
+        }),
         inputSchema: {
           merchant: z
             .string()
@@ -253,7 +314,9 @@ export function createCustomerReturnsMcpServer({
             .string()
             .max(254)
             .optional()
-            .describe("The email the customer used for their order at this store"),
+            .describe(
+              "The email the customer used for their order at this store",
+            ),
         },
         annotations: {
           readOnlyHint: false,
@@ -277,6 +340,7 @@ export function createCustomerReturnsMcpServer({
         title: "See the emails you've confirmed",
         description:
           "Shows the emails the customer confirmed for this connection, partly hidden. Gooper.io uses them only to find the customer's orders at stores that use Gooper.io, never for marketing. Use when the customer asks which emails Gooper.io has, or wants to remove one.",
+        outputSchema: z.looseObject({ emails: z.array(z.looseObject({})) }),
         inputSchema: {},
         annotations: {
           readOnlyHint: true,
@@ -300,8 +364,13 @@ export function createCustomerReturnsMcpServer({
         title: "Forget one of your emails",
         description:
           "Removes one confirmed email from this connection, along with any store it connected. Only when the customer asks to remove it. Use an id from list_confirmed_emails.",
+        outputSchema: z.looseObject({ removed: z.boolean().optional() }),
         inputSchema: {
-          emailId: z.string().min(1).max(64).describe("The id from list_confirmed_emails"),
+          emailId: z
+            .string()
+            .min(1)
+            .max(64)
+            .describe("The id from list_confirmed_emails"),
         },
         annotations: {
           readOnlyHint: false,
@@ -330,13 +399,21 @@ export function createCustomerReturnsMcpServer({
             ? "Pick up where you left off"
             : "Check on your return",
         description:
-          "Reads only the authenticated customer's latest Gooper.io draft, any known submission status, and each approved return's shipping: the store's return label link and tracking, and whether the customer can add their own tracking. Use after interruption or an uncertain retry. Never creates a return or refund.",
+          name === "get_return_session"
+            ? "Resume the current shopper's draft or estimate after interruption. For prior submissions use check_return_status."
+            : "Reads only the authenticated customer's latest Gooper.io draft, any known submission status, and each approved return's shipping: the store's return label link and tracking, and whether the customer can add their own tracking. Use after interruption or an uncertain retry. Never creates a return or refund.",
+        outputSchema: z.looseObject({
+          status: z.string().optional(),
+          submitted: z.boolean().optional(),
+          submissions: z.array(z.looseObject({})).optional(),
+          shipping: z.array(z.looseObject({})).optional(),
+        }),
         inputSchema: withStore({}),
         annotations: {
-          readOnlyHint: true,
+          readOnlyHint: !stores,
           destructiveHint: false,
           idempotentHint: true,
-          openWorldHint: false,
+          openWorldHint: true,
         },
         _meta: { securitySchemes: securitySchemes("returns:read") },
       },
@@ -351,20 +428,40 @@ export function createCustomerReturnsMcpServer({
             draftId: context.draftId,
           };
           const session = await getReturnSession(customer);
+          await recordAccess({
+            shop: context.shop,
+            actor: "CUSTOMER",
+            source: "ASSISTANT",
+            action: "READ_RETURN_STATUS",
+            subjectHash: context.customerSubjectHash,
+            recordCount: session.submissions.length,
+          });
           const result = {
             ...withoutToken(session),
             quoteId: session.quote?.quoteId ?? null,
             quote: session.quote
-              ? { ...withoutToken(session.quote), ...chatQuoteNextStep(session.quote, canSubmit) }
+              ? {
+                  ...withoutToken(session.quote),
+                  ...chatQuoteNextStep(session.quote, canSubmit),
+                }
               : null,
             shipping: (await returnShippingFor(customer)).map((shipping) =>
               canSubmit ? shipping : { ...shipping, canAddTracking: false },
             ),
           };
-          return {
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-            structuredContent: result,
-          };
+          if (name === "check_return_status")
+            return json({
+              status: session.currentDraftSubmitted
+                ? session.status
+                : (session.submissions[0]?.status ?? "no_submission"),
+              submitted: session.hasSubmissionHistory,
+              submissions: session.submissions,
+              shipping: result.shipping,
+              nextStep: session.hasSubmissionHistory
+                ? "Report each recorded outcome separately. Check unresolved returns with the store before retrying."
+                : "No previous submission was found. Use get_return_session to resume a draft.",
+            });
+          return json(result);
         } catch (error) {
           return toolError(error, resourceMetadataUrl);
         }
@@ -378,6 +475,11 @@ export function createCustomerReturnsMcpServer({
       title: "Find what you can return",
       description:
         "Lists returnable items from the authenticated customer's own recent Shopify orders. Follow the result’s question for one plausible item or several eligible purchases. Wait for the shopper to choose before quoting. If they named one exact eligible item and it is unique, go straight to a quote. Never ask for an order number, a reason or card details.",
+      outputSchema: z.looseObject({
+        orders: z.array(z.looseObject({})).optional(),
+        question: z.string().nullable().optional(),
+        selectionRequired: z.boolean().optional(),
+      }),
       inputSchema: withStore({
         query: z
           .string()
@@ -386,7 +488,7 @@ export function createCustomerReturnsMcpServer({
           .describe("Optional product name or order-number search"),
       }),
       annotations: {
-        readOnlyHint: true,
+        readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
         openWorldHint: true,
@@ -408,17 +510,37 @@ export function createCustomerReturnsMcpServer({
         });
         if (customerSubjectHash)
           await notePurchaseLookup({ shop, customerSubjectHash, draftId });
-        const normalizedQuery = input.query?.trim().toLowerCase();
-        const orderNumber = normalizedQuery?.match(/^#?([0-9]+)$/)?.[1];
-        const matches = orders
+        const { automaticReturnWindowDays: days } =
+          await publicReturnGuidance(shop);
+        const eligible = orders.filter(
+          (o) =>
+            days === null ||
+            Date.now() - Date.parse(o.processedAt) <= days * 86_400_000,
+        );
+        const query = input.query?.trim();
+        const byOrder = query
+          ? orders.filter((o) => orderKey(o.name) === orderKey(query))
+          : [];
+        const products = eligible.flatMap((o) =>
+          o.returnInformation.returnableLineItems.nodes.map((n) => ({
+            id: n.lineItem.id,
+            title: n.lineItem.presentmentTitle,
+            orderId: o.id,
+          })),
+        );
+        const found = query ? matchingItems(products, query, true) : products;
+        const matchedLines = new Set(
+          found.map((f) => JSON.stringify([f.orderId, f.id])),
+        );
+        const matches = eligible
           .map((order) => ({
             orderId: order.id,
-            orderName: order.name,
+            orderName: merchantLabel(order.name),
             processedAt: order.processedAt,
             items: order.returnInformation.returnableLineItems.nodes.map(
               (entry) => ({
                 lineItemId: entry.lineItem.id,
-                title: entry.lineItem.presentmentTitle,
+                title: merchantLabel(entry.lineItem.presentmentTitle),
                 returnableQuantity: entry.quantity,
                 currentTotalPrice: entry.lineItem.currentTotalPrice,
               }),
@@ -428,17 +550,39 @@ export function createCustomerReturnsMcpServer({
                 ?.nonReturnableReasons ?? [],
           }))
           .map((order) => {
-            if (!normalizedQuery) return order;
-            if (orderNumber)
-              return { ...order, items: order.orderName.replace(/^#/, "") === orderNumber ? order.items : [] };
+            if (!query || byOrder.some((o) => o.id === order.orderId))
+              return order;
+            if (
+              byOrder.length &&
+              (query.startsWith("#") || !found.some((f) => f.title === query))
+            )
+              return { ...order, items: [] };
             return {
               ...order,
-              items: order.items.filter((item) => item.title.toLowerCase().includes(normalizedQuery)),
+              items: order.items.filter((i) =>
+                matchedLines.has(JSON.stringify([order.orderId, i.lineItemId])),
+              ),
             };
           })
           .filter((order) => order.items.length > 0);
-        const result = { orders: matches, ...purchaseFollowUp(matches, input.query) };
-        return { ...json(result), structuredContent: result };
+        const result = {
+          orders: matches,
+          ...purchaseFollowUp(matches, input.query),
+          ...(eligible.length < orders.length
+            ? {
+                excludedOutsideWindow: orders.length - eligible.length,
+                automaticReturnWindowDays: days,
+              }
+            : {}),
+          ...(!matches.length && byOrder.length
+            ? {
+                question: null,
+                nextStep:
+                  "No eligible items remain on this order. Check return status before trying again. Never substitute another order.",
+              }
+            : {}),
+        };
+        return json(result);
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
       }
@@ -450,9 +594,24 @@ export function createCustomerReturnsMcpServer({
     {
       title: "Check your refund amount",
       description: canSubmit
-        ? "Calculates the expected refund after any fees, and saves a resumable quote. Never opens a return or sends money. Quote only the shopper's selected item(s) at a confirmed store; ask if a product or order is ambiguous. A quote can cover several orders from that same store. Follow nextStep: if submissionAvailable is false, explain that the store handles the return and stop. If the shopper only asked to check the amount, show the quote and stop. Otherwise present the exact items, fees, amount and timing, then wait for explicit confirmation before calling confirm_return."
+        ? "Calculates the expected refund after any fees, and saves a resumable quote. Never opens a return or sends money. Quote only the shopper's selected item(s) at a confirmed store; ask if a product or order is ambiguous. A quote can cover several orders from that same store. Follow nextStep: if submissionAvailable is false, explain that the store handles the return and stop. If the shopper only asked to check the amount, pass checkOnly: true, show the estimate and stop. Otherwise present the exact items, fees, amount and timing, then wait for explicit confirmation before calling confirm_return."
         : "Calculates an estimate after any fees. Never opens a return or sends money. Quote only selected items at the confirmed store. Ask if a product or order is ambiguous. Show the quote and tell the shopper to use the store's return policy or support to continue; no submission is available in this chat.",
+      outputSchema: z.looseObject({
+        quoteId: z.string().optional(),
+        expectedRefund: z
+          .looseObject({ amount: z.string(), currencyCode: z.string() })
+          .optional(),
+        needsConfirmation: z.boolean().optional(),
+        submissionAvailable: z.boolean().optional(),
+        nextStep: z.string().optional(),
+      }),
       inputSchema: withStore({
+        checkOnly: z
+          .boolean()
+          .optional()
+          .describe(
+            "True for an estimate only. This quote cannot be submitted.",
+          ),
         returning: returningSchema
           .optional()
           .describe("Each thing going back, in the customer's own words"),
@@ -466,7 +625,9 @@ export function createCustomerReturnsMcpServer({
           .optional()
           .describe("That order's line items by Shopify ID"),
         orders: z
-          .array(z.object({ orderId: z.string().min(1), items: itemsSchema }))
+          .array(
+            z.strictObject({ orderId: z.string().min(1), items: itemsSchema }),
+          )
           .min(1)
           .max(5)
           .optional()
@@ -486,7 +647,15 @@ export function createCustomerReturnsMcpServer({
       try {
         const { shop, customerToken, customerSubjectHash, draftId } =
           await storeAccess("returns:quote", input);
+        await recordAccess({
+          shop,
+          actor: "CUSTOMER",
+          source: "ASSISTANT",
+          action: "READ_ORDERS_FOR_QUOTE",
+          subjectHash: customerSubjectHash,
+        });
         const quote = await createReturnQuote(shop, customerToken, {
+          checkOnly: input.checkOnly,
           returning: input.returning,
           orderId: input.orderId,
           items: input.items,
@@ -502,7 +671,7 @@ export function createCustomerReturnsMcpServer({
           // to this quote, so it stays in the reply.
           ...(draft || !canSubmit ? {} : { quoteToken: view.quoteToken }),
           correlationId: draft?.id,
-          ...chatQuoteNextStep(view, canSubmit),
+          ...chatQuoteNextStep(view, canSubmit, input.checkOnly),
         });
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
@@ -518,6 +687,14 @@ export function createCustomerReturnsMcpServer({
       title: "Submit your return and refund",
       description:
         "Submits the quoted return for each selected order. Call only after the shopper confirms these exact items and refund total, and only if the quote has submissionAvailable true. Pass quote_return's quoteId (or its quoteToken when no quoteId can be used). Briefly tell the shopper you're submitting the return. Report each order's actual result; distinguish refund pending, refund after receipt, and a refund issued to the original payment method. Never claim money was sent just because a return or quote exists. Never paste tool arguments or JSON into chat.",
+      outputSchema: z.looseObject({
+        status: z.string().optional(),
+        orders: z.array(z.looseObject({})).optional(),
+        submittedRefund: z
+          .looseObject({ amount: z.string(), currencyCode: z.string() })
+          .nullable()
+          .optional(),
+      }),
       inputSchema: withStore({
         quoteId: z
           .string()
@@ -566,52 +743,87 @@ export function createCustomerReturnsMcpServer({
           throw new Error(
             "This customer session keeps no saved quote, so confirm with the quoteToken quote_return returned.",
           );
-        const quoteToken =
-          input.quoteToken ??
-          (await sealedQuoteFor(
-            { shop, customerSubjectHash: customerSubjectHash! },
-            input.quoteId!,
-          ));
-        const result = await submitReturnQuote(shop, customerToken, {
-          quoteToken,
-          customerNote: input.customerNote,
-          customerConfirmed: input.customerConfirmed,
+        await recordAccess({
+          shop,
+          actor: "CUSTOMER",
+          source: "ASSISTANT",
+          action: "CONFIRM_RETURN",
+          subjectHash: customerSubjectHash,
         });
-        if (customerSubjectHash)
-          await markDraftSubmitted({ shop, customerSubjectHash }, result,
-            readBoundQuote(quoteToken, shop, customerSubjectHash).id);
-        return {
-          content: [
+        const saved =
+          input.quoteId && !input.quoteToken && customerSubjectHash
+            ? await replaySavedQuote(
+                { shop, customerSubjectHash },
+                input.quoteId,
+              )
+            : null;
+        const result =
+          saved ??
+          (await submitReturnQuote(
+            shop,
+            customerToken,
             {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: result.status,
-                  orders: result.orders,
-                  orderId: result.orderId,
-                  returnId: result.returnId,
-                  refundId: result.refundId,
-                  submittedRefund: result.amount
-                    ? {
-                        amount: result.amount,
-                        currencyCode: result.currencyCode,
-                      }
-                    : null,
-                  refundStatus: result.refundStatus,
-                  paymentMethod: result.paymentMethod,
-                  message: result.message,
-                  // Null when no return was opened, so nobody is told to ship
-                  // an item back for a submission that failed.
-                  returnShipping: result.orders.some((order) => order.returnId)
-                    ? submittedReturnShipping(await publicReturnGuidance(shop), shop)
-                    : null,
-                },
-                null,
-                2,
-              ),
+              quoteId: input.quoteId,
+              quoteToken:
+                input.quoteToken ??
+                (await sealedQuoteFor(
+                  { shop, customerSubjectHash: customerSubjectHash! },
+                  input.quoteId!,
+                )),
+              customerNote: input.customerNote,
+              customerConfirmed: input.customerConfirmed,
             },
-          ],
-        };
+            undefined,
+            async () => {
+              const live = await authorize("returns:submit", shop);
+              if (
+                live.shop !== shop ||
+                live.customerSubjectHash !== customerSubjectHash
+              )
+                throw new Error(
+                  "The connection changed. Check status before proceeding.",
+                );
+            },
+          ));
+        if (customerSubjectHash)
+          await markDraftSubmitted(
+            { shop, customerSubjectHash },
+            result,
+            result.quoteId,
+          ).catch(() => console.warn("return_draft_status_update_failed"));
+        const guidance = result.orders.some(
+          (o) =>
+            o.returnId &&
+            [
+              "RETURN_OPEN",
+              "AWAITING_ITEM",
+              "REFUND_SUBMITTED",
+              "REFUND_RECORDED",
+            ].includes(o.status),
+        )
+          ? await publicReturnGuidance(shop).catch(() => null)
+          : null;
+        return json({
+          status: result.status,
+          orders: result.orders,
+          orderId: result.orderId,
+          returnId: result.returnId,
+          refundId: result.refundId,
+          submittedRefund: result.amount
+            ? {
+                amount: result.amount,
+                currencyCode: result.currencyCode,
+              }
+            : null,
+          refundStatus: result.refundStatus,
+          paymentMethod: result.paymentMethod,
+          message: result.message,
+          // Null when no return was opened, so nobody is told to ship
+          // an item back for a submission that failed.
+          returnShipping: guidance
+            ? submittedReturnShipping(guidance, shop)
+            : null,
+        });
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
       }
@@ -623,7 +835,12 @@ export function createCustomerReturnsMcpServer({
     {
       title: "Add your tracking number",
       description:
-        "Records the tracking number for a return the authenticated customer is shipping back themselves. Use an agentReturnId from get_return_session or check_return_status shipping entries where canAddTracking is true, and only a tracking number the customer gave you; never invent one. Never overwrites tracking from the store's label and does not change the refund.",
+        "Records or corrects the shopper’s own tracking number for a return the authenticated customer is shipping back themselves. Use an agentReturnId from get_return_session or check_return_status shipping entries where canAddTracking is true, and only a tracking number the customer gave you; never invent one. Never overwrites tracking from the store's label and does not change the refund.",
+      outputSchema: z.looseObject({
+        agentReturnId: z.string().optional(),
+        trackingNumber: z.string().nullable().optional(),
+        canAddTracking: z.boolean().optional(),
+      }),
       inputSchema: withStore({
         agentReturnId: z.string().min(1).max(64),
         trackingNumber: z
@@ -635,7 +852,9 @@ export function createCustomerReturnsMcpServer({
           .string()
           .max(500)
           .optional()
-          .describe("Optional https tracking link from the carrier"),
+          .describe(
+            "Optional official HTTPS carrier link. Omit for unsupported carriers",
+          ),
       }),
       annotations: {
         readOnlyHint: false,
@@ -653,6 +872,13 @@ export function createCustomerReturnsMcpServer({
         );
         if (!customerSubjectHash)
           throw new Error("This customer session cannot update returns.");
+        await recordAccess({
+          shop,
+          actor: "CUSTOMER",
+          source: "ASSISTANT",
+          action: "UPDATE_RETURN_TRACKING",
+          subjectHash: customerSubjectHash,
+        });
         const shipping = await addReturnTracking(
           { shop, customerSubjectHash },
           {

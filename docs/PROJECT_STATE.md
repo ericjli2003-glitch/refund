@@ -375,16 +375,15 @@ carrier, so there is no carrier account, per-label cost or off-platform billing.
   reverse delivery and can email it to the customer.
 - The customer portal, `get_return_session`/`check_return_status` (MCP and
   WebMCP) show each approved, unreceived return's label link and tracking, read
-  server-side from the return's reverse deliveries. Only https links are shown,
-  and a return whose shipping can't be read is omitted rather than failing the
-  status.
+  server-side from the return's reverse deliveries. The portal marks missing
+  shipping information as unavailable. A label must be hosted by Shopify
+  and an optional tracking URL must use a supported carrier's HTTPS domain.
 - Customers shipping the item themselves add a tracking number (and optional
   https carrier link) to their own return through the portal, the WebMCP tool
   or the MCP `add_return_tracking` tool (`returns:submit`). Gooper.io creates a
   reverse delivery with `reverseDeliveryCreateWithShipping`, or updates the
-  store's existing label delivery with `reverseDeliveryShippingUpdate`, both
-  with `notifyCustomer: false`. Tracking from a store label is never
-  overwritten.
+  shopper's verified delivery with `reverseDeliveryShippingUpdate`. Both use
+  `notifyCustomer: false`. Store labels and their tracking remain protected.
 
 **Not yet verified against a live store:** reading label fields and adding
 tracking on a return whose refund was already processed.
@@ -718,16 +717,30 @@ before uninstalling, or by hand.
   punctuation, accents and filler words ("the", "co", "inc", "shop", "store"…)
   are ignored, and one typo (names of 5+ letters) or two (10+) is allowed.
   Short names must match exactly. The assistant asks "Did you mean …?" first.
-  This scans up to 5,000 listed stores in memory; past that it needs a search
-  index.
-- On the all-stores connector, when 2 to 5 stores match, Gooper.io checks which
-  of them the customer has bought from (stores already linked, then orders
-  under the connection's confirmed emails). Exactly one: it goes ahead with
-  that store. Otherwise the customer chooses, with each store's name and
-  website. Only the connection's own customer sees the result.
+  Exact names and websites are checked before partial names. Similar-name
+  searches scan pages of 500 published profiles. An assistant must ask before
+  using a partial, approximate or ambiguous match.
+- A verified connection can find its own linked stores by exact name and can
+  resolve an installed store by its exact website. Public discovery continues
+  to honor listing preferences. Discovery never scans purchases across stores.
 
-**Not verified live:** order checks across several real stores, which need
-Level 2 protected customer data (decision 10).
+### Returns and customer access
+
+- The automatic refund limit applies to one request, including its entire
+  basket. Each order has an independent durable result. Recheck the basket
+  before submitting, reserve lines in an order transaction and reconcile
+  uncertain payments before any new attempt.
+- Store redaction removes records for the supplied order IDs and customer
+  identities. It suppresses automatic linking from independent email
+  confirmations for that store. Expired drafts are swept during maintenance.
+- Customer tracking can be corrected until receipt when Gooper can establish
+  ownership of the delivery. Store labels and existing unverified tracking are
+  protected. An unsupported carrier can be entered by tracking number alone.
+- Keep previous secrets configured through rotation. Email links, drafts and
+  their associated records migrate as the verified customer uses them.
+  Inactive records still need the old keys. Verify migration coverage before
+  retiring any key. The JSON array setting REFUND_PREVIOUS_SECRETS_JSON
+  preserves secrets containing commas or significant whitespace.
 
 ## Review findings
 

@@ -137,6 +137,9 @@ test("registration storage and capacity failures are server errors, not callback
     Reflect.set(prisma.agentOAuthClient, "count", originalCount);
     Reflect.set(prisma.agentOAuthClient, "create", originalCreate);
   });
+  const originalExecute = prisma.$executeRaw;
+  Reflect.set(prisma, "$executeRaw", async () => 0);
+  t.after(() => Reflect.set(prisma, "$executeRaw", originalExecute));
   const store = createAgentOAuthProvider().clientsStore;
   for (const stage of ["count", "create", "capacity"]) {
     Reflect.set(prisma.agentOAuthClient, "count", async () => {

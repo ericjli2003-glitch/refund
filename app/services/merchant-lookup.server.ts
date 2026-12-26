@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { merchantLabel } from "./merchant-label.server";
 import prisma from "../db.server";
 import { publishedDirectory } from "./directory-visibility.server";
 import {
   findPublishedMerchants,
-  merchantHost,
+  lookupHost,
+  websiteHosts,
+  resolveMerchant,
   merchantProfilePath,
   normalizeMerchantName,
 } from "./merchant-directory.server";
@@ -31,7 +34,7 @@ export async function lookupMerchant(query: string, recordFailure = false) {
     status: "matched" as const,
     merchants: [
       {
-        name,
+        name: merchantLabel(name),
         shop,
         domain: publicWebsite(primaryDomain),
         returnPage: appOrigin() + merchantProfilePath(shop),
@@ -104,10 +107,14 @@ export function similarMerchantName(query: string, candidate: string) {
   if (typed === name) return true;
   // A shopper might add a descriptor, e.g. "Pied Piper Tech". Only trim one
   // whole edge word, and require a distinctive multiword name underneath.
-  if (nameWords.length >= 2 && name.length >= 7 &&
-      typedWords.length === nameWords.length + 1 &&
-      (typedWords.slice(0, -1).join(" ") === nameWords.join(" ") ||
-       typedWords.slice(1).join(" ") === nameWords.join(" "))) return true;
+  if (
+    nameWords.length >= 2 &&
+    name.length >= 7 &&
+    typedWords.length === nameWords.length + 1 &&
+    (typedWords.slice(0, -1).join(" ") === nameWords.join(" ") ||
+      typedWords.slice(1).join(" ") === nameWords.join(" "))
+  )
+    return true;
   const allowed = typed.length >= 10 ? 2 : typed.length >= 5 ? 1 : 0;
   return allowed > 0 && editDistance(typed, name, allowed) <= allowed;
 }
@@ -115,9 +122,75 @@ export function similarMerchantName(query: string, candidate: string) {
 // How a candidate store matched, so the assistant can say how sure it is.
 export type MatchedBy = "website" | "name" | "partial_name" | "similar_name";
 
-// How many listed stores a similar-name search compares against. Beyond this
-// the directory needs a search index rather than an in-memory scan.
-const SIMILAR_NAME_SCAN_LIMIT = 5000;
+// Authenticated connector only. Public discovery never lists private shops.
+// Custom domains still go through live ownership verification before linking.
+export async function resolveConnectionMerchant(
+  connectionId: string,
+  merchant: string,
+) {
+  const label = opportunityLabel(merchant);
+  if (!label) return null;
+  let host: string | null = null;
+  try {
+    host = lookupHost(label);
+  } catch {
+    /* a business name */
+  }
+  if (host) {
+    const store = await resolveMerchant(host);
+    if (store)
+      return {
+        shop: store.shop,
+        name: store.name,
+        primaryDomain: store.domain || store.shop,
+      };
+    return null;
+  }
+  const links = await prisma.agentStoreLink.findMany({
+    where: { connectionId },
+    select: { shop: true },
+  });
+  if (!links.length) return null;
+  const matches = await prisma.merchantDirectory.findMany({
+    where: {
+      shop: { in: links.map((l) => l.shop) },
+      name: { equals: label, mode: "insensitive" },
+    },
+    select: { shop: true, name: true, primaryDomain: true },
+  });
+  if (!matches.length) return null;
+  const active = await installedStores(matches.map((m) => m.shop));
+  const eligible = matches.filter((m) => active.has(m.shop));
+  if (eligible.length > 1)
+    throw new Error(
+      "Several linked stores have that name. Ask for the exact website on the receipt.",
+    );
+  return eligible[0] ?? null;
+}
+
+export async function findConnectionStore(
+  connectionId: string,
+  merchant: string,
+) {
+  const match = await resolveConnectionMerchant(connectionId, merchant);
+  if (!match) return findStore(merchant);
+  return {
+    status: "matched",
+    selectionRequired: false,
+    returnSubmitted: false,
+    refundSubmitted: false,
+    merchants: [
+      {
+        shop: match.shop,
+        name: merchantLabel(match.name),
+        domain: publicWebsite(match.primaryDomain),
+        returnPage: null,
+      },
+    ],
+    nextStep:
+      "Continue with the exact shop key. Access to purchases requires a verified link.",
+  };
+}
 
 // Broader than lookupMerchant's exact matching: partial business names, exact
 // domains, and, when nothing else matches, similar spellings, across every
@@ -125,37 +198,53 @@ const SIMILAR_NAME_SCAN_LIMIT = 5000;
 // store for a return still requires an exact match.
 export async function searchPublishedMerchants(query: string, limit = 20) {
   const text = query.normalize("NFKC").trim().replace(/\s+/g, " ");
-  if (!text || text.length > 120) return [];
+  if (!text || text.length > 120 || !opportunityLabel(text)) return [];
   let host: string | null = null;
   try {
-    host = merchantHost(text);
+    host = lookupHost(text);
   } catch {
     /* A business name need not be a domain. */
   }
   const select = { shop: true, name: true, primaryDomain: true } as const;
+  const hosts = host ? websiteHosts(host) : [];
+  const exactProfiles = await prisma.merchantDirectory.findMany({
+    where: {
+      ...publishedDirectory,
+      OR: [
+        { aliases: { has: normalizeMerchantName(text) } },
+        { name: { equals: text, mode: "insensitive" } },
+        ...(host ? [{ shop: host }, { primaryDomain: { in: hosts } }] : []),
+      ],
+    },
+    select,
+    orderBy: { shop: "asc" },
+    take: 100,
+  });
   let profiles: Array<{
     shop: string;
     name: string;
     primaryDomain: string;
     matchedBy: MatchedBy;
   }> = (
-    await prisma.merchantDirectory.findMany({
-      where: {
-        ...publishedDirectory,
-        OR: [
-          { name: { contains: text, mode: "insensitive" } },
-          { aliases: { has: normalizeMerchantName(text) } },
-          ...(host ? [{ shop: host }, { primaryDomain: host }] : []),
-        ],
-      },
-      orderBy: { name: "asc" },
-      take: 100,
-      select,
-    })
+    exactProfiles.length || host || text.length < 2
+      ? exactProfiles
+      : await prisma.merchantDirectory.findMany({
+          where: {
+            ...publishedDirectory,
+            OR: [
+              { name: { contains: text, mode: "insensitive" } },
+              { aliases: { has: normalizeMerchantName(text) } },
+              ...(host ? [{ shop: host }, { primaryDomain: host }] : []),
+            ],
+          },
+          orderBy: { name: "asc" },
+          take: 100,
+          select,
+        })
   ).map((profile) => ({
     ...profile,
     matchedBy:
-      host && (profile.shop === host || profile.primaryDomain === host)
+      host && (profile.shop === host || hosts.includes(profile.primaryDomain))
         ? ("website" as const)
         : normalizeMerchantName(profile.name) === normalizeMerchantName(text)
           ? ("name" as const)
@@ -165,33 +254,48 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
   // to contain the same words.
   if (profiles.some((profile) => profile.matchedBy === "website"))
     profiles = profiles.filter((profile) => profile.matchedBy === "website");
-  if (!profiles.length && !host)
-    profiles = (
-      await prisma.merchantDirectory.findMany({
+  if (!profiles.length && !host && text.length >= 3) {
+    let cursor: string | undefined;
+    do {
+      const page: Array<{
+        shop: string;
+        name: string;
+        primaryDomain: string;
+        aliases: string[];
+      }> = await prisma.merchantDirectory.findMany({
         where: publishedDirectory,
-        orderBy: { name: "asc" },
-        take: SIMILAR_NAME_SCAN_LIMIT,
+        orderBy: { shop: "asc" },
+        take: 500,
+        ...(cursor ? { cursor: { shop: cursor }, skip: 1 } : {}),
         select: { ...select, aliases: true },
-      })
-    )
-      .filter(
-        (profile) =>
+      });
+      for (const profile of page) {
+        if (
           similarMerchantName(text, profile.name) ||
-          (profile.aliases ?? []).some((alias) => similarMerchantName(text, alias)),
-      )
-      .map(({ shop, name, primaryDomain }) => ({
-        shop,
-        name,
-        primaryDomain,
-        matchedBy: "similar_name" as const,
-      }));
+          profile.aliases?.some((alias) => similarMerchantName(text, alias))
+        ) {
+          const { shop, name, primaryDomain } = profile;
+          profiles.push({
+            shop,
+            name,
+            primaryDomain,
+            matchedBy: "similar_name",
+          });
+        }
+      }
+      cursor = page.length === 500 ? page.at(-1)?.shop : undefined;
+    } while (cursor && profiles.length < 100);
+  }
   if (!profiles.length) return [];
-  const installed = await installedStores(profiles.map((profile) => profile.shop));
+  const installed = await installedStores(
+    profiles.map((profile) => profile.shop),
+  );
   const active = profiles.filter((profile) => installed.has(profile.shop));
   // Exact names win over broader name matches. Multiple exact names still
   // need the shopper to choose a website.
-  const exact = active.filter(({ matchedBy }) =>
-    matchedBy === "website" || matchedBy === "name");
+  const exact = active.filter(
+    ({ matchedBy }) => matchedBy === "website" || matchedBy === "name",
+  );
   return (exact.length ? exact : active).slice(0, limit);
 }
 
@@ -206,6 +310,8 @@ export async function findStore(
     return {
       ...stoppedDiscovery,
       status: "invalid_query" as const,
+      nextStep:
+        "Ask for only the store name or website. No search was performed.",
       merchants: [],
       message: "Search with only a business name or store website.",
     };
@@ -215,10 +321,14 @@ export async function findStore(
       await noteUnresolvedMerchant(label, "lookup", randomUUID());
     return { ...stoppedDiscovery, status: "not_found" as const, merchants: [] };
   }
-  const needsConfirmation = found.length > 1 ||
-    found.some(({ matchedBy }) => matchedBy === "similar_name" || matchedBy === "partial_name");
+  const needsConfirmation =
+    found.length > 1 ||
+    found.some(
+      ({ matchedBy }) =>
+        matchedBy === "similar_name" || matchedBy === "partial_name",
+    );
   const merchants = found.map(({ name, shop, primaryDomain, matchedBy }) => ({
-    name,
+    name: merchantLabel(name),
     shop,
     domain: publicWebsite(primaryDomain),
     returnPage: appOrigin() + merchantProfilePath(shop),
@@ -229,9 +339,10 @@ export async function findStore(
     return {
       ...outcome,
       merchants,
-      status: merchants.length === 1
-        ? ("confirm_merchant" as const)
-        : ("multiple_matches" as const),
+      status:
+        merchants.length === 1
+          ? ("confirm_merchant" as const)
+          : ("multiple_matches" as const),
       selectionRequired: true,
       question: merchantClarificationQuestion(merchants),
       nextStep:
@@ -248,12 +359,11 @@ export async function findStore(
   };
 }
 
-
 export function merchantClarificationQuestion(
   merchants: Array<{ name: string; domain: string | null }>,
 ) {
   const labels = merchants.map(({ name, domain }) =>
-    domain ? `${name} (${domain})` : name,
+    domain ? `${merchantLabel(name)} (${domain})` : merchantLabel(name),
   );
   return labels.length === 1
     ? `Did you mean ${labels[0]}?`
@@ -265,9 +375,10 @@ export function merchantClarificationQuestion(
 export async function manualReviewHandoff(merchant: string) {
   const result = await findStore(merchant, { recordFailure: false });
   const shop = result.status === "matched" ? result.merchants[0].shop : null;
-  const manualReviewUrl = shop && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop)
-    ? `${appOrigin()}/manual-return/${shop}`
-    : null;
+  const manualReviewUrl =
+    shop && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop)
+      ? `${appOrigin()}/manual-return/${shop}`
+      : null;
   return {
     manualReview: true,
     manualReviewUrl,

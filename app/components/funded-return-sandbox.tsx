@@ -524,6 +524,10 @@ export default function FundedReturnsSandboxView({
                                 `${event.source} ${event.status}: ${event.disposition}`,
                             )
                             .join("; ")}
+                          {payment.status==="REVIEW" && <s-button disabled={busy}
+                              onClick={()=>onSubmit({intent:"reviewLookup",id:payment.id})}>
+                              Verify with provider and resolve if matched
+                            </s-button>}
                           {payment.reviewReason
                             ? ` Review: ${payment.reviewReason}`
                             : ""}

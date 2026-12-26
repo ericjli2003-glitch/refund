@@ -12,7 +12,6 @@ import {
   similarMerchantName,
 } from "./merchant-lookup.server";
 
-process.env.SHOPIFY_APP_URL = "https://refund.test";
 
 function mockDelegate(
   t: TestContext,
@@ -121,9 +120,9 @@ test("store names compare without spacing, punctuation or filler words", () => {
 });
 
 test("a misspelled name falls back to similar names, and the customer is asked to confirm", async (t) => {
-  const { searches } = directory(t, [[], [BLUE_SKY, SNOW]], [BLUE_SKY.shop, SNOW.shop]);
+  const { searches } = directory(t, [[], [], [BLUE_SKY, SNOW]], [BLUE_SKY.shop, SNOW.shop]);
   const result = await findStore("Blu Sky");
-  assert.equal(searches.length, 2);
+  assert.equal(searches.length, 3);
   assert.equal(result.status, "confirm_merchant");
   assert.equal(result.selectionRequired, true);
   assert.deepEqual(result.merchants.map((merchant) => merchant.shop), [BLUE_SKY.shop]);
@@ -164,7 +163,7 @@ const PIED = { shop: "pied.myshopify.com", name: "Pied Piper", primaryDomain: "p
 const OTHER_PIED = { shop: "other-pied.myshopify.com", name: "Pied Piper", primaryDomain: "other-pied.example" };
 
 test("one extra descriptor suggests Pied Piper without looking at any orders", async (t) => {
-  const { opportunities } = directory(t, [[], [PIED, SNOW]], [PIED.shop, SNOW.shop]);
+  const { opportunities } = directory(t, [[], [], [PIED, SNOW]], [PIED.shop, SNOW.shop]);
   const result = await findStore("Pied Piper Tech");
   assert.equal(result.status, "confirm_merchant");
   assert.equal(result.selectionRequired, true);
@@ -177,7 +176,7 @@ test("one extra descriptor suggests Pied Piper without looking at any orders", a
 });
 
 test("competing suggested stores ask which website without doing an order lookup", async (t) => {
-  directory(t, [[], [PIED, OTHER_PIED]], [PIED.shop, OTHER_PIED.shop]);
+  directory(t, [[], [], [PIED, OTHER_PIED]], [PIED.shop, OTHER_PIED.shop]);
   const result = await findStore("Pied Piper Tech");
   assert.equal(result.status, "multiple_matches");
   assert.equal(result.selectionRequired, true);
@@ -195,7 +194,8 @@ test("website mistakes are not converted into fuzzy business-name matches", asyn
 test("MCP find, link and item lookup all pause on a close name before private access", async (t) => {
   // The fixture simulates the initial exact result and then the fuzzy directory
   // scan for each of the three independent calls.
-  directory(t, [[], [PIED], [], [], [PIED], [], [], [PIED]], [PIED.shop]);
+  mockDelegate(t,prisma.agentStoreLink,"findMany",async()=>[]);
+  directory(t, [[],[],[PIED], [],[],[],[PIED], [],[],[],[PIED]], [PIED.shop]);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const server = createCustomerReturnsMcpServer({
     authorize: async () => assert.fail("a suggested store must not authorize or query orders"),

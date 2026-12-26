@@ -119,9 +119,14 @@ export default function Privacy() {
           Uninstall and shop redaction remove that store&apos;s data, including
           links and addresses confirmed in chat for that store. An address
           verified independently during setup can still serve other stores.
-          Customer redaction removes the matching confirmed address across
-          connections. Store links and assistant connections expire after
-          365 days of inactivity and are removed during cleanup.
+          Customer redaction removes returns, drafts, links and addresses
+          confirmed in chat for that store. For matching addresses confirmed
+          elsewhere, we keep a record on the connection to prevent automatic
+          relinking to that store until you verify again. Other stores keep
+          their own records. Store links and assistant connections expire after
+          365 days of inactivity and are removed during cleanup. We delete
+          expired drafts during cleanup and use hashed delivery limits for
+          one hour to prevent repeated verification emails.
         </p>
         <p>
           In the browser you used to connect, visit{" "}

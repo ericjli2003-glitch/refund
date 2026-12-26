@@ -43,6 +43,7 @@ process.env.SHOPIFY_API_SECRET ||= "test-secret";
 process.env.SHOPIFY_API_KEY ||= "test-key";
 
 test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", async (t) => {
+  const qaLabel=`OAuth CI ${randomUUID().slice(0,8)}`;
   const shop = `oauth-ci-${randomUUID().slice(0, 8)}.myshopify.com`;
   const resource = `https://refund.test/mcp/${shop}`;
   const app = express();
@@ -475,7 +476,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
     assert.ok(grant.revokedAt);
   });
   await t.test(
-    "refresh tokens rotate, can narrow scopes, and replay revokes the rotated token family",
+    "refresh tokens rotate, can narrow scopes, and only late replay revokes the rotated token family",
     async () => {
       const flow = await start();
       const code = new URL(
@@ -514,6 +515,9 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         authorizeConnection(`Bearer ${rotated.access_token}`, "returns:submit"),
       );
       assert.equal((await refresh(first.refresh_token)).status, 400);
+      await authorizeConnection(`Bearer ${rotated.access_token}`,"returns:read");
+      await prisma.agentAccessGrant.update({where:{refreshTokenHash:digest(first.refresh_token)},data:{revokedAt:new Date(Date.now()-61_000)}});
+      assert.equal((await refresh(first.refresh_token)).status,400);
       await assert.rejects(authorizeConnection(`Bearer ${rotated.access_token}`));
       assert.equal((await refresh(rotated.refresh_token)).status, 400);
     },
@@ -665,7 +669,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         data: {
           shop,
           primaryDomain: `${shop.split(".")[0]}.example.test`,
-          name: "OAuth CI Store",
+          name: `${qaLabel} Store`,
         },
       });
       const linkRaw = randomToken();
@@ -787,6 +791,24 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         await consent(other, "deny", { noCustomer: true });
       });
 
+      await ctx.test("parallel sends share a mailbox budget and only five guesses reach comparison",async()=>{
+        const parallel=await start("returns:read",{resource:allStores});
+        const inbox=`race-${randomUUID()}`;
+        const before=emails.length;
+        const sends=await Promise.all(Array.from({length:8},(_,index)=>emailStep(parallel,{intent:"send",email:`${inbox}+${index}@example.com`})));
+        assert.equal(sends.filter(s=>s.ok).length,1);
+        assert.equal(emails.length,before+1);
+        const check=await pendingCheck(parallel);
+        const code=emails.at(-1)!.subject.slice(0,6);
+        const wrong=code==="000000"?"000001":"000000";
+        const attempts=await Promise.all(Array.from({length:20},()=>emailStep(parallel,{intent:"verify",checkId:check.id,code:wrong})));
+        assert.ok(attempts.every(a=>!a.ok));
+        const exhausted=await prisma.consentEmailCheck.findUniqueOrThrow({where:{id:check.id}});
+        assert.equal(exhausted.attempts,5);
+        assert.equal(exhausted.status,"CANCELLED");
+        assert.equal((await emailStep(parallel,{intent:"verify",checkId:check.id,code})).ok,false);
+        await consent(parallel,"deny",{noCustomer:true});
+      });
       const flow = await start("returns:read returns:quote", {
         resource: allStores,
       });
@@ -795,11 +817,12 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         consent(flow, "allow", { noCustomer: true }),
         responseStatus(400),
       );
-      await confirmByCode(flow, "Pat@Example.com");
+      const runId=randomToken().slice(0,10).toLowerCase();
+      await confirmByCode(flow, `Pat-${runId}@Example.com`);
       // A second email, confirmed on another device with the number shown on
       // the page. Asking for another code straight away waits a moment.
       assert.equal(
-        (await emailStep(flow, { intent: "send", email: "second@example.com" })).ok,
+        (await emailStep(flow, { intent: "send", email: `second-${runId}@example.com` })).ok,
         true,
       );
       const tapCheck = await pendingCheck(flow);
@@ -842,7 +865,8 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
       const flow2 = await start("returns:read returns:quote", {
         resource: allStores,
       });
-      await confirmByCode(flow2, "pat@example.com");
+      const secondAddress=`pat2-${runId}@example.com`;
+      await confirmByCode(flow2, secondAddress);
       const code2 = new URL(
         (
           await consent(flow2, "allow", {
@@ -869,7 +893,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         confirmedEmails.map((row) => row.source),
         ["ONBOARDING"],
       );
-      assert.ok(!confirmedEmails[0].sealedEmail.includes("pat@example.com"));
+      assert.ok(!confirmedEmails[0].sealedEmail.includes(secondAddress));
       assert.equal(
         await prisma.consentEmailCheck.count({ where: { requestId: flow2.flow.id } }),
         0,
@@ -944,7 +968,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         const endpoint = "https://refund.test/mcp";
         const scopes = "returns:read returns:quote";
         const login = await start(scopes, { resource: endpoint });
-        const email = "buyer@example.test";
+        const email = `buyer-${randomUUID()}@example.test`;
         await confirmByCode(login, email);
         const approval = await consent(login, "allow", { noCustomer: true });
         const code = new URL(approval.headers.get("Location")!).searchParams.get("code")!;
@@ -954,7 +978,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         assert.equal(grant.scope, scopes);
         const bearer = `Bearer ${grant.access_token}`;
         const { connectionId: qaId } = await authorizeConnection(bearer, "returns:read");
-        const body = async (name: string, args: Record<string, unknown>) => {
+        const body = async (name: string, args: Record<string, unknown>,expectInvalid=false) => {
           const response = await connectorAction({
             request: new Request(endpoint, {
               method: "POST",
@@ -972,6 +996,11 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           });
           assert.equal(response.status, 200);
           const { result } = await response.json();
+          if(expectInvalid){
+            assert.equal(result.isError,true);
+            assert.doesNotMatch(result.content[0].text,/Zod|unrecognized_keys|invalid_type|pattern|Input validation error/);
+            return result;
+          }
           assert.notEqual(result.isError, true, result.content[0].text);
           return result.structuredContent ?? JSON.parse(result.content[0].text);
         };
@@ -1020,6 +1049,13 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
               quantity: 1, fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/1", lineItem: line },
             }] } }] } });
           }
+          if (query.includes("OriginalPaymentEligibility")) {
+            const payment = { order: { transactions: [{
+              kind: "SALE", status: "SUCCESS", gateway: "card", manualPaymentGateway: false,
+              amountSet: { presentmentMoney: { amount: "1000.00", currencyCode: "CAD" } },
+            }] } };
+            return data(payment);
+          }
           assert.equal(operation, "VerifiedReturnCalculation");
           assert.equal(variables.input.orderId, order.id);
           return data({ returnCalculate: {
@@ -1037,9 +1073,11 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         assert.equal(manual.merchantContacted, false);
         assert.equal(manual.returnSubmitted, false);
         assert.equal(manual.refundSubmitted, false);
-        const suggestion = await body("find_store", { merchant: "OAuth CI" });
+        await body("quote_return",{store:shop,returning:[{product,qty:2}]},true);
+        await body("quote_return",{store:shop,returning:[{product}],qty:2},true);
+        const suggestion = await body("find_store", { merchant: qaLabel });
         assert.equal(suggestion.selectionRequired, true);
-        assert.match(suggestion.question, /Did you mean OAuth CI Store/);
+        assert.match(suggestion.question, /Did you mean OAuth CI .* Store/);
         assert.deepEqual(operations, []);
         assert.equal(await prisma.agentStoreLink.count({ where: { connectionId: qaId } }), 0);
         assert.equal(await prisma.returnDraft.count({ where: { shop } }), 0);
@@ -1048,6 +1086,13 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         const found = await body("find_returnable_items", { store: shop, query: product });
         assert.equal(found.selectionRequired, false);
         assert.deepEqual(found.orders.map((entry: { orderName: string }) => entry.orderName), [order.name]);
+        await prisma.merchantDirectory.update({where:{shop},data:{discoveryPublished:false}});
+        for(const merchant of [shop,`${qaLabel} Store`]){
+          const known=await body("find_store",{merchant});
+          assert.equal(known.status,"matched");
+          assert.equal(known.merchants[0].shop,shop);
+          assert.equal(known.merchants[0].returnPage,null);
+        }
         const quote = await body("quote_return", { store: shop, returning: [{ product, order: "#1001" }] });
         assert.equal(quote.orderName, order.name);
         assert.equal(quote.items[0].title, product);
@@ -1085,7 +1130,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           value.name,
           value.active,
         ]),
-        [[shop, "OAuth CI Store", true]],
+        [[shop, `${qaLabel} Store`, true]],
       );
       assert.equal((await linkStore(connectionId, shop)).status, "already_linked");
 

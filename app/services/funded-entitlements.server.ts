@@ -3,14 +3,14 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../db.server";
 import { sandboxStateSchema } from "../funded-return-sandbox";
+import { assertNoUnresolvedReturn } from "./return-order-guard.server";
 import { requireFundedSandbox } from "./funded-return-sandbox.server";
 
 // Which order line-item units Gooper has funded, and the checks that stop the
 // original-payment refund engine from paying the same customer twice.
 //
-// Units whose Shopify return Gooper created are already excluded from Shopify's
-// returnable quantities, so they are only protected by return ID. Units without
-// a Shopify return yet are subtracted from what Shopify says is returnable.
+// A cancellation can restore units before Shopify's webhook arrives. Count
+// every active entitlement even if an earlier read found a Shopify return.
 
 type Client = Prisma.TransactionClient | typeof prisma;
 
@@ -31,7 +31,7 @@ const lineItemGid = z.string().regex(/^gid:\/\/shopify\/LineItem\/\d+$/);
 
 // Pure. Returns a reason when refunding `items` could pay out funded units.
 // `returnable`, when known, is Shopify's current returnable quantity per line
-// item. Without it, any unreserved funded units on a line item block it.
+// item. Without it, any reserved funded units on a line item block it.
 export function fundedConflict({
   items,
   funded,
@@ -46,15 +46,16 @@ export function fundedConflict({
   if (!funded.length) return null;
   if (returnId && funded.some((units) => units.shopifyReturnId === returnId))
     return "Gooper funded this return, so it can't also be refunded to the original payment method.";
-  const unreserved = new Map<string, number>();
+  if (funded.some(units => units.shopifyReturnId && items.some(item => item.lineItemId === units.lineItemId)))
+    return "Gooper already funded some of these items. Check the linked return before requesting another refund.";
+  const reserved = new Map<string, number>();
   for (const units of funded)
-    if (!units.shopifyReturnId)
-      unreserved.set(
-        units.lineItemId,
-        (unreserved.get(units.lineItemId) ?? 0) + units.quantity,
-      );
+    reserved.set(
+      units.lineItemId,
+      (reserved.get(units.lineItemId) ?? 0) + units.quantity,
+    );
   for (const item of items) {
-    const fundedUnits = unreserved.get(item.lineItemId) ?? 0;
+    const fundedUnits = reserved.get(item.lineItemId) ?? 0;
     if (!fundedUnits) continue;
     const available = returnable?.get(item.lineItemId);
     if (available === undefined || item.quantity > available - fundedUnits)
@@ -83,7 +84,9 @@ export async function assertNotFunded({
   items,
   returnId,
   returnable,
+  client,
 }: {
+  client?: Client;
   shop: string;
   orderId: string;
   items: Array<{ lineItemId: string; quantity: number }>;
@@ -92,7 +95,7 @@ export async function assertNotFunded({
 }) {
   const reason = fundedConflict({
     items,
-    funded: await reservedFundedUnits(shop, orderId),
+    funded: await reservedFundedUnits(shop, orderId, client),
     returnId,
     returnable,
   });
@@ -121,6 +124,7 @@ export async function reserveFundedUnits(input: {
   // holding the order lock, so two cases can never both fund the same units:
   // a stale read taken before the lock could miss the other case's return.
   readReturnable?: () => Promise<Map<string, number>>;
+  createCase?: (transaction: Prisma.TransactionClient) => Promise<unknown>;
 }) {
   requireFundedSandbox();
   const { shop, caseId, orderId, items } = z
@@ -144,6 +148,7 @@ export async function reserveFundedUnits(input: {
   return prisma.$transaction(async (transaction) => {
     await lockFunding(transaction, shop, orderId);
     await lockFunding(transaction, shop, caseId);
+    await assertNoUnresolvedReturn(shop, orderId, items, undefined, undefined, transaction);
     const returnable = input.readReturnable ? await input.readReturnable() : undefined;
     const existing = await transaction.fundedEntitlement.count({
       where: { shop, caseId, status: { in: RESERVING } },
@@ -151,13 +156,11 @@ export async function reserveFundedUnits(input: {
     if (existing)
       throw new FundedConflictError("This case already has funded items.");
     if (returnable) {
-      // Explicit, unlike the refund guard: every requested unit must still be
-      // returnable in Shopify after subtracting funded units that don't yet
-      // have a Shopify return (units with one are already excluded by Shopify).
+      // Never assume a linked return is still holding these units.
       const funded = await reservedFundedUnits(shop, orderId, transaction);
       for (const item of items) {
         const pending = funded
-          .filter((units) => units.lineItemId === item.lineItemId && !units.shopifyReturnId)
+          .filter((units) => units.lineItemId === item.lineItemId)
           .reduce((sum, units) => sum + units.quantity, 0);
         if (item.quantity > (returnable.get(item.lineItemId) ?? 0) - pending)
           throw new FundedConflictError(
@@ -175,14 +178,14 @@ export async function reserveFundedUnits(input: {
         quantity: item.quantity,
       })),
     });
+    await input.createCase?.(transaction);
     return transaction.fundedEntitlement.findMany({
       where: { shop, caseId, status: "ACTIVE" },
     });
   }, { timeout: 30_000, maxWait: 30_000 });
 }
 
-// Releases reserved units only when no Gooper money went out: the case never
-// requested a payout, or its payout is confirmed failed. Never after success.
+// A provider can contradict a failure later. Release only before a payout.
 export async function releaseFundedUnits(shop: string, caseId: string) {
   requireFundedSandbox();
   return prisma.$transaction(async (transaction) => {
@@ -193,9 +196,11 @@ export async function releaseFundedUnits(shop: string, caseId: string) {
     });
     if (!row) throw new FundedConflictError("Case not found for this store.");
     const { payout } = sandboxStateSchema.parse(row.snapshot);
-    if (payout !== "NOT_STARTED" && payout !== "FAILED")
+    if (payout !== "NOT_STARTED" || await transaction.fundedPaymentIntent.count({
+      where: { shop, caseId, operation: "PAYOUT" },
+    }))
       throw new FundedConflictError(
-        "Funded items can only be released when no payout succeeded or is still unresolved.",
+        "Release requires that no payout succeeded or is still unresolved. Even a failed payout needs reconciliation before release.",
       );
     const released = await transaction.fundedEntitlement.updateMany({
       where: { shop, caseId, status: "ACTIVE" },

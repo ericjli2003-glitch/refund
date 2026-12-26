@@ -195,6 +195,7 @@ export async function removeWixSite(shop: string) {
     prisma.merchantDirectory.deleteMany({ where: { shop } }),
     prisma.agentStoreLinkRequest.deleteMany({ where: { shop } }),
     prisma.agentStoreLink.deleteMany({ where: { shop } }),
+    prisma.emailStoreExclusion.deleteMany({where:{shop}}),
     prisma.emailVerification.deleteMany({ where: { shop } }),
     // Emails confirmed in a chat about this store; setup emails are the
     // customer's own and stay with their connection.

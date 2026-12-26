@@ -1,13 +1,40 @@
+import { isIPv6 } from "node:net";
 import { createHmac } from "node:crypto";
 import prisma from "../db.server";
 
 export type RatePolicy = { bucket: string; limit: number; seconds: number };
 
+// A rotating IPv6 interface identifier must not grant a fresh quota.
+export function networkIdentity(identity: string) {
+  if (!isIPv6(identity)) return identity;
+  const host = new URL(`http://[${identity.split("%")[0]}]`).hostname.slice(
+    1,
+    -1,
+  );
+  const mapped = host.match(/^::ffff:([a-f\d]+):([a-f\d]+)$/i);
+  if (mapped)
+    return mapped
+      .slice(1)
+      .flatMap((x) => [parseInt(x, 16) >> 8, parseInt(x, 16) & 255])
+      .join(".");
+  const [left, right] = host.split("::");
+  const prefix = left ? left.split(":") : [];
+  const suffix = right ? right.split(":") : [];
+  return (
+    [
+      ...prefix,
+      ...Array(8 - prefix.length - suffix.length).fill("0"),
+      ...suffix,
+    ]
+      .slice(0, 4)
+      .join(":") + "::/64"
+  );
+}
 export function publicRateLimitKey(identity: string, bucket: string) {
   const secret = process.env.SHOPIFY_API_SECRET;
   if (!secret) throw new Error("Rate limiting is not configured.");
   return createHmac("sha256", secret)
-    .update(`public-rate-limit:v1:${bucket}:${identity}`)
+    .update(`public-rate-limit:v1:${bucket}:${networkIdentity(identity)}`)
     .digest("hex");
 }
 

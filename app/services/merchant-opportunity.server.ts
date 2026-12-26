@@ -3,10 +3,14 @@ import prisma from "../db.server";
 import { digest } from "./customer-security.server";
 import { installedStores } from "./store-platform.server";
 import { publishedDirectory } from "./directory-visibility.server";
-import {
-  merchantHost,
-  normalizeMerchantName,
-} from "./merchant-directory.server";
+import { lookupHost, normalizeMerchantName } from "./merchant-directory.server";
+
+// Reject phone-like runs, including punctuation and spaced digits. A
+// canonical UUID in a generated shop hostname is not a phone number.
+const phoneLike = (value: string) =>
+  /(?:\d[\s().+-]*){7}/.test(
+    value.replace(/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/gi, ""),
+  );
 
 // Only a business label/domain is accepted. Never save a URL path/query, email,
 // conversation, order hint, product, customer identifier, IP address, or token.
@@ -16,15 +20,27 @@ export function opportunityLabel(value: string) {
     return null;
   if (/[:/\\.]/.test(input)) {
     try {
-      return merchantHost(input);
+      return lookupHost(input);
     } catch {
-      return null;
+      if (
+        /:\/\/|\\|^\w+:|^\/|\.{2}/.test(input) &&
+        !/^[\p{L}\p{N} ]+: [\p{L}\p{N} /]+$/u.test(input)
+      )
+        return null;
     }
   }
   const label = input.replace(/\s+/g, " ");
+  if (
+    /\b(?:ignore|disregard|override)\b.*\b(?:instructions?|prompts?|rules?)\b/i.test(
+      label,
+    ) ||
+    label.split(" ").length > 12
+  )
+    return null;
   return label.length <= 120 &&
-    /\p{L}/u.test(label) &&
-    /^[\p{L}\p{M}\p{N} &'’()-]+$/u.test(label)
+    !phoneLike(label) &&
+    /[\p{L}\p{N}]/u.test(label) &&
+    /^[\p{L}\p{M}\p{N} &+.,!:/‘'’()-]+$/u.test(label)
     ? label
     : null;
 }
@@ -53,23 +69,36 @@ export const stoppedDiscovery = {
 // Public reports remain unverified, even when they mention an installed store.
 let windowStart = 0;
 let writes = 0;
+let day = -1;
+let dailyWrites = 0;
 export async function recordMerchantOpportunity(
   merchant: string,
   source: "intake" | "lookup" | "discovery_report",
   now = new Date(),
 ) {
   const merchantLabel = opportunityLabel(merchant);
-  if (!merchantLabel) return false;
+  if (
+    !merchantLabel ||
+    !/\p{L}/u.test(merchantLabel) ||
+    phoneLike(merchantLabel)
+  )
+    return false;
+  const today = Math.floor(now.getTime() / 86_400_000);
+  if (day !== today) {
+    day = today;
+    dailyWrites = 0;
+  }
   if (now.getTime() - windowStart >= 60_000) {
     windowStart = now.getTime();
     writes = 0;
   }
-  if (writes >= 30)
+  if (writes >= 30 || dailyWrites >= 1000)
     throw new Response(
       "Discovery reporting is temporarily unavailable. Stop without submitting a return.",
       { status: 429 },
     );
   writes++;
+  dailyWrites++;
   const profiles = await prisma.merchantDirectory.findMany({
     where: {
       ...publishedDirectory,
@@ -83,7 +112,11 @@ export async function recordMerchantOpportunity(
     take: 100,
   });
   const installed = profiles.length
-    ? [...(await installedStores(profiles.map((profile) => profile.shop))).keys()]
+    ? [
+        ...(
+          await installedStores(profiles.map((profile) => profile.shop))
+        ).keys(),
+      ]
     : [];
   const knownShop = installed.length === 1 ? installed[0] : null;
   const kind = knownShop

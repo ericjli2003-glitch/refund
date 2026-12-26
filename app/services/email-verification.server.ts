@@ -9,6 +9,8 @@ import {
   addConnectionEmail,
   hasOrdersForEmail,
   linkStoreByConnectionEmail,
+  orderLookupDenied,
+  migrateEmailSubject,
   type OrderEmailLookup,
 } from "./connection-email.server";
 import {
@@ -24,7 +26,9 @@ import {
 import { maskEmail, normalizeEmail } from "./email-address.server";
 import { emailConfigured, escapeHtml, sendEmail } from "./email.server";
 import { resolveMerchant } from "./merchant-directory.server";
-import { findStore } from "./merchant-lookup.server";
+import { reserveEmail } from "./email-send-window.server";
+import { merchantLabel } from "./merchant-label.server";
+import { findStore, resolveConnectionMerchant } from "./merchant-lookup.server";
 import { exactConversationMerchant } from "./return-wording.server";
 import type { AdminGraphql } from "./shopify-admin.server";
 import { storeInstallation } from "./store-platform.server";
@@ -33,11 +37,9 @@ import {
   verifiedLinksAllowed,
 } from "./verified-customer-returns.server";
 
-export { maskEmail, normalizeEmail, numberChoices } from "./email-address.server";
+export { maskEmail, normalizeEmail } from "./email-address.server";
 
 const VERIFICATION_LIFETIME_MS = 20 * 60_000;
-const EMAILS_PER_CONNECTION_PER_HOUR = 10;
-const EMAILS_PER_ADDRESS_PER_HOUR = 3;
 const OPAQUE_TOKEN = /^[\w-]{43}$/;
 
 export const verificationEmailContext = (id: string) => `email-verification:${id}`;
@@ -59,7 +61,13 @@ type Store = { shop: string; name: string };
 const storeNotReady = (store: Store) => ({
   status: "store_not_ready" as const,
   merchant: store,
-  nextStep: `${store.name} hasn't set up returns through assistants yet, so this one can't be done in chat. Let the customer know kindly, and suggest ${store.name}'s own returns page or reaching out to the store. Nothing was submitted.`,
+  nextStep: `This store hasn't set up returns through assistants yet, so this one can't be done in chat. Let the customer know kindly, and suggest the store's own returns page or reaching out to the store. Nothing was submitted.`,
+});
+
+const lookupUnavailable = (store: Store) => ({
+  status: "lookup_unavailable" as const,
+  merchant: store,
+  nextStep: "Order lookup is temporarily unavailable. Try again shortly. Nothing was submitted.",
 });
 
 const emailUnavailable = (store: Store) => ({
@@ -80,24 +88,14 @@ export async function startEmailVerification(
   now = Date.now(),
   admin?: AdminGraphql,
 ) {
-  const since = new Date(now - 3_600_000);
+  store = { ...store, name: merchantLabel(store.name) };
   const emailHash = customerIdentityHash(emailSubject(email));
-  const [byConnection, byAddress, connection] = await Promise.all([
-    prisma.emailVerification.count({
-      where: { connectionId, createdAt: { gt: since } },
-    }),
-    prisma.emailVerification.count({
-      where: { shop: store.shop, emailHash, createdAt: { gt: since } },
-    }),
-    prisma.agentConnection.findUnique({
-      where: { id: connectionId },
-      select: { clientId: true },
-    }),
-  ]);
-  if (
-    byConnection >= EMAILS_PER_CONNECTION_PER_HOUR ||
-    byAddress >= EMAILS_PER_ADDRESS_PER_HOUR
-  )
+  const connection = await prisma.agentConnection.findUnique({
+    where: { id: connectionId },
+    select: { clientId: true },
+  });
+  if (!connection) return emailUnavailable(store);
+  if ((await reserveEmail(email, { connectionId, shop: store.shop }, now)) !== "reserved")
     return {
       status: "try_again_later" as const,
       merchant: store,
@@ -107,8 +105,8 @@ export async function startEmailVerification(
   let hasOrders: boolean;
   try {
     hasOrders = await hasOrdersForEmail(store.shop, email, admin);
-  } catch {
-    return storeNotReady(store);
+  } catch (error) {
+    return orderLookupDenied(error) ? storeNotReady(store) : lookupUnavailable(store);
   }
   const raw = randomToken();
   const id = digest(raw);
@@ -136,11 +134,11 @@ export async function startEmailVerification(
         ? {
             to: email,
             subject: `Confirm your return with ${store.name}`,
-            text: `Hi there,\n\nYou asked ${assistant} to help with a return from ${store.name}. Tap the link below to confirm it's you. You'll pick the number ${assistant} is showing you.\n\nYes, that's me: ${url}\n\nThe link works for 20 minutes. If you didn't ask for this, just ignore this email and nothing will happen.\n\nRefund uses this email only to find your orders at stores that use Gooper.io. Never for marketing.`,
+            text: `Hi there,\n\nYou asked ${assistant} to help with a return from ${store.name}. Tap the link below to confirm it's you. You'll enter the number ${assistant} is showing you.\n\nYes, that's me: ${url}\n\nThe link works for 20 minutes. If you didn't ask for this, just ignore this email and nothing will happen.\n\nGooper.io uses this email only to find your orders at stores that use Gooper.io. Never for marketing.`,
             html: emailLayout(
               [
                 "Hi there,",
-                `You asked ${assistantHtml} to help with a return from <strong>${storeName}</strong>. Tap below to confirm it’s you. You’ll pick the number ${assistantHtml} is showing you.`,
+                `You asked ${assistantHtml} to help with a return from <strong>${storeName}</strong>. Tap below to confirm it’s you. You’ll enter the number ${assistantHtml} is showing you.`,
                 `<span style="color:#7a4a2a;font-size:14px">The link works for 20 minutes. If you didn’t ask for this, just ignore this email and nothing will happen. Gooper.io uses this email only to find your orders at stores that use Gooper.io, never for marketing.</span>`,
               ],
               button(url, "Yes, that’s me"),
@@ -149,18 +147,18 @@ export async function startEmailVerification(
           }
         : {
             to: email,
-            subject: `About your return with ${store.name}`,
-            text: `Hi there,\n\nYou asked ${assistant} to help with a return from ${store.name}, but we couldn't find an order there for this email address. If you checked out with a different email, just give that one to ${assistant}.\n\nIf you didn't ask for this, you can ignore this email.`,
+            subject: "About your Gooper.io return",
+            text: `Hi there,\n\nYou asked ${assistant} to help with a return, but we couldn't find an order there for this email address. If you checked out with a different email, just give that one to ${assistant}.\n\nIf you didn't ask for this, you can ignore this email.`,
             html: emailLayout([
               "Hi there,",
-              `You asked ${assistantHtml} to help with a return from <strong>${storeName}</strong>, but we couldn’t find an order there for this email address. If you checked out with a different email, just give that one to ${assistantHtml}.`,
+              `You asked ${assistantHtml} to help with a return, but we couldn’t find an order there for this email address. If you checked out with a different email, just give that one to ${assistantHtml}.`,
               `<span style="color:#7a4a2a;font-size:14px">If you didn’t ask for this, you can ignore this email.</span>`,
             ]),
             idempotencyKey: id,
           },
     );
   } catch {
-    await prisma.emailVerification.deleteMany({ where: { id } });
+    // A lost provider response can still mean a delivered, usable link.
     return emailUnavailable(store);
   }
   return {
@@ -169,7 +167,7 @@ export async function startEmailVerification(
     sentTo: maskEmail(email),
     matchNumber,
     expiresInSeconds: VERIFICATION_LIFETIME_MS / 1000,
-    nextStep: `Let the customer know, warmly, that an email from Gooper.io is on its way to ${maskEmail(email)}. They tap "Yes, that's me" and pick the number ${matchNumber}, so tell them that number. When they say they're done, continue with shop "${store.shop}". If nothing arrives in a couple of minutes, they may have used a different email at checkout.`,
+    nextStep: `Let the customer know, warmly, that an email from Gooper.io is on its way to ${maskEmail(email)}. They tap "Yes, that's me" and enter the number ${matchNumber}, so tell them that number. When they say they're done, continue with shop "${store.shop}". If nothing arrives in a couple of minutes, they may have used a different email at checkout.`,
   };
 }
 
@@ -182,7 +180,9 @@ export async function linkStore(
   now = Date.now(),
   admin?: AdminGraphql,
 ) {
-  const store = await resolveMerchant(merchant);
+  const resolved = (await resolveConnectionMerchant(connectionId, merchant)) ??
+    await resolveMerchant(merchant);
+  const store = resolved && { ...resolved, name: merchantLabel(resolved.name) };
   if (!store || !exactConversationMerchant(merchant, store.name)) {
     const candidate = await findStore(merchant, { recordFailure: false });
     if ("selectionRequired" in candidate && candidate.selectionRequired)
@@ -201,14 +201,6 @@ export async function linkStore(
     prisma.storePolicy.findUnique({ where: { shop: store.shop } }),
     storeInstallation(store.shop),
   ]);
-  if (existing && storeLinkAccess(existing, policy, installed?.scope, now))
-    return {
-      status: "already_linked" as const,
-      merchant: store,
-      nextStep: `Good news: ${store.name} is already connected, so carry on with shop "${store.shop}" without asking the customer to do anything.`,
-    };
-  // Email links always use the store's confirmed Gooper.io return rules.
-  if (!verifiedLinksAllowed(policy, installed?.scope)) return storeNotReady(store);
   let address: string | undefined;
   if (email) {
     try {
@@ -222,6 +214,15 @@ export async function linkStore(
       };
     }
   }
+  const access = existing && storeLinkAccess(existing, policy, installed?.scope, now);
+  if (access && (!address || (typeof access !== "string" && "email" in access && access.email === address)))
+    return {
+      status: "already_linked" as const,
+      merchant: store,
+      nextStep: `This store is already connected, so carry on with shop "${store.shop}" without asking the customer to do anything.`,
+    };
+  // Email links always use the store's confirmed Gooper.io return rules.
+  if (!verifiedLinksAllowed(policy, installed?.scope)) return storeNotReady(store);
   const lookup: OrderEmailLookup = (shop, value) => hasOrdersForEmail(shop, value, admin);
   // Emails the customer already confirmed come first: no question, no tap.
   const found = await linkStoreByConnectionEmail(
@@ -235,9 +236,10 @@ export async function linkStore(
     return {
       status: "linked" as const,
       merchant: store,
-      nextStep: `${store.name} is connected with an email the customer already confirmed. Carry on with shop "${store.shop}" without asking them anything.`,
+      nextStep: `The store is connected with an email the customer already confirmed. Carry on with shop "${store.shop}" without asking them anything.`,
     };
-  if (found.status === "lookup_unavailable") return storeNotReady(store);
+  if (found.status === "lookup_unavailable") return lookupUnavailable(store);
+  if (found.status === "store_not_ready") return storeNotReady(store);
   if (address)
     return emailConfigured()
       ? startEmailVerification(connectionId, store, address, now, admin)
@@ -246,12 +248,12 @@ export async function linkStore(
     ? {
         status: "email_not_found" as const,
         merchant: store,
-        nextStep: `None of the emails the customer confirmed has an order at ${store.name}. Ask warmly, something like "Did you use a different email for that one?" If they share one, call link_store again with it and Gooper.io will send a one-tap confirmation.`,
+        nextStep: `None of the emails the customer confirmed has an order at this store. Ask warmly, something like "Did you use a different email for that one?" If they share one, call link_store again with it and Gooper.io will send a one-tap confirmation.`,
       }
     : {
         status: "email_needed" as const,
         merchant: store,
-        nextStep: `Ask the customer, in one short friendly question, which email they used for their ${store.name} order. Then call link_store again with that email, and Gooper.io will send a one-tap confirmation, no sign-in needed.`,
+        nextStep: `Ask the customer, in one short friendly question, which email they used for their order. Then call link_store again with that email, and Gooper.io will send a one-tap confirmation, no sign-in needed.`,
       };
 }
 
@@ -308,6 +310,12 @@ export async function completeEmailVerification(request: Request, raw: string) {
     ? unseal(check.sealedEmail, verificationEmailContext(check.id))
     : null;
   const claimed = await prisma.$transaction(async (tx) => {
+    // Serialize with endConnection before touching the verification row.
+    const live = await tx.agentConnection.updateMany({
+      where: { id: check.connectionId, revokedAt: null, expiresAt: { gt: new Date() } },
+      data: { revokedAt: null },
+    });
+    if (live.count !== 1) return 0;
     const result = await tx.emailVerification.updateMany({
       where: { id: check.id, status: "PENDING", expiresAt: { gt: new Date() } },
       data: { status: matched ? "VERIFIED" : "CANCELLED" },
@@ -321,6 +329,10 @@ export async function completeEmailVerification(request: Request, raw: string) {
         "CHAT",
         check.shop,
       );
+      await tx.emailStoreExclusion.deleteMany({
+        where: { connectionEmailId: confirmed.id, shop: check.shop },
+      });
+      await migrateEmailSubject(tx, check.shop, email);
       const linkData = {
         verifiedBy: "EMAIL",
         customerSubjectHash: confirmed.emailHash,

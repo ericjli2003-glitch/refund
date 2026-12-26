@@ -12,7 +12,7 @@ const outcomes = {
   },
   mismatch: {
     heading: "That number didn’t match",
-    body: "To keep your orders safe, we cancelled this request. Ask your assistant to send a new email and pick the number it shows you.",
+    body: "To keep your orders safe, we cancelled this request. Ask your assistant to send a new email and enter the number it shows you.",
   },
   denied: {
     heading: "Got it, nothing was connected",
@@ -24,7 +24,7 @@ const outcomes = {
   },
   connect_mismatch: {
     heading: "That number didn’t match",
-    body: "To keep your orders safe, we cancelled this code. Send a new one from the Gooper.io page and pick the number it shows.",
+    body: "To keep your orders safe, we cancelled this code. Send a new one from the Gooper.io page and enter the number it shows.",
   },
   connect_denied: {
     heading: "Got it, that email wasn’t added",

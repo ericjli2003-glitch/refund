@@ -16,6 +16,17 @@ app.use((_req, res, next) => {
 // Render terminates HTTPS at its reverse proxy; URLs come from SHOPIFY_APP_URL,
 // never from Host/forwarded headers. One trusted hop is used for rate limiting.
 app.set("trust proxy", trustedProxyHops());
+// Check declared lengths before routing or allocating a body. Shopify
+// webhooks may carry full orders. Public form bodies need far less room.
+const maxBytes = (path: string) =>
+  /^\/webhooks(?:\/|$)/i.test(path) ? 5 * 1024 * 1024 : 256 * 1024;
+app.use((req, res, next) => {
+  if (Number(req.headers["content-length"]) > maxBytes(req.path)) {
+    res.set("Connection", "close").status(413).end();
+    return;
+  }
+  next();
+});
 app.use(createPublicRateLimiter());
 app.use(createOAuthRouter());
 process.env.REFUND_OAUTH_HTTP_READY = "1";
@@ -25,8 +36,24 @@ app.use(
 );
 app.use(express.static("build/client", { maxAge: "1h" }));
 const buildUrl = pathToFileURL(resolve("build/server/index.js")).href;
+// Count streamed bodies immediately before the synchronous request adapter.
+// Do not parse or reserialize bytes covered by webhook signatures.
 app.all(
   "*",
+  (req, res, next) => {
+    if (req.headers["transfer-encoding"]) {
+      const limit = maxBytes(req.path);
+      let bytes = 0;
+      req.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes <= limit) return;
+        req.pause();
+        if (!res.headersSent) res.set("Connection", "close").status(413).end();
+        else res.destroy();
+      });
+    }
+    next();
+  },
   createRequestHandler({
     build: () => import(buildUrl),
     mode: process.env.NODE_ENV,

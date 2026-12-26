@@ -100,10 +100,10 @@ test("an order number that isn't the customer's is refused", () => {
   );
 });
 
-test("a product from a different order is refused, and says which order has it", () => {
+test("a product from a different order is refused, without suggesting a replacement", () => {
   assert.throws(
     () => resolveReturning([{ order: "#1001", product: "Blue Mug" }], ORDERS),
-    /"Blue Mug" isn't on order #1001\. It's on Blue Mug on order #1002/,
+    /Never substitute another order/,
   );
   assert.throws(
     () => resolveReturning([{ product: "Nothing Like This" }], ORDERS),
@@ -131,4 +131,10 @@ test("purchase follow-up confirms one unnamed item and shows choices for multipl
   assert.equal(purchaseFollowUp([skis], "Ski Wax").selectionRequired, false);
   assert.equal(purchaseFollowUp([], "Keyboard").selectionRequired, false);
   assert.match(purchaseFollowUp([], "Keyboard").nextStep, /Do not quote or submit/);
+});
+
+test("selection uses whole words and never quotes a typo or a fragment",()=>{
+  const orders=[order("9","GP-1001",[["1","Ski Wax"],["2","LED String Lights"],["3","Café Mug"],["4","Ceramic Teapot"]])];
+  for(const product of ["x","tea","ring","ligths"])assert.throws(()=>resolveReturning([{product}],orders));
+  for(const product of ["my ski wax","wax   ski","mugs, cafe","string light"])assert.equal(resolveReturning([{product,order:"GP-1001"}],orders).length,1);
 });

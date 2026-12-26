@@ -53,12 +53,12 @@ test("without an HTTPS origin the servers start with no icon instead of failing"
 test("both MCP servers advertise the icon to connecting assistants", async (t) => {
   process.env.SHOPIFY_API_KEY ||= "test-key";
   process.env.SHOPIFY_API_SECRET ||= "test-secret";
+  const { createCustomerReturnsMcpServer } = await import("./mcp.server");
+  const { createIntakeMcpServer } = await import("./intake-mcp.server");
+
   restoreAppUrlAfter(t);
   setAppUrl("https://gooper.io");
   const expected = gooperMcpIcons();
-
-  const { createCustomerReturnsMcpServer } = await import("./mcp.server");
-  const { createIntakeMcpServer } = await import("./intake-mcp.server");
 
   assert.deepEqual(
     await advertisedIcons(

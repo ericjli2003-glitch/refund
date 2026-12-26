@@ -1,10 +1,21 @@
+import { merchantLabel } from "./merchant-label.server";
+import type { AgentReturn } from "@prisma/client";
+import { assertOriginalPayment } from "./original-payment-eligibility.server";
+import {
+  assertNoUnresolvedReturn,
+  withReturnOrderLock,
+} from "./return-order-guard.server";
 import { randomUUID } from "node:crypto";
 import * as z from "zod/v4";
 import prisma from "../db.server";
-import { fundedConflict, reservedFundedUnits } from "./funded-entitlements.server";
+import {
+  fundedConflict,
+  reservedFundedUnits,
+} from "./funded-entitlements.server";
 import { describeRefundProgress } from "../refund-status";
 import {
   calculateReturn,
+  assertConfirmedAmount,
   executeAutomaticReturn,
   getReturnableOrders,
   refundTimingOf,
@@ -31,11 +42,15 @@ const MAX_ORDERS = 5;
 const MAX_BASKET_ITEMS = 50;
 const QUOTE_LIFETIME_MS = 600_000;
 
+const wixId = /^[A-Za-z0-9_-]{1,128}$/;
+const shopifyLineId = /^gid:\/\/shopify\/LineItem\/\d+$/;
+const shopifyOrderId = /^gid:\/\/shopify\/Order\/\d+$/;
+
 export const returnItemsSchema = z
   .array(
-    z.object({
-      lineItemId: z.string().regex(/^gid:\/\/shopify\/LineItem\/\d+$/),
-      quantity: z.number().int().positive(),
+    z.strictObject({
+      lineItemId: z.string().regex(shopifyLineId).or(z.string().regex(wixId)),
+      quantity: z.number().int().positive().max(1000),
     }),
   )
   .min(1)
@@ -46,9 +61,12 @@ export const returnItemsSchema = z
     "Each item must appear only once.",
   );
 
-const orderIdSchema = z.string().regex(/^gid:\/\/shopify\/Order\/\d+$/);
+const orderIdSchema = z
+  .string()
+  .regex(shopifyOrderId)
+  .or(z.string().regex(wixId));
 const moneySchema = z.object({ amount: z.string(), currencyCode: z.string() });
-const orderSelectionSchema = z.object({
+const orderSelectionSchema = z.strictObject({
   orderId: orderIdSchema,
   items: returnItemsSchema,
 });
@@ -56,17 +74,24 @@ const signedOrderSchema = orderSelectionSchema.extend({
   expectedRefund: moneySchema,
 });
 
-export const quoteInputSchema = z.object({
-  // One order, as callers sent before baskets existed.
-  orderId: orderIdSchema.optional(),
-  items: returnItemsSchema.optional(),
-  // Or items from several of this store's orders.
-  orders: z.array(orderSelectionSchema).min(1).max(MAX_ORDERS).optional(),
-  // Or the words the customer used, resolved against their own orders.
-  returning: returningSchema.optional(),
-});
+export const quoteInputSchema = z
+  .strictObject({
+    orderId: orderIdSchema.optional(),
+    items: returnItemsSchema.optional(),
+    orders: z.array(orderSelectionSchema).min(1).max(MAX_ORDERS).optional(),
+    returning: returningSchema.optional(),
+    checkOnly: z.boolean().optional(),
+  })
+  .refine((input) => {
+    const single = Boolean(input.orderId && input.items);
+    return (
+      Boolean(input.orderId) === Boolean(input.items) &&
+      [single, input.orders, input.returning].filter(Boolean).length === 1
+    );
+  }, "Choose what to return using exactly one of returning, orders, or orderId together with items.");
 
-export const confirmInputSchema = z.object({
+export const confirmInputSchema = z.strictObject({
+  quoteId: z.string().uuid().optional(),
   quoteToken: z.string().min(1).max(32_000),
   customerConfirmed: z.literal(true),
   customerNote: z.string().max(300).optional(),
@@ -74,28 +99,51 @@ export const confirmInputSchema = z.object({
 
 export type OrderSelection = z.infer<typeof orderSelectionSchema>;
 
-// `available` is the customer's own returnable orders, which is what a product
-// title or order number is resolved against; IDs need no lookup, so a caller
-// that passes them can leave it out.
+function checkPlatformIds(orders: OrderSelection[], shop: string) {
+  const orderPattern = isWixStore(shop) ? wixId : shopifyOrderId;
+  const linePattern = isWixStore(shop) ? wixId : shopifyLineId;
+  if (
+    orders.some(
+      (order) =>
+        !orderPattern.test(order.orderId) ||
+        order.items.some((item) => !linePattern.test(item.lineItemId)),
+    )
+  )
+    throw new Error(
+      "Use the order and item IDs from this store's purchase list.",
+    );
+}
+
+function parseQuoteInput(input: unknown) {
+  const parsed = quoteInputSchema.safeParse(input);
+  if (!parsed.success)
+    throw new Error(
+      parsed.error.issues.find((issue) => issue.code === "custom")?.message ??
+        "Check the order IDs, product names and quantities. Use only the fields listed for this tool.",
+    );
+  return parsed.data;
+}
+
 export function basketFromInput(
   input: unknown,
   available: ReturnableOrder[] = [],
+  shop = "",
 ): OrderSelection[] {
-  const raw = quoteInputSchema.parse(input);
+  const raw = parseQuoteInput(input);
   const orders =
     raw.orders ??
-    (raw.orderId && raw.items
-      ? [{ orderId: raw.orderId, items: raw.items }]
-      : raw.returning
-        ? resolveReturning(raw.returning, available)
-        : null);
-  if (!orders)
-    throw new Error(
-      "Choose what to return: pass returning with each order number and product name, or the orders and items by ID.",
-    );
+    (raw.returning
+      ? resolveReturning(raw.returning, available)
+      : [{ orderId: raw.orderId!, items: raw.items! }]);
+  checkPlatformIds(orders, shop);
+  if (orders.length > MAX_ORDERS)
+    throw new Error(`A return can hold at most ${MAX_ORDERS} orders.`);
   if (new Set(orders.map((order) => order.orderId)).size !== orders.length)
     throw new Error("Each order can appear only once in a return.");
-  if (orders.reduce((count, order) => count + order.items.length, 0) > MAX_BASKET_ITEMS)
+  if (
+    orders.reduce((count, order) => count + order.items.length, 0) >
+    MAX_BASKET_ITEMS
+  )
     throw new Error(`A return can hold at most ${MAX_BASKET_ITEMS} items.`);
   return orders;
 }
@@ -103,7 +151,9 @@ export function basketFromInput(
 const MONEY = /^-?\d+(\.\d{1,6})?$/;
 const micros = (amount: string) => {
   if (!MONEY.test(amount))
-    throw new Error("Shopify returned an invalid amount. Nothing was submitted.");
+    throw new Error(
+      "Shopify returned an invalid amount. Nothing was submitted.",
+    );
   const negative = amount.startsWith("-");
   const [whole, fraction = ""] = amount.replace("-", "").split(".");
   const value = BigInt(whole + fraction.padEnd(6, "0"));
@@ -121,14 +171,19 @@ const formatMicros = (value: bigint, places: number) => {
 
 // Totals only add up within one currency; orders paid in different currencies
 // are returned separately rather than summed into a meaningless figure.
-export function addMoney(values: Array<{ amount: string; currencyCode: string }>) {
+export function addMoney(
+  values: Array<{ amount: string; currencyCode: string }>,
+) {
   const [first] = values;
   if (!first) throw new Error("There is nothing to add up.");
   if (values.some((value) => value.currencyCode !== first.currencyCode))
     throw new Error(
       "Those orders were paid in different currencies, so they need separate returns.",
     );
-  const places = Math.max(2, ...values.map((value) => decimalPlaces(value.amount)));
+  const places = Math.max(
+    2,
+    ...values.map((value) => decimalPlaces(value.amount)),
+  );
   return {
     amount: formatMicros(
       values.reduce((total, value) => total + micros(value.amount), 0n),
@@ -144,24 +199,23 @@ const signedQuoteSchema = z.object({
   shop: z.string(),
   subject: z.string(),
   expiresAt: z.number(),
+  issuedAt: z.number().optional(),
   expectedRefund: moneySchema,
   // Fail closed: a quote missing this field (an older or malformed token)
   // must not parse as submittable.
   submissionAvailable: z.boolean().optional().default(false),
   // Quotes signed before refund timing existed were all immediate.
-  refundTiming: z.enum(["IMMEDIATE", "ON_RECEIPT"]).optional().default("IMMEDIATE"),
+  refundTiming: z
+    .enum(["IMMEDIATE", "ON_RECEIPT"])
+    .optional()
+    .default("IMMEDIATE"),
   // Tokens signed before baskets existed carry one order at the top level.
   orderId: orderIdSchema.optional(),
   items: returnItemsSchema.optional(),
   orders: z.array(signedOrderSchema).min(1).max(MAX_ORDERS).optional(),
 });
 
-export function readBoundQuote(
-  token: string,
-  shop: string,
-  subject: string,
-  now = Date.now(),
-) {
+function authenticatedQuote(token: string, shop: string, subject: string) {
   const quote = signedQuoteSchema.parse(verifyQuoteSignature(token));
   const orders =
     quote.orders ??
@@ -178,21 +232,41 @@ export function readBoundQuote(
     throw new Error("This quote has no items. Request a new quote.");
   if (quote.shop !== shop || quote.subject !== subject)
     throw new Error("This quote belongs to a different customer or store.");
-  if (quote.expiresAt <= now)
-    throw new Error(
-      "This quote expired. Request a new quote before confirming.",
-    );
+  checkPlatformIds(orders, shop);
   return { ...quote, orders };
+}
+
+function assertUnexpired(expiresAt: number, now = Date.now()) {
+  if (expiresAt <= now)
+    throw new Error(
+      "This quote expired. Check return status before requesting a new quote.",
+    );
+}
+
+export function readBoundQuote(
+  token: string,
+  shop: string,
+  subject: string,
+  now = Date.now(),
+) {
+  const quote = authenticatedQuote(token, shop, subject);
+  assertUnexpired(quote.expiresAt, now);
+  return quote;
 }
 
 // Fee subtotals are shown only; they are already deducted from the refund, so
 // their sign never feeds an amount calculation.
 const displayedFee = (money?: { amount: string; currencyCode: string }) =>
   money && MONEY.test(money.amount) && Number(money.amount) !== 0
-    ? { amount: money.amount.replace(/^-/, ""), currencyCode: money.currencyCode }
+    ? {
+        amount: money.amount.replace(/^-/, ""),
+        currencyCode: money.currencyCode,
+      }
     : null;
 
-const totalFee = (fees: Array<{ amount: string; currencyCode: string } | null>) => {
+const totalFee = (
+  fees: Array<{ amount: string; currencyCode: string } | null>,
+) => {
   const present = fees.filter(
     (fee): fee is { amount: string; currencyCode: string } => fee !== null,
   );
@@ -203,15 +277,27 @@ export async function createReturnQuote(
   shop: string,
   customerToken: CustomerAccess,
   input: unknown,
+  checkPayment = assertOriginalPayment,
 ) {
+  const parsed = parseQuoteInput(input);
+  const issuedAt = Date.now();
   const { customerId, orders } = await getReturnableOrders(shop, customerToken);
   // Resolved against the customer's own orders, so a product name can only
   // ever mean something they actually bought.
-  const selections = basketFromInput(input, orders);
   const policy = await prisma.storePolicy.findUnique({ where: { shop } });
+  const eligible = !policy?.automaticRefundsEnabled
+    ? orders
+    : orders.filter(
+        (order) =>
+          (issuedAt - Date.parse(order.processedAt)) / 86_400_000 <=
+          policy.returnWindowDays,
+      );
+  const selections = basketFromInput(parsed, eligible, shop);
   // Installing Gooper.io enables estimates. Automatic payment authorization is
   // separate and is still rechecked by the submission service.
-  const submissionAvailable = Boolean(policy?.automaticRefundsEnabled);
+  const submissionAvailable = Boolean(
+    policy?.automaticRefundsEnabled && !parsed.checkOnly,
+  );
   const refundTiming = refundTimingOf(policy?.refundTiming);
   const priced = [];
   for (const selection of selections) {
@@ -223,10 +309,20 @@ export async function createReturnQuote(
     const age = (Date.now() - Date.parse(order.processedAt)) / 86_400_000;
     if (!Number.isFinite(age))
       throw new Error("Shopify did not provide a valid purchase date.");
-    if (submissionAvailable && policy && age > policy.returnWindowDays)
+    if (policy?.automaticRefundsEnabled && age > policy.returnWindowDays)
       throw new Error(
-        `Order ${order.name} is outside the store's ${policy.returnWindowDays}-day automatic return window.`,
+        `Order ${merchantLabel(order.name)} is outside the store's ${policy.returnWindowDays}-day automatic return window.`,
       );
+    await withReturnOrderLock(shop, order.id, (tx) =>
+      assertNoUnresolvedReturn(
+        shop,
+        order.id,
+        selection.items,
+        undefined,
+        new Date(issuedAt),
+        tx,
+      ),
+    );
     const available = order.returnInformation.returnableLineItems.nodes;
     for (const item of selection.items) {
       if (
@@ -235,7 +331,7 @@ export async function createReturnQuote(
           ?.quantity ?? 0)
       )
         throw new Error(
-          `An item or quantity chosen from order ${order.name} is not currently returnable.`,
+          `An item or quantity chosen from order ${merchantLabel(order.name)} is not currently returnable.`,
         );
     }
     // Items Gooper already paid this customer for can't be refunded again.
@@ -243,11 +339,13 @@ export async function createReturnQuote(
       fundedConflict({
         items: selection.items,
         funded: await reservedFundedUnits(shop, order.id),
-        returnable: new Map(available.map((entry) => [entry.lineItem.id, entry.quantity])),
+        returnable: new Map(
+          available.map((entry) => [entry.lineItem.id, entry.quantity]),
+        ),
       })
     )
       throw new Error(
-        `Some of the items chosen from order ${order.name} were already refunded to you through Gooper, so they can't be refunded again.`,
+        `Some of the items chosen from order ${merchantLabel(order.name)} were already refunded to you through Gooper, so they can't be refunded again.`,
       );
     const calculation = await calculateReturn(
       shop,
@@ -255,6 +353,14 @@ export async function createReturnQuote(
       order,
       selection.items,
     );
+    if (submissionAvailable)
+      await checkPayment(
+        shop,
+        order.id,
+        refundFromReturnTotal(
+          calculation.financialSummary.returnTotalSet.presentmentMoney,
+        ),
+      );
     // A signed-in quote shows the fees and final-sale rules Shopify itself
     // applies; pause verified links if Gooper.io's saved rules would miss them.
     if (typeof customerToken === "string" && policy)
@@ -271,7 +377,8 @@ export async function createReturnQuote(
       ),
       returnFees: {
         restocking: displayedFee(
-          calculation.financialSummary.restockingFeeSubtotalSet?.presentmentMoney,
+          calculation.financialSummary.restockingFeeSubtotalSet
+            ?.presentmentMoney,
         ),
         returnShipping: displayedFee(
           calculation.financialSummary.returnShippingFeeSubtotalSet
@@ -283,11 +390,19 @@ export async function createReturnQuote(
 
   const expectedRefund = addMoney(priced.map((entry) => entry.expectedRefund));
   const policyAmount = addMoney(priced.map((entry) => entry.policyAmount));
-  if (submissionAvailable && policy && policyAmount.currencyCode !== policy.currencyCode)
+  if (
+    submissionAvailable &&
+    policy &&
+    policyAmount.currencyCode !== policy.currencyCode
+  )
     throw new Error(
       `This store's automatic-refund policy is configured for ${policy.currencyCode}, but its Shopify currency is ${policyAmount.currencyCode}. Nothing was submitted.`,
     );
-  if (submissionAvailable && policy && moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)) {
+  if (
+    submissionAvailable &&
+    policy &&
+    moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)
+  ) {
     throw new Error(
       `This amount is outside the store's automatic-refund limit: ${policyAmount.amount} ${policyAmount.currencyCode}, compared with the ${policy.maxAutoRefundAmount} ${policy.currencyCode} maximum. Nothing was submitted.`,
     );
@@ -300,6 +415,7 @@ export async function createReturnQuote(
     version: 1 as const,
     id: quoteId,
     shop,
+    issuedAt,
     orders: priced.map((entry) => ({
       orderId: entry.order.id,
       items: entry.items,
@@ -314,12 +430,14 @@ export async function createReturnQuote(
   const instructions = returnInstructionsSentence(policy?.returnInstructions);
   const orderViews = priced.map((entry) => ({
     orderId: entry.order.id,
-    orderName: entry.order.name,
+    orderName: merchantLabel(entry.order.name),
     items: entry.items.map((item) => ({
       ...item,
-      title: entry.available.find(
-        (candidate) => candidate.lineItem.id === item.lineItemId,
-      )!.lineItem.presentmentTitle,
+      title: merchantLabel(
+        entry.available.find(
+          (candidate) => candidate.lineItem.id === item.lineItemId,
+        )!.lineItem.presentmentTitle,
+      ),
     })),
     expectedRefund: entry.expectedRefund,
     returnFees: entry.returnFees,
@@ -345,12 +463,15 @@ export async function createReturnQuote(
     nextStep: submissionAvailable
       ? "Show the exact items, quantities, any return fees, refund amount and refund timing to the customer. Submit only after their explicit confirmation."
       : "This is a quote only. Contact the merchant to approve and complete the return. No return request has been sent and this estimate does not establish approval under the merchant's policy.",
-    paymentMethod:
-      refundTiming === "ON_RECEIPT"
+    paymentMethod: !submissionAvailable
+      ? "Estimate only. No refund has been issued."
+      : refundTiming === "ON_RECEIPT"
         ? "Original payment method, refunded after the store receives the returned items. Bank posting time is not guaranteed to be immediate."
         : "Original payment method, refunded as soon as the return is confirmed, before the items are shipped back. Bank posting time is not guaranteed to be immediate.",
     returnFees: {
-      restocking: totalFee(orderViews.map((view) => view.returnFees.restocking)),
+      restocking: totalFee(
+        orderViews.map((view) => view.returnFees.restocking),
+      ),
       returnShipping: totalFee(
         orderViews.map((view) => view.returnFees.returnShipping),
       ),
@@ -370,7 +491,17 @@ export async function createReturnQuote(
 export function chatQuoteNextStep(
   quote: { submissionAvailable: boolean },
   canSubmit = true,
+  checkOnly = false,
 ) {
+  if (checkOnly)
+    return {
+      returnSubmitted: false,
+      refundSubmitted: false,
+      submissionAvailable: false,
+      needsConfirmation: false,
+      nextStep:
+        "Show the estimate, fees and timing. No refund has been sent. Stop without asking for confirmation.",
+    };
   return {
     returnSubmitted: false,
     refundSubmitted: false,
@@ -378,7 +509,7 @@ export function chatQuoteNextStep(
     needsConfirmation: quote.submissionAvailable && canSubmit,
     nextStep: quote.submissionAvailable
       ? canSubmit
-        ? "State that this is a quote and no refund has been sent. Explain it conversationally, never as JSON or a code block. For one item, say something like: \"Your estimated refund for [item] from [store] is [amount and currency]. No refund has been sent. Want me to go ahead?\" State any fees and whether the refund would be issued on submission or after the store receives the item. Do not promise an arrival date unless provided. For several items, use a short list grouped by order, then the total and one question. If they only asked to check or said not to submit, stop without asking for confirmation. After a clear yes to an eligible return, briefly say you're submitting the return and call confirm_return. Ask nothing else."
+        ? 'State that this is a quote and no refund has been sent. Explain it conversationally, never as JSON or a code block. For one item, say something like: "Your estimated refund for [item] from [store] is [amount and currency]. No refund has been sent. Want me to go ahead?" State any fees and whether the refund would be issued on submission or after the store receives the item. Do not promise an arrival date unless provided. For several items, use a short list grouped by order, then the total and one question. If they only asked to check or said not to submit, stop without asking for confirmation. After a clear yes to an eligible return, briefly say you\'re submitting the return and call confirm_return. Ask nothing else.'
         : "Show the expected refund, currency, items and any fees as a quote only. No return was submitted and no refund has been sent. The shopper must use the store's returns page or contact the store to continue. Do not ask to confirm or offer to submit in chat."
       : "This is a quote only: no return was submitted and no refund has been sent. Nothing was queued for review. The customer can contact the store directly. Share the store's return instructions or policy when provided and stop. Do not call confirm_return.",
   };
@@ -397,100 +528,72 @@ type SubmittedOrder = {
   message: string;
 };
 
-export async function submitReturnQuote(
-  shop: string,
-  customerToken: CustomerAccess,
-  input: unknown,
-  execute = executeAutomaticReturn,
-) {
-  const { quoteToken, customerNote } = confirmInputSchema.parse(input);
-  const { customerId, orders } = await getReturnableOrders(shop, customerToken);
-  const quote = readBoundQuote(
-    quoteToken,
-    shop,
-    customerIdentityHash(customerId),
-  );
-  if (!quote.submissionAvailable)
-    throw new Error("This estimate cannot submit a return or refund. Contact the merchant for approval.");
-  const basket = quote.orders.length > 1;
-  const submitted: SubmittedOrder[] = [];
-  const failures: unknown[] = [];
-  for (const selection of quote.orders) {
-    const orderName =
-      orders.find((order) => order.id === selection.orderId)?.name ?? null;
-    try {
-      // Each order keeps its own idempotency key, so a retry after a partial
-      // failure never refunds an order that already succeeded.
-      const result = await execute({
-        shop,
-        customerToken,
-        orderId: selection.orderId,
-        items: selection.items,
-        expectedRefund: selection.expectedRefund,
-        idempotencyKey: basket
-          ? `${quote.id}:${selection.orderId.split("/").pop()}`
-          : quote.id,
-        customerNote,
-        refundTiming: quote.refundTiming,
-      });
-      submitted.push({
-        orderId: result.orderId,
-        orderName: result.orderName ?? orderName,
-        status: result.status,
-        returnId: result.returnId,
-        refundId: result.refundId,
-        amount: result.amount,
-        currencyCode: result.currencyCode,
-        refundStatus: result.refundStatus,
-        ...describeRefundProgress(result),
-      });
-    } catch (error) {
-      // A single order answers exactly as it always has: the caller sees the
-      // failure itself, never a success-shaped reply with the problem buried
-      // inside. Only a basket reports per-order outcomes.
-      if (!basket) throw error;
-      failures.push(error);
-      submitted.push({
-        orderId: selection.orderId,
-        orderName,
-        status: "NOT_SUBMITTED",
-        returnId: null,
-        refundId: null,
-        amount: null,
-        currencyCode: null,
-        refundStatus: null,
-        title: "Not submitted",
-        message:
-          error instanceof Error
-            ? error.message
-            : "This order's return could not be submitted.",
-      });
-    }
-  }
+type Owner = { shop: string; customerSubjectHash: string };
 
-  // A basket where nothing went through is a failure, not a partial success.
-  if (failures.length === submitted.length) throw failures[0];
+function savedOrder(record: AgentReturn): SubmittedOrder {
+  const {
+    orderId,
+    orderName,
+    status,
+    returnId,
+    refundId,
+    amount,
+    currencyCode,
+    refundStatus,
+  } = record;
+  return {
+    orderId,
+    orderName: orderName ? merchantLabel(orderName) : null,
+    status,
+    returnId,
+    refundId,
+    amount,
+    currencyCode,
+    refundStatus,
+    ...describeRefundProgress(record),
+  };
+}
+
+function summarize(
+  quoteId: string,
+  submitted: SubmittedOrder[],
+  incomplete = false,
+) {
   const [first] = submitted;
+  const basket = submitted.length > 1 || incomplete;
   const statuses = new Set(submitted.map((order) => order.status));
-  const status = statuses.size === 1 ? first.status : "PARTIAL";
+  const status = statuses.size === 1 && !incomplete ? first.status : "PARTIAL";
   const refunded = submitted.filter(
-    (order): order is SubmittedOrder & { amount: string; currencyCode: string } =>
-      Boolean(order.amount && order.currencyCode),
+    (
+      order,
+    ): order is SubmittedOrder & { amount: string; currencyCode: string } =>
+      Boolean(
+        order.refundId &&
+        order.amount &&
+        order.currencyCode &&
+        ["REFUND_SUBMITTED", "REFUND_RECORDED"].includes(order.status) &&
+        !["FAILED", "MISMATCH"].includes(order.refundStatus ?? ""),
+      ),
   );
   const total = refunded.length ? addMoney(refunded) : null;
   const summary =
     status === "PARTIAL"
       ? {
-          title: "Some orders still need attention",
-          message: `${refunded.length} of ${submitted.length} orders went through. Check each order below; do not submit those again.`,
+          title: "Check each order",
+          message:
+            "The orders have different outcomes. Review the recorded results below. Check with the store about any missing orders before trying again. Do not repeat a submitted return.",
         }
       : { title: first.title, message: first.message };
   return {
+    quoteId,
     status,
     orders: submitted,
-    // Single-order callers keep the fields they already read.
     orderId: first.orderId,
-    orderName: submitted.map((order) => order.orderName).filter(Boolean).join(", ") || null,
+    orderName:
+      submitted
+        .map((order) => order.orderName)
+        .filter(Boolean)
+        .join(", ") || null,
     returnId: basket ? null : first.returnId,
     refundId: basket ? null : first.refundId,
     amount: total?.amount ?? null,
@@ -499,4 +602,184 @@ export async function submitReturnQuote(
     paymentMethod: "Original payment method",
     ...summary,
   };
+}
+
+// Records outlive drafts. Only the authenticated owner may replay them. A
+// partial basket never authorizes a second attempt on a missing order.
+export async function replaySavedQuote(
+  context: Owner,
+  quoteId: string,
+  expectedOrders?: number,
+) {
+  if (!z.string().uuid().safeParse(quoteId).success) return null;
+  const records = await prisma.agentReturn.findMany({
+    where: {
+      shop: context.shop,
+      customerSubjectHash: context.customerSubjectHash,
+      OR: [
+        { idempotencyKey: quoteId },
+        { idempotencyKey: { startsWith: `${quoteId}:` } },
+      ],
+    },
+    orderBy: { createdAt: "asc" },
+  });
+  if (!records.some((row) => row.status !== "NOT_SUBMITTED")) return null;
+  const basket = records.some((row) => row.idempotencyKey !== quoteId);
+  if (basket && expectedOrders === undefined) {
+    const draft = await prisma.returnDraft.findFirst({
+      where: {
+        shop: context.shop,
+        customerSubjectHash: context.customerSubjectHash,
+        quoteId,
+      },
+      select: { quoteSnapshot: true },
+    });
+    const snapshot = draft?.quoteSnapshot;
+    if (
+      snapshot &&
+      typeof snapshot === "object" &&
+      !Array.isArray(snapshot) &&
+      Array.isArray(snapshot.orders)
+    )
+      expectedOrders = snapshot.orders.length;
+  }
+  // Without the original basket, only individual results can be confirmed.
+  return summarize(
+    quoteId,
+    records.map(savedOrder),
+    basket &&
+      (expectedOrders === undefined || records.length !== expectedOrders),
+  );
+}
+
+export async function submitReturnQuote(
+  shop: string,
+  customerToken: CustomerAccess,
+  input: unknown,
+  execute = executeAutomaticReturn,
+  reauthorize?: () => Promise<void>,
+) {
+  const { quoteId, quoteToken, customerNote } = confirmInputSchema.parse(input);
+  const { customerId, orders } = await getReturnableOrders(shop, customerToken);
+  const customerSubjectHash = customerIdentityHash(customerId);
+  const quote = authenticatedQuote(quoteToken, shop, customerSubjectHash);
+  if (quoteId && quoteId !== quote.id)
+    throw new Error(
+      "The quote ID and token disagree. Check the saved quote before confirming.",
+    );
+  if (!quote.submissionAvailable)
+    throw new Error(
+      "This estimate cannot submit a return or refund. Contact the merchant for approval.",
+    );
+  const replay = await replaySavedQuote(
+    { shop, customerSubjectHash },
+    quote.id,
+    quote.orders.length,
+  );
+  if (replay) return replay;
+  assertUnexpired(quote.expiresAt);
+  const basket = quote.orders.length > 1;
+  if (basket) {
+    const policy = await prisma.storePolicy.findUnique({ where: { shop } });
+    if (
+      !policy?.automaticRefundsEnabled ||
+      refundTimingOf(policy.refundTiming) !== quote.refundTiming
+    )
+      throw new Error(
+        "The store's refund policy changed. Nothing was submitted. Check the current policy.",
+      );
+    // A per-order check alone would allow a basket over a newly lowered
+    // limit. Reprice in shop currency before the first write, including FX.
+    const amounts = [];
+    for (const selection of quote.orders) {
+      const order = orders.find((order) => order.id === selection.orderId);
+      if (!order)
+        throw new Error(
+          "This order is no longer available. Check return status.",
+        );
+      const calculation = await calculateReturn(
+        shop,
+        customerToken,
+        order,
+        selection.items,
+      );
+      const total = calculation.financialSummary.returnTotalSet;
+      assertConfirmedAmount(
+        refundFromReturnTotal(total.presentmentMoney),
+        selection.expectedRefund,
+      );
+      amounts.push(refundFromReturnTotal(total.shopMoney));
+    }
+    const current = addMoney(amounts);
+    if (
+      current.currencyCode !== policy.currencyCode ||
+      moneyIsAbove(current.amount, policy.maxAutoRefundAmount)
+    )
+      throw new Error(
+        "This basket exceeds the store's current automatic refund limit per request. Nothing was submitted.",
+      );
+  }
+  const submitted: SubmittedOrder[] = [];
+  const failures: unknown[] = [];
+  for (const selection of quote.orders) {
+    const orderName =
+      orders.find((order) => order.id === selection.orderId)?.name ?? null;
+    const idempotencyKey = basket
+      ? `${quote.id}:${selection.orderId.split("/").pop()}`
+      : quote.id;
+    try {
+      if (basket && reauthorize) await reauthorize();
+      const result = await execute({
+        shop,
+        customerToken,
+        orderId: selection.orderId,
+        items: selection.items,
+        expectedRefund: selection.expectedRefund,
+        idempotencyKey,
+        customerNote,
+        refundTiming: quote.refundTiming,
+        quotedAt: new Date(
+          quote.issuedAt ?? quote.expiresAt - QUOTE_LIFETIME_MS,
+        ),
+      });
+      submitted.push(
+        savedOrder({ ...result, orderName: result.orderName ?? orderName }),
+      );
+    } catch (error) {
+      // A lost response is not a refusal. Look for the durable attempt before
+      // saying anything about whether the order went through.
+      const record = await prisma.agentReturn.findUnique({
+        where: { shop_idempotencyKey: { shop, idempotencyKey } },
+      });
+      if (
+        record &&
+        record.customerSubjectHash === customerSubjectHash &&
+        record.orderId === selection.orderId &&
+        record.status !== "NOT_SUBMITTED"
+      ) {
+        if (!basket && record.status === "NEEDS_ATTENTION")
+          throw new Error(describeRefundProgress(record).message);
+        submitted.push(savedOrder(record));
+        continue;
+      }
+      if (!basket) throw error;
+      failures.push(error);
+      submitted.push({
+        orderId: selection.orderId,
+        orderName: orderName ? merchantLabel(orderName) : null,
+        status: "NOT_SUBMITTED",
+        returnId: null,
+        refundId: null,
+        amount: null,
+        currencyCode: null,
+        refundStatus: null,
+        title: "Not submitted",
+        message: record
+          ? "This order was declined. Check with the store before starting another return."
+          : "This order's return could not be submitted. Check its status before retrying.",
+      });
+    }
+  }
+  if (failures.length === submitted.length) throw failures[0];
+  return summarize(quote.id, submitted);
 }

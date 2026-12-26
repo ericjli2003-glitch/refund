@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   InboundWebhookRejected,
-  buildForwardPayload,
+  buildForwardPayload,skipForward,
   parseInboundEmailEvent,
   signInboundWebhookBody,
   verifyInboundWebhookSignature,
@@ -98,9 +98,9 @@ test("the forward preserves the original sender and the address it arrived at", 
     "eric@personal.example",
     "gooper.io",
   );
-  assert.equal(payload.from, "Gooper.io <support@gooper.io>");
+  assert.equal(payload.from, "Gooper.io Mail Forwarder <forwarder@gooper.io>");
   assert.deepEqual(payload.to, ["eric@personal.example"]);
-  assert.equal(payload.subject, "[Gooper.io] Where is my refund");
+  assert.equal(payload.subject, "[Gooper.io forwarded] Where is my refund");
   assert.deepEqual(payload.reply_to, ["customer@example.com"]);
   assert.match(payload.text, /Forwarded from support@gooper\.io/);
   assert.match(payload.text, /Original sender: customer@example\.com/);
@@ -136,4 +136,14 @@ test("reply_to is omitted when the original from address is not a real address",
     "gooper.io",
   );
   assert.equal("reply_to" in payload, false);
+});
+
+test("external senders cannot select the sender identity or supply forwarded HTML",()=>{
+  const msg={from:"Jane <jane@example.com>",to:["security@gooper.io"],subject:"Subject\r\nBCC: x",html:"<style>p{display:none}</style>",text:null,attachments:[]};
+  const payload=buildForwardPayload(msg,"qa@example.org","gooper.io");
+  assert.deepEqual(payload.reply_to,["jane@example.com"]);
+  assert.equal("html" in payload,false);
+  assert.doesNotMatch(payload.subject,/[\r\n]/);
+  assert.equal(skipForward({...msg,from:"qa@example.org"},"qa@example.org","gooper.io"),true);
+  assert.equal(skipForward({...msg,to:[]},"qa@example.org","gooper.io"),true);
 });

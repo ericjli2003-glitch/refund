@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
+import { merchantLabel } from "./merchant-label.server";
 import { callbackAllowsReturnSubmission } from "./assistant-callback.server";
 import { normalizeShopDomain } from "./customer-account.server";
 import {
@@ -24,6 +25,8 @@ import {
 } from "./verified-customer-returns.server";
 import {
   linkStoreByConnectionEmail,
+  migrateEmailSubject,
+  connectionEmailContext,
   storeLinkEmailContext,
   type OrderEmailLookup,
 } from "./connection-email.server";
@@ -68,10 +71,13 @@ export class StoreLinkRequiredError extends Error {
       | "not_linked"
       | "expired"
       | "email_not_found"
+      | "lookup_unavailable"
       | "store_not_ready",
   ) {
     super(
-      reason === "store_not_ready"
+      reason === "lookup_unavailable"
+        ? "Order lookup is temporarily unavailable. Try again shortly. Nothing was submitted."
+        : reason === "store_not_ready"
         ? `${shop} hasn't set up returns through assistants yet, so this one can't be done in chat. Let the customer know kindly, and suggest the store's own returns page or reaching out to the store. Nothing was submitted.`
         : reason === "email_not_found"
           ? `None of the emails the customer confirmed has an order at ${shop}. Ask warmly, something like "Did you use a different email for that one?", and call link_store with it.`
@@ -339,7 +345,7 @@ export async function connectionStore(
     storeInstallation(shop),
     prisma.storePolicy.findUnique({ where: { shop } }),
   ]);
-  if (!installed) throw new Error(`${shop} no longer uses Gooper.io.`);
+  if (!installed) throw new Error("This store is unavailable through Gooper.io.");
   let link = existing;
   let access = link ? storeLinkAccess(link, policy, installed.scope, now) : null;
   if (!access) {
@@ -353,14 +359,18 @@ export async function connectionStore(
     if (found.status === "linked") {
       link = found.link;
       access = storeLinkAccess(found.link, policy, installed.scope, now);
-    } else if (found.status === "no_match")
+    } else if (found.status === "lookup_unavailable")
+      throw new StoreLinkRequiredError(shop, "lookup_unavailable");
+    else if (found.status === "store_not_ready")
+      throw new StoreLinkRequiredError(shop, "store_not_ready");
+    else if (found.status === "no_match")
       throw new StoreLinkRequiredError(shop, "email_not_found");
   }
   if (!link || !access)
     throw new StoreLinkRequiredError(shop, existing ? "expired" : "not_linked");
   // A link can last years while used; move its customer ID onto the current
   // secret so retiring an old secret never silently breaks it.
-  let reseal: { sealedCustomerId?: string; sealedEmail?: string } = {};
+  let reseal: { sealedCustomerId?: string } = {};
   if (typeof access !== "string" && "customerId" in access && link.sealedCustomerId) {
     const context = storeLinkCustomerContext(connectionId, shop);
     if (!unsealWithRotation(link.sealedCustomerId, context).current)
@@ -368,15 +378,42 @@ export async function connectionStore(
   }
   if (typeof access !== "string" && "email" in access && link.sealedEmail) {
     const context = storeLinkEmailContext(connectionId, shop);
-    if (!unsealWithRotation(link.sealedEmail, context).current)
-      reseal = { sealedEmail: seal(access.email, context) };
+    const email = access.email;
+    const [currentHash] = customerIdentityHashes(emailSubject(email));
+    if (currentHash !== link.customerSubjectHash ||
+        !unsealWithRotation(link.sealedEmail, context).current) {
+      const { id, connectionEmailId, customerSubjectHash: prior } = link;
+      await prisma.$transaction(async (tx) => {
+        if (connectionEmailId) {
+          const updated = await tx.connectionEmail.updateMany({
+            where: { id: connectionEmailId, connectionId },
+            data: {
+              emailHash: currentHash,
+              sealedEmail: seal(email, connectionEmailContext(connectionId)),
+            },
+          });
+          if (!updated.count) throw new StoreLinkRequiredError(shop, "expired");
+        }
+        const changed = await tx.agentStoreLink.updateMany({
+          where: { id, connectionId, shop, customerSubjectHash: prior },
+          data: {
+            customerSubjectHash: currentHash,
+            lastUsedAt: new Date(now),
+            sealedEmail: seal(email, context),
+          },
+        });
+        if (!changed.count) throw new StoreLinkRequiredError(shop, "expired");
+        await migrateEmailSubject(tx, shop, email);
+      });
+      return { shop, customerToken: access, customerSubjectHash: currentHash, draftId: null };
+    }
   }
   if (
     now - link.lastUsedAt.getTime() > LINK_USE_RECORD_INTERVAL_MS ||
     Object.keys(reseal).length > 0
   )
     await prisma.agentStoreLink.updateMany({
-      where: { id: link.id },
+      where: { id: link.id, customerSubjectHash: link.customerSubjectHash },
       data: { lastUsedAt: new Date(now), ...reseal },
     });
   return {
@@ -396,6 +433,7 @@ export async function endConnection(
     | "agentAccessGrant"
     | "agentStoreLink"
     | "agentStoreLinkRequest"
+    | "emailVerification"
     | "connectionEmail"
   >,
   connectionId: string,
@@ -409,6 +447,7 @@ export async function endConnection(
     where: { connectionId, revokedAt: null },
     data: { revokedAt },
   });
+  await db.emailVerification.deleteMany({ where: { connectionId } });
   await db.agentStoreLink.deleteMany({ where: { connectionId } });
   await db.agentStoreLinkRequest.deleteMany({ where: { connectionId } });
   await db.connectionEmail.deleteMany({ where: { connectionId } });
@@ -417,6 +456,17 @@ export async function endConnection(
 // Revoked connections are kept a day so a late replayed token still finds its
 // connection revoked rather than missing.
 const REVOKED_CONNECTION_RETENTION_MS = 86_400_000;
+
+// Old registrations with no dependent connection, grant or pending flow
+// are disposable. Check references in the deletion statement itself.
+export function pruneUnusedClients(now = Date.now(), atCapacity=false) {
+  const cutoff = new Date(now - (atCapacity? 3_600_000 : 30 * 86_400_000));
+  return prisma.$executeRaw`DELETE FROM "AgentOAuthClient" AS client
+    WHERE client."createdAt" < ${cutoff}
+      AND NOT EXISTS (SELECT 1 FROM "AgentConnection" WHERE "clientId" = client.id)
+      AND NOT EXISTS (SELECT 1 FROM "AgentOAuthRequest" WHERE "clientId" = client.id)
+      AND NOT EXISTS (SELECT 1 FROM "AgentAccessGrant" WHERE "clientId" = client.id)`;
+}
 
 // Deletes access that can no longer be used, so nothing is kept longer than
 // needed: ended connections (with their grants, store links and link
@@ -440,10 +490,9 @@ export async function pruneExpiredCustomerAccess(now = Date.now()) {
       where: { expiresAt: { lt: current } },
     }),
     prisma.agentOAuthRequest.deleteMany({ where: { expiresAt: { lt: current } } }),
-    // Kept an hour past expiry so email sending stays rate limited.
-    prisma.emailVerification.deleteMany({
-      where: { expiresAt: { lt: new Date(now - 3_600_000) } },
-    }),
+    prisma.emailVerification.deleteMany({ where: { expiresAt: { lt: current } } }),
+    prisma.emailSendWindow.deleteMany({ where: { expiresAt: { lt: current } } }),
+    prisma.returnDraft.deleteMany({ where: { expiresAt: { lt: current } } }),
     prisma.agentAccessGrant.deleteMany({
       where: {
         expiresAt: { lt: current },
@@ -453,6 +502,7 @@ export async function pruneExpiredCustomerAccess(now = Date.now()) {
     prisma.customerReturnSession.deleteMany({
       where: { expiresAt: { lt: current } },
     }),
+    pruneUnusedClients(now),
   ]);
 }
 
@@ -477,7 +527,7 @@ export async function listConnectionStores(connectionId: string, now = Date.now(
     const scope = installs.get(link.shop);
     return {
       shop: link.shop,
-      name: directory.find((entry) => entry.shop === link.shop)?.name ?? link.shop,
+      name: merchantLabel(directory.find((entry) => entry.shop === link.shop)?.name ?? link.shop),
       active: Boolean(storeLinkAccess(link, policy, scope, now)),
       linkedWith: link.verifiedBy === "EMAIL" ? "email" : "shopify",
       staysLinkedWithoutSignIn: Boolean(

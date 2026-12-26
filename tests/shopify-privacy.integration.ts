@@ -39,12 +39,13 @@ async function deliver(
   topic: string,
   id: string = randomUUID(),
   testKey = "synthetic-signing-key",
-  options: { triggeredAt?: string | null; bodyShop?: string; status?: number } = {},
+  options: { triggeredAt?: string | null; bodyShop?: string; status?: number;orders?:number[] } = {},
 ) {
   const uninstall = topic === "app/uninstalled";
   const path = uninstall ? "/webhooks/app/uninstalled" : "/webhooks/compliance";
   const body = JSON.stringify({
     [uninstall ? "myshopify_domain" : "shop_domain"]: options.bodyShop ?? shop,
+    ...(options.orders?{orders_to_redact:options.orders}:{}),
     ...(topic.startsWith("customers/") ? { customer } : {}),
   });
   const request = new Request("https://refund.test" + path, {
@@ -345,8 +346,15 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
   await t.test(
     "customer redaction spans rotated keys, not the other customer or store",
     async () => {
+      const [otherCheckout]=customerIdentityHashes(emailSubject(`second-${prefix}@example.test`));
+      await prisma.agentReturn.create({data:{shop:a,orderId:"gid://shopify/Order/992",customerSubjectHash:otherCheckout,
+        idempotencyKey:randomUUID(),requestedLineItems:[],status:"NEEDS_ATTENTION"}});
+      await prisma.returnDraft.create({data:{shop:a,customerSubjectHash:otherCheckout,expiresAt}});
+      await deliver(a,"customers/redact",randomUUID(),undefined,{orders:[992]});
       await deliver(a, "customers/redact");
-      await deliver(a, "customers/redact");
+      assert.equal(await prisma.returnDraft.count({where:{shop:a,customerSubjectHash:otherCheckout}}),0);
+      assert.equal(await prisma.emailStoreExclusion.count({where:{shop:a,connectionEmail:{emailHash}}}),2);
+      assert.equal(await prisma.emailStoreExclusion.count({where:{shop:b,connectionEmail:{emailHash}}}),0);
       for (const shop of shops) {
         const expected = shop === a ? 0 : 1;
         assert.equal(await prisma.privacyRequest.count({ where: { shop, status: "PENDING" } }), expected);

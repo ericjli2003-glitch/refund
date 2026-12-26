@@ -19,7 +19,7 @@ import {
 import { readIntakeBody } from "./public-intake-http.server";
 import { action as publicMcpAction } from "../routes/mcp.public";
 import { action as intakeAction } from "../routes/api.return-intake";
-import { loader as startPage } from "../routes/start-return";
+import { loader as startPage, action as startAction } from "../routes/start-return";
 import { startCustomerLogin } from "./customer-session.server";
 
 const shop = "testing-bl7vdfur.myshopify.com";
@@ -294,8 +294,11 @@ test("storefront entry carries order and item through OAuth without creating a r
   const entryUrl = new URL(
     `https://refund.test/start-return?merchant=${shop}&orderName=%231001&itemName=Snowboard`,
   );
-  const entry = await startPage({
-    request: new Request(entryUrl),
+  const page=await startPage({request:new Request(entryUrl),params:{},context:{},url:entryUrl,pattern:"/start-return"});
+  assert.equal(page.data.merchant,shop);
+  assert.equal(page.data.orderName,"#1001");
+  const entry = await startAction({
+    request: new Request(entryUrl,{method:"POST",body:entryUrl.searchParams}),
     params: {},
     context: {},
     url: entryUrl,

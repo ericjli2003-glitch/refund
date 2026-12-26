@@ -21,6 +21,33 @@ function customerIdFromPayload(payload: Record<string, unknown>) {
     : null;
 }
 
+// Only accept exact Shopify order identifiers from the authenticated body.
+// A checkout address can differ from the profile address. A basket may also
+// contain the requested order somewhere other than its first position.
+async function orderSubjects(shop: string, ids: unknown) {
+  if (!Array.isArray(ids)) return [];
+  const orders = ids.flatMap((value) => {
+    if (typeof value !== "string" && !Number.isSafeInteger(value)) return [];
+    const id = /^(?:gid:\/\/shopify\/Order\/)?([1-9]\d*)$/.exec(String(value))?.[1];
+    return id ? [`gid://shopify/Order/${id}`] : [];
+  });
+  if (!orders.length) return [];
+  const rows = await prisma.$queryRaw<Array<{ hash: string }>>`
+    SELECT "customerSubjectHash" AS hash FROM "AgentReturn"
+      WHERE "shop" = ${shop} AND "orderId" = ANY(${orders}::text[])
+    UNION
+    SELECT "customerSubjectHash" AS hash FROM "ReturnDraft"
+      WHERE "shop" = ${shop} AND "customerSubjectHash" IS NOT NULL AND (
+        "orderId" = ANY(${orders}::text[]) OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof("quoteSnapshot"->'orders') = 'array'
+              THEN "quoteSnapshot"->'orders' ELSE '[]'::jsonb END
+          ) item WHERE item->>'orderId' = ANY(${orders}::text[])
+        )
+      )`;
+  return rows.map((row) => row.hash);
+}
+
 export const action = async ({ request }: ActionFunctionArgs) => {
   const { payload, shop, topic, webhookId, triggeredAt } =
     await authenticate.webhook(request);
@@ -56,7 +83,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   } catch {
     // A malformed email matches nothing.
   }
-  const subjectHashes = [...customerIdHashes, ...emailHashes];
+  const orders = topic === "CUSTOMERS_REDACT" ? payload.orders_to_redact : payload.orders_requested;
+  const checkoutHashes = await orderSubjects(shop, orders);
+  const subjectHashes = [...new Set([...customerIdHashes, ...emailHashes, ...checkoutHashes])];
   const customerSubjectHash = { in: subjectHashes };
 
   if (topic === "CUSTOMERS_REDACT") {
@@ -68,6 +97,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Deleting the customer's sessions also removes their assistant grants.
     // Store links outlive sessions, so they are deleted directly.
     await prisma.$transaction([
+      // Lock matching confirmations before deleting links. Automatic linking
+      // takes the same row lock and rechecks the exclusion after order lookup.
+      prisma.$executeRaw`INSERT INTO "EmailStoreExclusion" ("connectionEmailId", "shop")
+        SELECT "id", ${shop} FROM "ConnectionEmail"
+        WHERE "emailHash" = ANY(${subjectHashes}::text[])
+          AND "sourceShop" IS DISTINCT FROM ${shop}
+        ORDER BY "id" FOR UPDATE
+        ON CONFLICT DO NOTHING`,
       prisma.agentStoreLink.deleteMany({ where: { shop, customerSubjectHash } }),
       prisma.emailVerification.deleteMany({
         where: { shop, emailHash: customerSubjectHash },

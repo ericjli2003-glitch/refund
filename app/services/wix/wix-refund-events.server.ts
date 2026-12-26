@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { WIX_REFUND_REFERENCE_PREFIX } from "./wix-returns.server";
+import { WIX_REFUND_REFERENCE_PREFIX, wixRefundReference } from "./wix-returns.server";
 
 // Wix refunds can finish after Refund Payments returns (transactions PENDING,
 // SCHEDULED or STARTED). Wix sends wix.ecom.v1.order_transactions_refund_completed
@@ -117,6 +117,31 @@ export async function recordWixRefundCompleted(
   });
   if (known) return 0;
   const ours = outcome.reason?.includes(WIX_REFUND_REFERENCE_PREFIX);
+  if (ours) {
+    // A timeout can leave the refund without an ID on our side. Match only
+    // a single exact per-order Gooper reference after the attempt stopped.
+    const candidates = await db.agentReturn.findMany({
+      where: {
+        shop, orderId: outcome.orderId, refundId: null, status: "NEEDS_ATTENTION",
+      },
+      select: { id: true, idempotencyKey: true },
+    });
+    const matching = candidates.filter(row => {
+      const reference = wixRefundReference(row.idempotencyKey);
+      return outcome.reason === `Returned with ${reference}` || outcome.reason?.endsWith(`(${reference})`);
+    });
+    if (matching.length === 1) {
+      const repaired = await db.agentReturn.updateMany({
+        where: { id: matching[0].id, shop, orderId: outcome.orderId, refundId: null, status: "NEEDS_ATTENTION" },
+        data: {
+          refundId: outcome.refundId, refundStatus: outcome.refundStatus,
+          status: failed ? "NEEDS_ATTENTION" : "REFUND_RECORDED",
+          failureReason: failed ? WIX_REFUND_FAILED_REASON : null,
+        },
+      });
+      if (repaired.count) return repaired.count;
+    }
+  }
   const waiting =
     ours ||
     (await db.agentReturn.findFirst({

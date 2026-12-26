@@ -7,6 +7,7 @@ import {
   type ActionFunctionArgs,
   type LoaderFunctionArgs,
 } from "react-router";
+import { merchantLabel } from "../services/merchant-label.server";
 import prisma from "../db.server";
 import { assistantName } from "../services/agent-access.server";
 import {
@@ -17,7 +18,6 @@ import {
   completeEmailVerification,
   getEmailVerification,
   maskEmail,
-  numberChoices,
   verificationEmailContext,
 } from "../services/email-verification.server";
 import { ConnectionError } from "../components/ConnectionError";
@@ -39,10 +39,9 @@ export async function loader({ params }: LoaderFunctionArgs) {
   });
   return data(
     {
-      storeName: merchant?.name ?? check.shop,
+      storeName: merchantLabel(merchant?.name ?? check.shop),
       assistant: await assistantName(check.connection.clientId),
       sentTo: maskEmail(unseal(check.sealedEmail, verificationEmailContext(check.id))),
-      choices: numberChoices(check.matchNumber),
       csrf: check.csrfToken,
     },
     { headers: headers() },
@@ -70,13 +69,15 @@ export default function ConfirmEmail() {
       <p>Which number is {info.assistant} showing you?</p>
       <Form method="post">
         <input type="hidden" name="csrf" value={info.csrf} />
-        <div className="button-row choice-row" role="group" aria-label="Number shown in your chat">
-          {info.choices.map((choice) => (
-            <button key={choice} name="choice" value={choice} disabled={busy}>
-              {choice}
-            </button>
-          ))}
-        </div>
+        <label>
+          Enter the two-digit number
+          <input name="choice" inputMode="numeric" autoComplete="off"
+            pattern="[0-9]{2}" maxLength={2} required />
+        </label>
+        <button type="submit" disabled={busy}>Confirm email</button>
+      </Form>
+      <Form method="post">
+        <input type="hidden" name="csrf" value={info.csrf} />
         <div className="button-row">
           <button name="choice" value="deny" disabled={busy}>
             I didn’t ask for this
@@ -84,9 +85,8 @@ export default function ConfirmEmail() {
         </div>
       </Form>
       <p>
-        This lets {info.assistant} find your orders at {info.storeName} and
-        submit returns and refunds after you say yes to the exact items and
-        amount.
+        This lets {info.assistant} use this email to find your orders at any
+        participating store. Only continue if you started this request.
       </p>
     </main>
   );

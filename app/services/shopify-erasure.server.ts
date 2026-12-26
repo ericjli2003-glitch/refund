@@ -43,6 +43,7 @@ export async function eraseShop(shop: string, triggeredAt?: string) {
     await db.merchantDirectory.deleteMany({ where: { shop } });
     await db.agentStoreLinkRequest.deleteMany({ where: { shop } });
     await db.agentStoreLink.deleteMany({ where: { shop } });
+    await db.emailStoreExclusion.deleteMany({ where: { shop } });
     await db.emailVerification.deleteMany({ where: { shop } });
     // Emails confirmed in a chat about this store; setup emails are the
     // customer's own and stay with their connection.

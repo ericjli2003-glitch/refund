@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { escapeHtml, isEmailAddress } from "./email.server";
+import { isEmailAddress } from "./email.server";
 
 // Resend can receive mail at gooper.io but has no forwarding feature of its
 // own: it POSTs an email.received webhook, and this service fetches the full
@@ -127,7 +127,9 @@ export async function fetchReceivedEmail(
   };
   return {
     from: body.from,
-    to: body.to,
+    to: Array.isArray(body.to)
+      ? body.to.filter((value) => typeof value === "string")
+      : [],
     subject: body.subject,
     html: body.html ?? null,
     text: body.text ?? null,
@@ -135,46 +137,69 @@ export async function fetchReceivedEmail(
   };
 }
 
-// Builds the forwarded copy. Resend can only send from an address on a
-// domain it has verified, so the visible From stays on that domain; the
-// original sender goes in Reply-To (when it looks like a real address) and
-// is quoted in the body so it is never lost.
+const singleLine = (value: string) =>
+  (value || "")
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .trim()
+    .slice(0, 250);
+
+function mailbox(value: string) {
+  if (!value || /[\p{Cc}\p{Cf}]/u.test(value)) return null;
+  const address = value.trim().match(/^(?:[^<>@]*<([^<>]+)>|([^<>]+))$/);
+  const email = address?.[1] ?? address?.[2];
+  return email &&
+    isEmailAddress(email) &&
+    /^[a-z0-9._%+'-]+@[a-z0-9.-]+$/i.test(email)
+    ? email
+    : null;
+}
+
+export function skipForward(
+  email: ReceivedEmail,
+  forwardTo: string,
+  domain: string,
+) {
+  const sender = mailbox(email.from)?.toLowerCase();
+  return (
+    !email.to?.length ||
+    forwardTo.toLowerCase().endsWith("@" + domain) ||
+    sender === forwardTo.toLowerCase() ||
+    sender === "forwarder@" + domain ||
+    email.to.some(
+      (to) => mailbox(to)?.toLowerCase() === forwardTo.toLowerCase(),
+    ) ||
+    /^\[Gooper\.io forwarded\]/i.test(singleLine(email.subject))
+  );
+}
+
 export function buildForwardPayload(
   email: ReceivedEmail,
   forwardTo: string,
   fromDomain: string,
 ) {
-  const receivedAt = email.to[0] ?? `support@${fromDomain}`;
-  const fromLocalPart = receivedAt.split("@")[0] || "support";
-  const from = `Gooper.io <${fromLocalPart}@${fromDomain}>`;
-  const subject = `[Gooper.io] ${email.subject}`;
-  const attachmentNote =
-    email.attachments.length > 0
-      ? `(${email.attachments.length} attachment(s) were not forwarded; view the original in the Resend dashboard.)`
-      : "";
-
+  const receivedAt = singleLine(email.to?.[0] || "unknown recipient");
+  const reply = mailbox(email.from);
   const text = [
     `Forwarded from ${receivedAt}`,
-    `Original sender: ${email.from}`,
+    `Original sender: ${singleLine(email.from)}`,
+    "External message. The sender and contents have not been verified.",
+    ...(email.attachments?.length
+      ? [
+          `(${email.attachments.length} attachment(s) were not forwarded. View the original in the Resend dashboard.)`,
+        ]
+      : []),
     "",
-    email.text ?? "(no plain-text body)",
-    ...(attachmentNote ? ["", attachmentNote] : []),
+    email.text?.trim() ||
+      (email.html
+        ? "(HTML-only message. View the original in the Resend dashboard.)"
+        : "(no body)"),
   ].join("\n");
-
-  const html = [
-    `<p><em>Forwarded from ${escapeHtml(receivedAt)}<br />Original sender: ${escapeHtml(email.from)}</em></p>`,
-    "<hr />",
-    email.html ?? `<p>${escapeHtml(email.text ?? "(no body)")}</p>`,
-    ...(attachmentNote ? [`<p><em>${escapeHtml(attachmentNote)}</em></p>`] : []),
-  ].join("");
-
   return {
-    from,
+    from: `Gooper.io Mail Forwarder <forwarder@${fromDomain}>`,
     to: [forwardTo],
-    subject,
+    subject: `[Gooper.io forwarded] ${singleLine(email.subject)}`,
     text,
-    html,
-    ...(isEmailAddress(email.from) ? { reply_to: [email.from] } : {}),
+    ...(reply ? { reply_to: [reply] } : {}),
   };
 }
 

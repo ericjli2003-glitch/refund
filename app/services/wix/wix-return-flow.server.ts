@@ -22,6 +22,7 @@ type ReturnRecord = {
   orderId: string;
   idempotencyKey: string;
   refundTiming: string | null;
+  restockRequested?: boolean | null;
   createdAt: Date;
 };
 
@@ -35,6 +36,7 @@ async function refund(
   amount: Money,
   restock: boolean,
   deps: WixReturnDeps,
+  reconcileOnly = false,
 ) {
   const result = await deps.refundWixReturn(
     {
@@ -45,6 +47,7 @@ async function refund(
       restock,
       idempotencyKey: record.idempotencyKey,
       notBefore: record.createdAt,
+      ...(reconcileOnly ? { reconcileOnly: true } : {}),
     },
     api,
   );
@@ -87,8 +90,8 @@ export async function submitWixReturn({
     where: { id: record.id },
     data: { returnId, status: "RETURN_OPEN", returnStatus: "OPEN" },
   });
-  const client = api ?? (await wixApiFor(record.shop));
   try {
+    const client = api ?? (await wixApiFor(record.shop));
     // This return's record now counts against the order, so a second
     // confirmation racing for the same units sees it and stops here.
     await deps.assertWixUnitsFree(
@@ -151,9 +154,10 @@ export async function retryWixReturn(
     record,
     items,
     { amount: record.amount, currencyCode: record.currencyCode },
-    // An on-receipt return's item is back, so its refund restocks it.
-    record.refundTiming === "ON_RECEIPT",
+    record.refundTiming === "ON_RECEIPT" && record.restockRequested === true,
     deps,
+    // Wix may list a refund late. A retry can only reconcile it, never send.
+    true,
   );
 }
 

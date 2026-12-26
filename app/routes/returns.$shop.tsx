@@ -147,6 +147,7 @@ function ReturnShippingDetails({
           )}
         </p>
       )}
+      {shipping.shippingUnavailable && <p>Shipping details are unavailable. Check with the store before shipping.</p>}
       {shipping.canAddTracking && (
         <form
           onSubmit={(event) => {
@@ -159,7 +160,7 @@ function ReturnShippingDetails({
             }).catch(() => {});
           }}
         >
-          <p>Shipping it yourself? Add the tracking number so the store can follow it.</p>
+          <p>Add or correct your tracking number before the store receives the item.</p>
           <label>
             Tracking number{" "}
             <input name="trackingNumber" required minLength={4} maxLength={40} />
@@ -173,7 +174,7 @@ function ReturnShippingDetails({
               placeholder="https://"
             />
           </label>
-          <button disabled={busy}>Add tracking</button>
+          <button disabled={busy}>{shipping.trackingNumber ? "Correct tracking" : "Add tracking"}</button>
         </form>
       )}
     </div>

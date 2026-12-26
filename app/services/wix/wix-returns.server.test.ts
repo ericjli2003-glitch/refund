@@ -296,10 +296,10 @@ test("units held by another unrefunded Gooper.io return aren't offered again", a
   const wix = refundSite();
   const { orders } = await wixCustomerOrders(shop, { email: "jane@example.com" }, wix.api);
   const line = orders[0].returnInformation.returnableLineItems.nodes.find((node) => node.lineItem.id === "line-a");
-  assert.equal(line?.quantity, 1);
-  // Only in-flight returns without a refund count; Wix already counts refunded ones.
+  assert.equal(line, undefined, "a second unit on the same line cannot be offered");
+  // Pending refunds also count until the provider confirms success.
   const where = (site.reservations.mock.calls[0].arguments[0] as unknown as { where: Record<string, unknown> }).where;
-  assert.equal(where.refundId, null);
+  assert.match(JSON.stringify(where.OR), /REFUND_SUBMITTED/);
 
   // The return being refunded doesn't hold units against itself...
   site.setInFlight([
@@ -785,4 +785,12 @@ test("restocks returned items in Wix Stores inventory", async () => {
     restockWixItems({ shop, orderId: "order-1", items: [{ lineItemId: "line-a", quantity: 3 }] }, v1.api),
     /only restock Wix Stores products/,
   );
+});
+
+
+test("merchant reconciliation never resends a Wix refund that may be listed late", async (t) => {
+  store(t, { restockingFeePercent: "10" });
+  const wix = refundSite();
+  await assert.rejects(refundWixReturn({ ...refundInput, reconcileOnly: true }, wix.api), /not confirmed/);
+  assert.equal(wix.called("POST /ecom/v1/order-billing/refund-payments").length, 0);
 });
