@@ -101,6 +101,7 @@ const ORDERS_QUERY = `#graphql
           nodes {
             id
             title
+            variantTitle
             product @include(if: $withProducts) { id }
             discountedTotalSet { presentmentMoney { amount currencyCode } }
           }
@@ -121,6 +122,7 @@ type AdminOrder = {
     nodes: Array<{
       id: string;
       title: string;
+      variantTitle?: string|null;
       product?: { id: string } | null;
       discountedTotalSet: { presentmentMoney: Money };
     }>;
@@ -349,6 +351,8 @@ export async function verifiedCustomerOrders(
     orders: owned.map((order) => {
       const byLine = returnable.get(order.id) ?? new Map();
       let finalSaleExcluded = false;
+      const title = (line: {title:string;variantTitle?:string|null}) =>
+        line.variantTitle && line.variantTitle !== "Default Title" ? line.title+" - "+line.variantTitle : line.title;
       const nodes = order.lineItems.nodes.flatMap((line) => {
         const quantity = (byLine.get(line.id) ?? []).reduce(
           (sum: number, entry: FulfillmentLine) => sum + entry.quantity,
@@ -364,7 +368,7 @@ export async function verifiedCustomerOrders(
             quantity,
             lineItem: {
               id: line.id,
-              presentmentTitle: line.title,
+              presentmentTitle: title(line),
               currentTotalPrice: line.discountedTotalSet.presentmentMoney,
             },
           },
@@ -374,7 +378,7 @@ export async function verifiedCustomerOrders(
         id: order.id,
         name: order.name,
         processedAt: order.processedAt,
-        lineItems:{nodes:order.lineItems.nodes.map(line=>({id:line.id,presentmentTitle:line.title}))},
+        lineItems:{nodes:order.lineItems.nodes.map(line=>({id:line.id,presentmentTitle:title(line)}))},
         returnInformation: {
           nonReturnableSummary: finalSaleExcluded
             ? { nonReturnableReasons: ["FINAL_SALE"] }

@@ -23,6 +23,9 @@ type ReturnRecord = {
   idempotencyKey: string;
   refundTiming: string | null;
   restockRequested?: boolean | null;
+  refundAttemptedAt?:Date|null;
+  approvedRestocking?:string|null;
+  approvedShipping?:string|null;
   createdAt: Date;
 };
 
@@ -38,6 +41,7 @@ async function refund(
   deps: WixReturnDeps,
   reconcileOnly = false,
 ) {
+  let attempt:Date|undefined;
   const result = await deps.refundWixReturn(
     {
       shop: record.shop,
@@ -47,10 +51,28 @@ async function refund(
       restock,
       idempotencyKey: record.idempotencyKey,
       notBefore: record.createdAt,
-      ...(reconcileOnly ? { reconcileOnly: true } : {}),
+      approvedRestocking:record.approvedRestocking,
+      approvedShipping:record.approvedShipping,
+      ...(reconcileOnly ? { reconcileOnly: true } : { beforePayment:async()=>{
+        const stamp=new Date();
+        const claim=await prisma.agentReturn.updateMany({
+          where:{id:record.id,shop:record.shop,refundAttemptedAt:null,refundId:null,
+            status:{in:["RETURN_OPEN","RECEIVING","RETRYING"]}},
+          data:{refundAttemptedAt:stamp},
+        });
+        if(claim.count!==1)throw new Error("Check refund status before proceeding.");
+        attempt=stamp;
+      }}),
     },
     api,
-  );
+  ).catch(async(error:unknown)=>{
+    if(attempt && error instanceof ReturnNotCreatedError)
+      await prisma.agentReturn.updateMany({
+        where:{id:record.id,shop:record.shop,refundAttemptedAt:attempt,refundId:null},
+        data:{refundAttemptedAt:null},
+      });
+    throw error;
+  });
   // A refund Wix says failed, or only partly went through, needs the
   // merchant; only a clean or pending refund counts as submitted.
   const failed = result.status === "FAILED" || result.status === "UNKNOWN";
@@ -143,7 +165,7 @@ export async function retryWixReturn(
   api?: WixApi,
   deps: WixReturnDeps = wixReturns,
 ) {
-  if (record.refundTiming === "ON_RECEIPT" && !record.itemReceivedAt)
+  if (record.refundTiming === "ON_RECEIPT" && !record.itemReceivedAt && !record.refundAttemptedAt)
     return prisma.agentReturn.update({
       where: { id: record.id },
       data: { status: "AWAITING_ITEM", returnStatus: "OPEN", failureReason: null },
@@ -156,8 +178,8 @@ export async function retryWixReturn(
     { amount: record.amount, currencyCode: record.currencyCode },
     record.refundTiming === "ON_RECEIPT" && record.restockRequested === true,
     deps,
-    // Wix may list a refund late. A retry can only reconcile it, never send.
-    true,
+    // An uncertain payment can only be reconciled.
+    Boolean(record.refundAttemptedAt),
   );
 }
 

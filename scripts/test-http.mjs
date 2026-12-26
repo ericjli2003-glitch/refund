@@ -1,3 +1,4 @@
+import { request as httpRequest } from "node:http";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -201,6 +202,7 @@ try {
   assert.ok(html.includes(`${merchantName} returns`));
   assert.ok(html.includes("data-refund-site-tools"));
   assert.ok(html.includes("/store-tools.js"));
+  assert.ok(html.includes("data-hosted-intake"));
   assert.ok(!html.includes("private-smoke-token-never-sent"));
   const directory = await fetch(
     `http://127.0.0.1:3037/stores?q=${encodeURIComponent(merchantName)}`,
@@ -216,8 +218,17 @@ try {
   );
   for(const path of ["/stores","/webhooks/refunds"]){
     const limit=path==="/stores"?300000:5400000;
-    const huge=await fetch("http://127.0.0.1:3037"+path,{method:"POST",body:"x".repeat(limit)});
-    assert.equal(huge.status,413);
+    // The server rejects the declared size before reading any body.
+    // Wait for that response instead of writing after the socket closes.
+    const status=await new Promise((resolve,reject)=>{
+      const req=httpRequest("http://127.0.0.1:3037"+path,{
+        method:"POST",headers:{"Content-Length":limit},agent:false,
+      },res=>{res.resume();resolve(res.statusCode);req.end();});
+      req.on("error",reject);
+      req.setTimeout(5000,()=>req.destroy(new Error("Missing size response")));
+      req.flushHeaders();
+    });
+    assert.equal(status,413);
   }
   const chunked=await fetch("http://127.0.0.1:3037/stores",{
     method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},duplex:"half",

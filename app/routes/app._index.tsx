@@ -1,3 +1,4 @@
+import { refundLimits } from "../refund-limits";
 import {orderWindowLimit} from "../services/order-window.server";
 import { useEffect, useState, type ReactNode } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -36,6 +37,7 @@ import {
   canReceiveReturn,
   canRemoveReturn,
   canRetryReturn,
+  reopenReturn,
   canResolveReturn,
   resolveInShopify,
   receiveReturnedItems,
@@ -59,6 +61,7 @@ import {
 import {
   FINAL_SALE_COLLECTION_LIMIT,
   RETURN_RULES_SCOPE,
+  verifiedLinksAllowed,
 } from "../services/verified-customer-returns.server";
 import { RETURN_INSTRUCTIONS_MAX_LENGTH } from "../services/return-guidance.server";
 import { policyEdits } from "../policy-edits";
@@ -151,6 +154,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       url.searchParams.get("app_store_shot") ?? "",
     ),
     policyShot: url.searchParams.get("app_store_shot") === "policy",
+    linksActive: verifiedLinksAllowed(storedPolicy,session.scope),
     maxDays:orderWindowLimit(session.scope),
     locations: responseJson.data.locations.nodes,
     collections,
@@ -182,7 +186,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       updatedAt: undefined,
       automaticRefundsEnabled: false,
       returnWindowDays: 30,
-      maxAutoRefundAmount: "100.00",
+      maxAutoRefundAmount: refundLimits(responseJson.data.shop.currencyCode).initial,
       currencyCode: responseJson.data.shop.currencyCode,
       returnLocationId: null as string | null,
       returnInstructions: null as string | null,
@@ -321,6 +325,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       };
     }
     return redirect(retry ? "/app?retried=true" : "/app?received=true");
+  }
+
+  if (formData.get("intent") === "reopenReturn") {
+    const id = formData.get("agentReturnId");
+    if (typeof id !== "string" || !id) return { heading: "Select a return", error: "Reload and try again." };
+    try {
+      await reopenReturn(session.shop, id);
+      return redirect("/app");
+    } catch {
+      return { heading: "Return not reopened", error: "Check the current status and try again." };
+    }
   }
 
   if (formData.get("intent") === "resolveReturn") {
@@ -529,6 +544,7 @@ function Dashboard() {
     gooperPreview,
     appStoreShot,
     policyShot,
+    linksActive,
     maxDays,
     locations,
     collections,
@@ -666,6 +682,7 @@ function Dashboard() {
     intent:
       | "retryReturn"
       | "resolveReturn"
+      | "reopenReturn"
       | "receiveReturn"
       | "removeReturn"
       | "archiveReturn"
@@ -1162,7 +1179,7 @@ function Dashboard() {
                                 returnAction(
                                   "removeReturn",
                                   agentReturn.id,
-                                  agentReturn.status === "NOT_SUBMITTED"
+                                  agentReturn.returnStatus==="DECLINED" ? "Remove the declined request from Gooper.io. The Shopify record stays in place." : agentReturn.status === "NOT_SUBMITTED"
                                     ? "Shopify turned this request down, so no return or refund exists. Removing it clears it from this list."
                                     : "Shopify never confirmed a return for this request. Check the order in Shopify first; removing it only clears it from Gooper.io so the customer can try again.",
                                   "Remove",
@@ -1187,6 +1204,11 @@ function Dashboard() {
                                     )}
                                   </s-stack>
                                 )}
+                              {agentReturn.status === "RESOLVED" && returnAction(
+                                "reopenReturn", agentReturn.id,
+                                "Reopen this record without changing payments or stock.",
+                                "Undo resolution",
+                              )}
                               {agentReturn.resolvable && returnAction(
                                 "resolveReturn", agentReturn.id,
                                 "Use only after reconciling the return, payments and inventory in Shopify.",
@@ -1274,7 +1296,7 @@ function Dashboard() {
           <ReturnAutomationOverview
             automaticRefundsEnabled={policy.automaticRefundsEnabled}
             refundTiming={policy.refundTiming}
-            verifiedStoreLinks={policy.verifiedStoreLinks}
+            verifiedStoreLinks={linksActive}
             returnWindowDays={String(Math.min(maxDays,policy.returnWindowDays))}
           />
           <s-stack direction="inline" gap="base" alignItems="center">
@@ -1357,7 +1379,7 @@ function Dashboard() {
                         <s-money-field
                           label={`Maximum automatic refund per request (${policy.currencyCode})`}
                           min={0.01}
-                          max={100000}
+                          max={refundLimits(policy.currencyCode).maximum}
                           error={fieldError("maxAutoRefundAmount")} value={maxAutoRefundAmount}
                           onChange={(event) =>
                             setMaxAutoRefundAmount(event.currentTarget.value)

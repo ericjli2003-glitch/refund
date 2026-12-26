@@ -81,7 +81,6 @@ export default function MerchantReturns() {
 function ShopifyMerchantReturns({
   merchant,
   displayName,
-  origin,
   guidance,
   canonical,
   continueUrl,
@@ -108,7 +107,7 @@ function ShopifyMerchantReturns({
         data-shop-domain={merchant.shop}
         data-shop-name={displayName}
         data-portal-url={continueUrl}
-        data-intake-api-url={`${origin}/api/return-intake`}
+        data-hosted-intake="true"
         data-customer-authenticated="false"
       >
         <p className={styles.eyebrow}>Returns with Gooper.io</p>

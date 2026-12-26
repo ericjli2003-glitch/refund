@@ -112,7 +112,8 @@ async function confirmedRules(shop: string) {
   return policy;
 }
 
-type Rules = Awaited<ReturnType<typeof confirmedRules>>;
+type Rules = Pick<Awaited<ReturnType<typeof confirmedRules>>, "restockingFeePercent"|"returnShippingFee"|"currencyCode"|"finalSaleCollectionIds">;
+type ApprovedTerms = { approvedRestocking?:string|null; approvedShipping?:string|null };
 
 // ---------------------------------------------------------------------------
 // Exact decimal arithmetic in millionths, so fees never drift by a cent.
@@ -726,8 +727,16 @@ function splitAcross(
 
 // Everything checked before Wix is asked to move money. Nothing here changes
 // anything, so any failure means no refund was made.
+export async function checkWixPayment(api:WixApi, orderId:string, amount:Money){
+  const transactions=await orderTransactionsOf(api,orderId);
+  if(!transactions.payments?.length) throw new Error("The original payment is unavailable.");
+  assertNoStoredValuePayments(transactions);
+  const available=await getRefundability(api,orderId);
+  splitAcross(refundablePayments(available),units(amount.amount),currencyDigits(amount.currencyCode));
+}
+
 async function prepareRefund(
-  input: {
+  input: ApprovedTerms & {
     shop: string;
     orderId: string;
     items: RequestedItem[];
@@ -736,7 +745,10 @@ async function prepareRefund(
   },
   api: WixApi,
 ) {
-  const rules = await confirmedRules(input.shop);
+  const rules:Rules = input.approvedRestocking!=null && input.approvedShipping!=null
+    ? { restockingFeePercent:input.approvedRestocking,returnShippingFee:input.approvedShipping,
+        currencyCode:input.amount.currencyCode,finalSaleCollectionIds:[] }
+    : await confirmedRules(input.shop);
   const wixOrder = await getOrder(api, input.orderId);
   if (!orderIsRefundable(wixOrder))
     throw new Error(`This order can't be refunded right now. ${NOTHING_SUBMITTED}`);
@@ -825,7 +837,8 @@ async function checkUnitsFree(
 // Throws ReturnNotCreatedError only when no money moved: a check before the
 // refund failed, or Wix turned the request down without running it.
 export async function refundWixReturn(
-  input: {
+  input: ApprovedTerms & {
+    beforePayment?:()=>Promise<void>;
     shop: string;
     orderId: string;
     items: RequestedItem[];
@@ -849,6 +862,7 @@ export async function refundWixReturn(
   if (earlier) return earlier;
   if (input.reconcileOnly)
     throw new Error("Wix has not confirmed this refund. Check the order in Wix. No additional payment was requested.");
+  if(!transactions.payments?.length) throw new Error("The original payment is unavailable.");
   assertNoStoredValuePayments(transactions);
 
   const paymentRefunds = await prepareRefund(input, api).catch((error: unknown) => {
@@ -864,6 +878,7 @@ export async function refundWixReturn(
     quantity,
   }));
   let response: { refund?: WixRefund };
+  await input.beforePayment?.();
   try {
     response = await api<{ refund?: WixRefund }>(
       "POST",

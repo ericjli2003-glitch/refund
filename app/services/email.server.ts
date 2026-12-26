@@ -59,8 +59,10 @@ export function emailPayload(message: EmailMessage, environment = process.env) {
   };
 }
 
+export class EmailRefused extends Error {}
+
 export async function sendEmail(message: EmailMessage) {
-  if (!emailConfigured()) throw new Error("Email is not configured.");
+  if (!emailConfigured()) throw new EmailRefused("Email is not configured.");
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
     redirect: "error",
@@ -73,5 +75,6 @@ export async function sendEmail(message: EmailMessage) {
     body: JSON.stringify(emailPayload(message)),
   });
   // Never echo the provider's response: it can include the address.
+  if ([400,401,403,404,413,422,429].includes(response.status)) throw new EmailRefused("Delivery refused.");
   if (!response.ok) throw new Error("Gooper.io couldn't send the email.");
 }

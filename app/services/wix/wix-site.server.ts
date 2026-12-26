@@ -1,3 +1,4 @@
+import { refundLimits } from "../../refund-limits";
 import { Prisma } from "@prisma/client";
 
 import prisma from "../../db.server";
@@ -180,7 +181,7 @@ export async function provisionWixSite(instanceId: string, api: WixApi, now = ne
   // Reinstalling must never overwrite a merchant's choices.
   await prisma.storePolicy.upsert({
     where: { shop },
-    create: { shop, currencyCode: site.currencyCode, automaticRefundsEnabled: false },
+    create: { shop, currencyCode: site.currencyCode, maxAutoRefundAmount:refundLimits(site.currencyCode).initial, automaticRefundsEnabled: false },
     update: {},
   });
   return { shop, name: site.name, primaryDomain, currencyCode: site.currencyCode };
@@ -194,12 +195,11 @@ export async function removeWixSite(shop: string) {
     prisma.merchantOpportunity.deleteMany({ where: { knownShop: shop } }),
     prisma.merchantDirectory.deleteMany({ where: { shop } }),
     prisma.agentStoreLinkRequest.deleteMany({ where: { shop } }),
+    prisma.connectionEmail.updateMany({where:{sourceShop:shop,storeLinks:{some:{shop:{not:shop}}}},data:{sourceShop:null}}),
+    prisma.connectionEmail.deleteMany({ where: { sourceShop: shop } }),
     prisma.agentStoreLink.deleteMany({ where: { shop } }),
     prisma.emailStoreExclusion.deleteMany({where:{shop}}),
     prisma.emailVerification.deleteMany({ where: { shop } }),
-    // Emails confirmed in a chat about this store; setup emails are the
-    // customer's own and stay with their connection.
-    prisma.connectionEmail.deleteMany({ where: { sourceShop: shop } }),
     prisma.customerReturnSession.deleteMany({ where: { shop } }),
     prisma.returnDraft.deleteMany({ where: { shop } }),
     prisma.agentOAuthRequest.deleteMany({ where: { shop } }),

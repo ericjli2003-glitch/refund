@@ -145,5 +145,7 @@ test("external senders cannot select the sender identity or supply forwarded HTM
   assert.equal("html" in payload,false);
   assert.doesNotMatch(payload.subject,/[\r\n]/);
   assert.equal(skipForward({...msg,from:"qa@example.org"},"qa@example.org","gooper.io"),true);
-  assert.equal(skipForward({...msg,to:[]},"qa@example.org","gooper.io"),true);
+  assert.equal(skipForward({...msg,to:[]},"qa@example.org","gooper.io"),false);
+  assert.deepEqual(buildForwardPayload({...msg,reply_to:["Pat <p+test@example.com>"]},"qa@example.org","gooper.io").reply_to,["p+test@example.com"]);
+  assert.deepEqual(buildForwardPayload({...msg,from:'"j@example.org" <a&b@example.org>'},"qa@example.org","gooper.io").reply_to,["a&b@example.org"]);
 });

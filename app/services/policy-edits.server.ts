@@ -1,3 +1,4 @@
+import { refundLimits } from "../refund-limits";
 import { orderWindowLimit } from "./order-window.server";
 import type { StorePolicy } from "@prisma/client";
 import prisma from "../db.server";
@@ -104,7 +105,7 @@ export async function parsePolicyEdits(
     const value = policyNumber(
       edited ? field(form, name) : String(current[name]),
       min,
-      name === "returnWindowDays" ? (checks.maxDays ?? max) : max,
+      name === "returnWindowDays" ? (checks.maxDays ?? max) : name==="maxAutoRefundAmount" ? refundLimits(current.currencyCode).maximum : max,
       label,
       name,
     );

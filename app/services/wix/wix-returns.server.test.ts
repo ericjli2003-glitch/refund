@@ -7,6 +7,7 @@ import { WixApiError, type WixApi } from "./wix-api.server";
 import { WIX_STORES_APP_ID } from "./wix-catalog.server";
 import {
   calculateWixReturn,
+  checkWixPayment,
   currencyDigits,
   hasWixOrdersForEmail,
   listWixCollections,
@@ -795,4 +796,22 @@ test("merchant reconciliation never resends a Wix refund that may be listed late
   const wix = refundSite();
   await assert.rejects(refundWixReturn({ ...refundInput, reconcileOnly: true }, wix.api), /not confirmed/);
   assert.equal(wix.called("POST /ecom/v1/order-billing/refund-payments").length, 0);
+});
+
+test("approved Wix amounts use their original terms",async(t)=>{
+  store(t,{verifiedStoreLinks:false,restockingFeePercent:"25"});
+  const wix=refundSite();
+  let claims=0;
+  await refundWixReturn({...refundInput,approvedRestocking:"10",approvedShipping:"0",beforePayment:async()=>{claims++;}},wix.api);
+  assert.equal(claims,1);
+  await assert.rejects(refundWixReturn({...refundInput,approvedRestocking:"10",approvedShipping:"0",beforePayment:async()=>{throw new Error("claimed");}},wix.api),/claimed/);
+  assert.equal(wix.called("POST /ecom/v1/order-billing/refund-payments").length,1);
+});
+
+test("Wix payment eligibility checks original methods and available credit",async()=>{
+  await checkWixPayment(refundSite().api,"order-1",refundInput.amount);
+  for(const wix of [refundSite({payments:[["card","1.00"]]}),refundSite({transactionPayments:[{giftcardPaymentDetails:{voided:false}}]})]){
+    await assert.rejects(checkWixPayment(wix.api,"order-1",refundInput.amount));
+    assert.equal(wix.called("POST /ecom/v1/order-billing/refund-payments").length,0);
+  }
 });

@@ -16,7 +16,7 @@ import {
 } from "./customer-security.server";
 import { maskEmail, normalizeEmail } from "./email-address.server";
 import { reserveEmail } from "./email-send-window.server";
-import { escapeHtml, sendEmail } from "./email.server";
+import { EmailRefused, escapeHtml, sendEmail } from "./email.server";
 import { emailSubject } from "./verified-customer-returns.server";
 
 const CODE_LIFETIME_MS = 15 * 60_000;
@@ -70,6 +70,7 @@ export async function sendConsentCode(flow: Flow, input: string, now = Date.now(
   });
   if (confirmed) return ok("That email is already confirmed.");
   const reservation = await reserveEmail(email, { requestId: flow.id }, now);
+  if (reservation === "blocked") return fail("Use your own checkout email address.");
   if (reservation === "cooldown")
     return fail("We just sent a code. Give it a moment to arrive, then you can send another.");
   if (reservation === "limit")
@@ -103,7 +104,12 @@ export async function sendConsentCode(flow: Flow, input: string, now = Date.now(
       html: `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;color:#3b1d0a;max-width:520px;margin:0 auto;padding:24px"><p style="margin:0 0 16px">Hi there,</p><p style="margin:0 0 16px">Here’s your code to finish connecting ${escapeHtml(assistant)} to Gooper.io:</p><p style="margin:0 0 20px;font-size:32px;font-weight:700;letter-spacing:6px">${code}</p><p style="margin:0 0 12px">On a different device? Tap below and enter the number shown on the Gooper.io page.</p><p style="margin:0 0 24px"><a href="${escapeHtml(url)}" style="display:inline-block;background:#c2410c;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 22px;border-radius:8px">Confirm on this device</a></p><p style="margin:0 0 8px;color:#7a4a2a;font-size:14px">${privacy}</p><p style="margin:0;color:#7a4a2a;font-size:14px">The code works for 15 minutes. If you didn’t ask for this, just ignore this email.</p></div>`,
       idempotencyKey: id,
     });
-  } catch {
+  } catch (error) {
+    if(error instanceof EmailRefused){
+      await prisma.consentEmailCheck.deleteMany({where:{id}});
+      await reservation();
+      return fail("Delivery was refused. Check your address and try again.");
+    }
     // A timeout can mean either code was delivered.
     return fail("We couldn’t confirm delivery. If a code arrives, you can still use it.");
   }

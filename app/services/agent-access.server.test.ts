@@ -10,6 +10,7 @@ import {
   connectionStore,
   isConnectionResource,
   issueConnectionGrant,
+  endConnection,
   revokeAgentGrant,
   storeLinkAccess,
   storeLinkCustomerContext,
@@ -222,6 +223,10 @@ test("revocation is restricted to the authenticated session's own grant or the c
     shop,
     customerSubjectHash: "customer-a",
   }));
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) => run(prisma));
+  mockDelegate(t, prisma.agentStoreLink, "findFirst", async () => ({connectionId:"mine"}));
+  const exclude=mockDelegate(t,prisma,"$executeRaw",async()=>1);
+  mockDelegate(t,prisma.emailVerification,"deleteMany",async()=>({count:0}));
   const unlink = mockDelegate(
     t,
     prisma.agentStoreLink,
@@ -232,6 +237,7 @@ test("revocation is restricted to the authenticated session's own grant or the c
   assert.deepEqual(await revokeAgentGrant(publicId, "authenticated-session"), {
     count: 1,
   });
+  assert.equal(exclude.mock.callCount(),2);
   assert.deepEqual(unlink.mock.calls[0].arguments[0], {
     where: { id: publicId, shop, customerSubjectHash: "customer-a" },
   });
@@ -677,4 +683,15 @@ test("one connection reaches a Shopify store and a Wix site side by side", async
     connectionStore(connectionId, "wix-11111111-2222-4333-8444-555555555555", now, lookup),
     /unavailable through Gooper\.io/,
   );
+});
+
+test("ending a connection releases its email records before store links", async()=>{
+  const operations:string[]=[];
+  const db=Object.fromEntries(["agentConnection","agentAccessGrant","connectionEmail","emailVerification","agentStoreLink","agentStoreLinkRequest"].map(name=>{
+    const write=async()=>{operations.push(name);return {count:1};};
+    return [name,{deleteMany:write,updateMany:write}];
+  }));
+  await endConnection(db as unknown as Parameters<typeof endConnection>[0],"connection");
+  assert.ok(operations.indexOf("connectionEmail")<operations.indexOf("agentStoreLink"));
+  assert.equal(operations.length,6);
 });

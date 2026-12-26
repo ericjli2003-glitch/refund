@@ -240,7 +240,7 @@ test("provisioning creates the site, listed, with return rules off, and never ov
   assert.equal("discoveryPublished" in (directory.create ?? {}), false);
   assert.deepEqual(writes.policy.mock.calls[0].arguments[0], {
     where: { shop },
-    create: { shop, currencyCode: "USD", automaticRefundsEnabled: false },
+    create: { shop, currencyCode: "USD", maxAutoRefundAmount:"100.00", automaticRefundsEnabled: false },
     update: {},
   });
 });

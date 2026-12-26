@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import { merchantLabel } from "./merchant-label.server";
 import { isDeepStrictEqual } from "node:util";
 import type { Prisma, ReturnDraft } from "@prisma/client";
@@ -95,7 +96,7 @@ export async function claimIntakeDraft(
     },
   });
   if (claimed.count !== 1)
-    throw new Error(
+    throw new ShopperError(
       "This return link expired or belongs to another customer. Start again from the store.",
     );
 }
@@ -122,7 +123,7 @@ async function ensureDraft(context: CustomerContext) {
     const existing = await findCustomerDraft(context, db);
     if (existing && existing.expiresAt.getTime() > Date.now()) return existing;
     if (context.draftId)
-      throw new Error(
+      throw new ShopperError(
         "This draft expired or is unavailable. Start again from the store and check earlier submissions.",
       );
     return db.returnDraft.create({
@@ -283,7 +284,7 @@ export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
     ) ||
     bound.expectedRefund.currencyCode !== quote.expectedRefund.currencyCode
   )
-    throw new Error("Quote details do not match their signed authorization.");
+    throw new ShopperError("Quote details do not match their signed authorization.");
   const draft = await ensureDraft(context);
   const prior = restoreDraftQuote(draft, context);
   if (
@@ -330,7 +331,7 @@ export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
   const current = await findCustomerDraft({ ...context, draftId: draft.id });
   const restored = current && restoreDraftQuote(current, context);
   if (!current || !restored || !sameQuote(restored, quote))
-    throw new Error(
+    throw new ShopperError(
       "The draft changed in another request. Use get_return_session before requesting another quote.",
     );
   return { ...current, quote: restored };
@@ -449,16 +450,16 @@ export async function sealedQuoteFor(
 ) {
   const draft = await findCustomerDraft(context);
   if (!draft || draft.quoteId !== quoteId)
-    throw new Error(
+    throw new ShopperError(
       "This quote is unavailable or was replaced. Check return status before starting another return.",
     );
   if (!draft.sealedQuoteToken)
-    throw new Error(
+    throw new ShopperError(
       "That quote was already submitted. Use check_return_status to see what went through; never submit the same return twice.",
     );
   const restored = restoreDraftQuote(draft, context);
   if (!restored)
-    throw new Error(
+    throw new ShopperError(
       "This quote expired or changed. Check return status before requesting a new quote.",
     );
   return restored.quoteToken;

@@ -68,6 +68,7 @@ function load(initialRoot, {
     launcher.setAttribute("aria-expanded", "false");
     root.dataset = {
       portalUrl,
+      hostedIntake:blockOptions.hostedIntake,
       ...(proxyPrefix === undefined ? {} : { proxyPrefix }),
       shopDomain: "review.myshopify.com",
     };
@@ -332,4 +333,23 @@ test("falling back after an older embed started a draft clears prior hints", asy
   assert.equal((await start.execute({ itemName: "Second item" })).isError, true);
   assert.equal(first.link.href, fallback);
   assert.equal(first.status.textContent, "Sign in to securely find your orders.");
+});
+
+test("the merchant profile starts a merchant-bound draft on the hosted site", async()=>{
+  const shop="review.myshopify.com";
+  const {tools}=load(true,{blockOptions:{hostedIntake:"true"},shopOrigin:"https://gooper.io/stores/"+shop,
+    fetchImpl:(url,init)=>{
+      assert.equal(url.origin,"https://gooper.io");
+      if(url.pathname==="/api/merchants"){
+        assert.equal(url.searchParams.get("query"),shop);
+        return Response.json({status:"matched",merchants:[{shop}]});
+      }
+      assert.equal(url.pathname,"/api/return-intake");
+      assert.equal(JSON.parse(init.body).merchant,shop);
+      return draft();
+    }});
+  await Promise.resolve();
+  const result=await tools.get("start_return").execute({itemName:"Sample"});
+  assert.equal(result.status,"verification_required");
+  assert.equal(result.refundSubmitted,false);
 });

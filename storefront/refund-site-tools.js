@@ -36,6 +36,7 @@
     if (guide) guide.textContent = prefix
       ? `at ${prefix}/agents.md`
       : "available through the Gooper.io connector or the store";
+    if (root.dataset.hostedIntake === "true") continue;
     if (prefix) root.dataset.intakeMcpUrl = `${window.location.origin}${prefix}/mcp`;
   }
 
@@ -46,6 +47,9 @@
       customerAuthenticated:
         root.dataset.customerAuthenticated === "true",
       portalUrl: panelDefault(root).portalUrl,
+      hosted: root.dataset.hostedIntake === "true" &&
+        window.location.pathname === `/stores/${root.dataset.shopDomain}` &&
+        new URL(root.dataset.portalUrl, window.location.origin).origin === window.location.origin,
       prefix: proxyPrefix(root),
     };
   }
@@ -98,7 +102,11 @@
 
   async function proxyJson(store, route, body) {
     if (!store.prefix) throw new Error("Gooper proxy path unavailable.");
-    const response = await fetch(new URL(`${store.prefix}/${route}`, window.location.origin), {
+    const path = store.hosted
+      ? body ? "/api/return-intake" : "/api/merchants?query="+encodeURIComponent(store.domain)
+      : `${store.prefix}/${route}`;
+    if (store.hosted && body) body = {...body, merchant:store.domain};
+    const response = await fetch(new URL(path, window.location.origin), {
       mode: "same-origin",
       credentials: "same-origin",
       redirect: "error",
@@ -120,7 +128,10 @@
       store,
       connectionOnly ? "readiness.json?check=connection" : "readiness.json",
     );
-    if (!response.ok || payload?.kind !== "gooper_storefront_readiness" ||
+    if (store.hosted && response.ok && payload?.status === "matched" &&
+        payload.merchants?.length === 1 && payload.merchants[0].shop === store.domain)
+      return { readiness:{ status:"preflight_passed",merchant:payload.merchants[0] }, readinessHttpStatus:response.status };
+    if (store.hosted || !response.ok || payload?.kind !== "gooper_storefront_readiness" ||
       payload.connected !== true || payload.merchant?.shop !== store.domain ||
       payload.pathPrefix !== store.prefix)
       throw new Error("Gooper proxy did not identify this store.");

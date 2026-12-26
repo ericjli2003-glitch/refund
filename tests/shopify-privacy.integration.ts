@@ -356,6 +356,8 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
   await t.test(
     "customer redaction spans rotated keys, not the other customer or store",
     async () => {
+      const shared=await prisma.connectionEmail.findFirstOrThrow({where:{sourceShop:a,emailHash}});
+      const linked=await prisma.agentStoreLink.create({data:{connectionId:shared.connectionId,connectionEmailId:shared.id,shop:b,customerSubjectHash:emailHash}});
       const [otherCheckout]=customerIdentityHashes(emailSubject(`second-${prefix}@example.test`));
       await prisma.agentReturn.create({data:{shop:a,orderId:"gid://shopify/Order/992",customerSubjectHash:otherCheckout,
         idempotencyKey:randomUUID(),requestedLineItems:[],status:"NEEDS_ATTENTION"}});
@@ -363,12 +365,14 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       await deliver(a,"customers/redact",randomUUID(),undefined,{orders:[992]});
       await deliver(a, "customers/redact");
       assert.equal(await prisma.returnDraft.count({where:{shop:a,customerSubjectHash:otherCheckout}}),0);
-      assert.equal(await prisma.emailStoreExclusion.count({where:{shop:a,connectionEmail:{emailHash}}}),2);
+      assert.equal(await prisma.emailStoreExclusion.count({where:{shop:a,connectionEmail:{emailHash}}}),3);
+      assert.ok(await prisma.agentStoreLink.findUnique({where:{id:linked.id}}));
       assert.equal(await prisma.emailStoreExclusion.count({where:{shop:b,connectionEmail:{emailHash}}}),0);
       for (const shop of shops) {
         const expected = shop === a ? 0 : 1;
         assert.equal(await prisma.privacyRequest.count({ where: { shop, status: "PENDING" } }), expected);
-        assert.equal(await prisma.agentReturn.count({ where: { shop } }), expected);
+        assert.equal(await prisma.agentReturn.count({ where: { shop, customerSubjectHash:retired } }), expected);
+        if(shop===a) assert.equal(await prisma.agentReturn.count({where:{shop,customerSubjectHash:{startsWith:"redacted-"}}}),2);
         assert.equal(await prisma.customerReturnSession.count({ where: { shop } }), expected);
         assert.equal(
           await prisma.returnDraft.count({
@@ -393,7 +397,7 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
         await prisma.connectionEmail.count({
           where: { sourceShop: null, emailHash },
         }),
-        1,
+        2,
       );
       assert.equal(
         await prisma.returnDraft.count({

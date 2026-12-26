@@ -392,6 +392,7 @@ test("a real Wix-signed instance survives the round trip from load to post", asy
       instanceId: INSTANCE_ID,
       signDate: NOW.toISOString(),
       uid: "u1",
+      permissions:"OWNER",
     }),
   ).toString("base64url");
   const signed = `${createHmac("sha256", SECRET).update(data).digest("base64url")}.${data}`;
@@ -421,4 +422,11 @@ test("a real Wix-signed instance survives the round trip from load to post", asy
       now: new Date(NOW.getTime() + 25 * 3_600_000),
     }),
   );
+});
+
+test("Wix settings require a signed in owner",async()=>{
+  for(const override of [{userId:undefined},{userId:"anonymous"},{permissions:"ADMIN"},{permissions:undefined}]){
+    await assert.rejects(requireWixDashboardSession(get("signed"),undefined,{...identityOptions,verify:()=>({...identity(),...override})}),
+      (error:unknown)=>error instanceof Response && error.status===401);
+  }
 });

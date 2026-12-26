@@ -44,6 +44,7 @@ import { wixApiFor } from "./wix/wix-client.server";
 import {
   receiveWixReturn,
   retryWixReturn,
+  wixReturnId,
   submitWixReturn,
 } from "./wix/wix-return-flow.server";
 import { calculateWixReturn, wixCustomerOrders } from "./wix/wix-returns.server";
@@ -565,8 +566,7 @@ async function settledOrBlocked(
 
 const IDLE_MS = 5 * 60_000;
 function idle(record: { status: string; updatedAt?: Date; shop?: string }) {
-  return !record.shop?.startsWith("wix-") &&
-    ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN", "RETRYING", "RECEIVING"].includes(record.status) &&
+  return ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN", "RETRYING", "RECEIVING"].includes(record.status) &&
     !!record.updatedAt && record.updatedAt.getTime() <= Date.now() - IDLE_MS;
 }
 
@@ -581,7 +581,7 @@ export function canRetryReturn(record: {
 }) {
   return (
     (record.status === "NEEDS_ATTENTION" || idle(record)) &&
-    Boolean((record.returnId || (record.updatedAt && !record.shop?.startsWith("wix-"))) &&
+    Boolean((record.returnId || (record.updatedAt)) &&
       !record.refundId && record.amount && record.currencyCode)
   );
 }
@@ -606,10 +606,12 @@ export function canRemoveReturn(record: {
   status: string;
   returnId: string | null;
   refundId: string | null;
+  returnStatus?: string|null;
+  refundAttemptedAt?: Date|null;
 }) {
   return (
     ["NOT_SUBMITTED", "NEEDS_ATTENTION"].includes(record.status) &&
-    !record.returnId &&
+    !record.refundAttemptedAt && (!record.returnId || record.returnStatus==="DECLINED") &&
     !record.refundId
   );
 }
@@ -635,7 +637,7 @@ export function canArchiveReturn(record: {
 }
 
 export function canResolveReturn(record: { status: string; updatedAt?: Date; refundStatus?:string|null }) {
-  return (record.status!=="RESOLVED" && record.refundStatus==="PENDING") || record.status === "NEEDS_ATTENTION" || record.status === "AWAITING_ITEM" || idle(record);
+  return (record.status!=="RESOLVED" && record.refundStatus==="PENDING") || record.status === "NEEDS_ATTENTION" || idle(record);
 }
 
 export async function resolveInShopify(shop: string, id: string) {
@@ -646,7 +648,19 @@ export async function resolveInShopify(shop: string, id: string) {
   // the audit trail, without asserting a refund amount or processing stock.
   await prisma.agentReturn.update({
     where: { id, shop, status: record.status, updatedAt: record.updatedAt },
-    data: { status: "RESOLVED" },
+    data: { status: "RESOLVED", resolvedFrom: record.status },
+  });
+}
+
+export async function reopenReturn(shop: string, id: string) {
+  const record = await prisma.agentReturn.findFirst({ where: { shop, id, status: "RESOLVED" } });
+  if (!record || isWixStore(shop)) throw new Error("This return is no longer resolved.");
+  const previous = record.resolvedFrom;
+  const status = previous && ["REFUND_SUBMITTED", "REFUND_RECORDED", "AWAITING_ITEM"].includes(previous)
+    ? previous : record.refundId ? "REFUND_RECORDED" : "NEEDS_ATTENTION";
+  await prisma.agentReturn.update({
+    where: { id, shop, status: "RESOLVED", updatedAt: record.updatedAt },
+    data: { status, resolvedFrom: null, archivedAt: null },
   });
 }
 
@@ -675,18 +689,26 @@ export async function removeUnsubmittedReturn(shop: string, agentReturnId: strin
   const record = await prisma.agentReturn.findFirst({ where: { shop, id: agentReturnId } });
   const blocked = new Error("Only a request Shopify never created a return for can be removed.");
   if (!record || !canRemoveReturn(record)) throw blocked;
-  if (!isWixStore(shop)) {
+  if (record.status !== "NOT_SUBMITTED" && !isWixStore(shop)) {
     const client = admin ?? await adminFor(shop);
-    if (await discoverReturn(client, record, storedItems(record.requestedLineItems)))
+    if(record.returnId){
+      const current=await adminData<{return:{status:string;order:{id:string}}|null}>(client,
+        RETURN_STATUS_QUERY,{returnId:record.returnId},"Check the order in Shopify.");
+      if(current.return?.status!=="DECLINED" || current.return.order.id!==record.orderId) throw blocked;
+    } else if (await discoverReturn(client, record, storedItems(record.requestedLineItems)))
       throw new Error("Shopify already has a matching return. Use Retry to recover it.");
     const refunds = await orderRefunds(client, record.orderId);
-    if (refunds.length >= 250 || refunds.some((entry) =>
-      !(Date.parse(entry.createdAt) < record.createdAt.getTime() - 1000))) throw blocked;
+    if (refunds.length >= 250) throw blocked;
+    for(const refund of refunds){
+      if (record.returnId && refund.return?.id===record.returnId) throw blocked;
+      if(Date.parse(refund.createdAt) < record.createdAt.getTime()-1000) continue;
+      if(await conflictsWithReceipt(client,refund.id,storedItems(record.requestedLineItems))!==false) throw blocked;
+    }
   }
   const removed = await prisma.agentReturn.deleteMany({
     where: {
       id: agentReturnId, shop, updatedAt: record.updatedAt, status: record.status,
-      returnId: null, refundId: null, refundAttemptedAt: null,
+      returnId: record.returnId, refundId: null, refundAttemptedAt: null,
     },
   });
   if (removed.count !== 1) throw blocked;
@@ -727,7 +749,8 @@ export async function retryApprovedReturn(
   const items = storedItems(record.requestedLineItems);
   const claimed = await prisma.agentReturn.updateMany({
     where: { id: record.id, shop, status: record.status, updatedAt: record.updatedAt, refundId: null },
-    data: { status: "RETRYING" },
+    data: { status: "RETRYING", ...(isWixStore(shop) && !record.returnId
+      ? {returnId:wixReturnId(record.id),returnStatus:"OPEN"} : {}) },
   });
   if (claimed.count !== 1)
     throw new Error("This return is already being retried.");
@@ -823,6 +846,7 @@ export async function receiveReturnedItems(
   if (claimed.count !== 1)
     throw new Error("This return is already being marked received.");
   const returnId = record.returnId!;
+  let inventoryReadOnly = !onReceipt && !isWixStore(shop);
   try {
     if (isWixStore(shop))
       return await receiveWixReturn(
@@ -843,6 +867,7 @@ export async function receiveReturnedItems(
         })
       ).flatMap((line) => line.dispositions);
       if (dispositionInputs.length) {
+        inventoryReadOnly = false;
         const { reverseFulfillmentOrderDispose } = await adminData<{
           reverseFulfillmentOrderDispose: { userErrors: UserError[] };
         }>(
@@ -886,8 +911,9 @@ export async function receiveReturnedItems(
       },
       data: {
         ...(onReceipt ? { status: refused ? "AWAITING_ITEM" : "NEEDS_ATTENTION" } : {}),
-        ...(refused ? { itemReceivedAt: null, restockRequested: null } : {}),
+        ...(refused || inventoryReadOnly ? { itemReceivedAt: null, restockRequested: null } : {}),
         failureReason: onReceipt ? errorText(error, "Check the refund and stock in the store.")
+          : inventoryReadOnly ? "Could not read the returned items. Try marking them received again."
           : "Inventory update unconfirmed. Check the returned items in the store before adjusting stock.",
       },
     });
@@ -1108,6 +1134,9 @@ export async function executeAutomaticReturn({
         customerSubjectHash: subjectHash,
         amount: quote.amount,
         currencyCode: quote.currencyCode,
+        ...(isWixStore(shop) ? {
+          approvedRestocking:policy.restockingFeePercent, approvedShipping:policy.returnShippingFee,
+        }:{}),
         refundTiming,
       };
       if (previous) {

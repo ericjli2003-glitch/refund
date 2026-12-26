@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { orderWindowLimit } from "../app/services/order-window.server";
 import {
   returnPage,
@@ -45,6 +46,25 @@ export async function checkRefundControls(shop: string, other: string) {
   const admin = {
     async graphql(query: string) {
       calls++;
+      if (query.includes("RefundMerchantDomain"))
+        return Response.json({
+          data: {
+            shop: {
+              name: "Demo",
+              myshopifyDomain: shop,
+              currencyCode: "CAD",
+              primaryDomain: { host: shop },
+            },
+          },
+        });
+      if (query.includes("RefundDashboardData"))
+        return Response.json({
+          data: { shop: { currencyCode: "CAD" }, locations: { nodes: [] } },
+        });
+      if (query.includes("GooperGrantedScopes"))
+        return Response.json({
+          data: { currentAppInstallation: { accessScopes: [] } },
+        });
       if (query.includes("query AutomaticRefundCurrency") && plan === "active")
         return Response.json({
           data: { shop: { currencyCode: "CAD" }, locations: { nodes: [] } },
@@ -142,6 +162,16 @@ export async function checkRefundControls(shop: string, other: string) {
       redirected("shopify://admin/charges/gooper/pricing_plans"),
     );
     plan = "active";
+    const originalUrl = process.env.SHOPIFY_APP_URL;
+    try {
+      process.env.SHOPIFY_APP_URL = "https://refund.test";
+      const shown = await dashboard(page());
+      assert.equal(shown.policy.verifiedStoreLinks, true);
+      assert.equal(shown.linksActive, false);
+    } finally {
+      if (originalUrl) process.env.SHOPIFY_APP_URL = originalUrl;
+      else delete process.env.SHOPIFY_APP_URL;
+    }
     await prisma.storePolicy.update({
       where: { shop },
       data: { returnWindowDays: 17 },
@@ -313,6 +343,35 @@ export async function checkRefundControls(shop: string, other: string) {
         .submissions.length,
       12,
     );
+    const stamp = new Date();
+    await prisma.agentReturn.createMany({
+      data: [
+        "Shopify approved a smaller quantity than the customer confirmed. No refund was issued.",
+        "timeout",
+        "Shopify could not verify the full refund through the original payment processor. No payment was submitted; contact the merchant about this return.",
+      ].map((failureReason, i) => ({
+        ...testData[0],
+        idempotencyKey: prefix + "legacy" + i,
+        returnId: prefix + "legacy" + i,
+        refundStatus: null,
+        refundAttemptedAt: stamp,
+        updatedAt: stamp,
+        failureReason,
+      })),
+    });
+    const sql = readFileSync(
+      "prisma/migrations/20261227010000_return_state/migration.sql",
+      "utf8",
+    ).split(";\n\n")[1];
+    await prisma.$executeRawUnsafe(sql);
+    const legacy = await prisma.agentReturn.findMany({
+      where: { shop, idempotencyKey: { startsWith: prefix + "legacy" } },
+      orderBy: { idempotencyKey: "asc" },
+    });
+    assert.deepEqual(
+      legacy.map((row) => !!row.refundAttemptedAt),
+      [false, true, false],
+    );
     const wixSession = {
       identity: { shop: wix, instanceId: wix.slice(4) },
       signedInstance: "test",
@@ -322,6 +381,7 @@ export async function checkRefundControls(shop: string, other: string) {
         shop: wix,
         automaticRefundsEnabled: true,
         returnRulesMismatch: "Check fees",
+        finalSaleCollectionIds: ["saved"],
       },
     });
     await runWixDashboardAction(wixSession, off);
@@ -330,6 +390,11 @@ export async function checkRefundControls(shop: string, other: string) {
     });
     assert.equal(wixOff.automaticRefundsEnabled, false);
     assert.equal(wixOff.returnRulesMismatch, "Check fees");
+    const unrelated = new FormData();
+    unrelated.set("returnInstructions", "Pack carefully");
+    const patch = policyEdits(wixOff, unrelated, undefined);
+    assert.equal(patch.has("collectionsEdited"), false);
+    assert.equal(patch.has("finalSaleCollectionIds"), false);
     console.log(
       "Passed independent authenticated shutoff, plan fallback, stale edits and store isolation.",
     );

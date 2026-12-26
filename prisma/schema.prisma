@@ -396,6 +396,9 @@ model AgentReturn {
   // The store's refund timing when the customer confirmed; null before it existed.
   refundTiming        String?
   itemReceivedAt      DateTime?
+  approvedRestocking  String?
+  approvedShipping    String?
+  resolvedFrom        String?
   refundAttemptedAt   DateTime?
   restockRequested    Boolean?
   // Tracking the customer entered for a return with no platform return

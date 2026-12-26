@@ -1,3 +1,4 @@
+import { refundLimits } from "../refund-limits";
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 import { adminData } from "./shopify-admin.server";
 import prisma from "../db.server";
@@ -176,12 +177,16 @@ export async function syncMerchantDirectory(
     formerAliases,
     verifiedAt: new Date(),
   };
-  const profile = await prisma.merchantDirectory.upsert({
+  const persist = (domain:string) => prisma.merchantDirectory.upsert({
     where: { shop },
     // New installations are listed by default. Updates never change the
     // merchant's listing choice.
-    create: { shop, ...data },
-    update: data,
+    create: { shop, ...data,primaryDomain:domain },
+    update: {...data,primaryDomain:domain},
+  });
+  const profile=await persist(primaryDomain).catch((error:unknown)=>{
+    if(primaryDomain===shop || (error as {code?:string})?.code!=="P2002") throw error;
+    return persist(shop);
   });
   return { ...profile, currencyCode: info.currencyCode };
 }
@@ -196,6 +201,7 @@ export async function provisionMerchant(shop: string, admin: AdminApiContext) {
     create: {
       shop,
       currencyCode: merchant.currencyCode,
+      maxAutoRefundAmount:refundLimits(merchant.currencyCode).initial,
       automaticRefundsEnabled: false,
     },
     update: {},

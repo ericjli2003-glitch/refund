@@ -1,3 +1,4 @@
+import { ShopperError } from "./services/shopper-error.server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
@@ -68,7 +69,7 @@ const securitySchemes = (scope: AgentScope) => [
   { type: "oauth2", scopes: [scope] },
 ];
 
-function toolError(error: unknown, resourceMetadataUrl: string) {
+export function toolError(error: unknown, resourceMetadataUrl: string) {
   if (error instanceof MerchantSelectionRequired) {
     return { ...json(error.detail), structuredContent: error.detail };
   }
@@ -103,16 +104,10 @@ function toolError(error: unknown, resourceMetadataUrl: string) {
       structuredContent: detail,
     };
   }
-  const message =
-    error instanceof Error &&
-    (/Prisma|Invalid `prisma|at .*\.ts:\d+/i.test(error.message) ||
-      error.name.startsWith("Prisma"))
-      ? "Return information is temporarily unavailable. Check status before retrying."
-      : error instanceof z.ZodError
-        ? "Check the requested fields, quantities and IDs, then try again."
-        : error instanceof Error
-          ? error.message
-          : "The return action failed.";
+  const message = error instanceof ShopperError ? error.message
+    : error instanceof z.ZodError ? "Check the requested fields, quantities and IDs, then try again."
+    : error instanceof CustomerAccountApiError && error.status===401 ? "Sign in to the store again."
+    : "Return information is temporarily unavailable. Check status before retrying.";
   return {
     isError: true as const,
     content: [{ type: "text" as const, text: message }],
@@ -423,7 +418,7 @@ export function createCustomerReturnsMcpServer({
         try {
           const context = await storeAccess("returns:read", input);
           if (!context.customerSubjectHash)
-            throw new Error("This customer session cannot resume drafts.");
+            throw new ShopperError("This customer session cannot resume drafts.");
           const customer = {
             shop: context.shop,
             customerSubjectHash: context.customerSubjectHash,
@@ -733,11 +728,11 @@ export function createCustomerReturnsMcpServer({
         // The short id is only ever looked up inside this customer's own
         // drafts, so it can never reach another customer's quote.
         if (!input.quoteToken && !input.quoteId)
-          throw new Error(
+          throw new ShopperError(
             "Name the quote to submit: pass the quoteId from quote_return.",
           );
         if (input.quoteId && !input.quoteToken && !customerSubjectHash)
-          throw new Error(
+          throw new ShopperError(
             "This customer session keeps no saved quote, so confirm with the quoteToken quote_return returned.",
           );
         await recordAccess({
@@ -777,7 +772,7 @@ export function createCustomerReturnsMcpServer({
                 live.shop !== shop ||
                 live.customerSubjectHash !== customerSubjectHash
               )
-                throw new Error(
+                throw new ShopperError(
                   "The connection changed. Check status before proceeding.",
                 );
             },
@@ -868,7 +863,7 @@ export function createCustomerReturnsMcpServer({
           input,
         );
         if (!customerSubjectHash)
-          throw new Error("This customer session cannot update returns.");
+          throw new ShopperError("This customer session cannot update returns.");
         await recordAccess({
           shop,
           actor: "CUSTOMER",

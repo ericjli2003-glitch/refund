@@ -558,3 +558,10 @@ test("confirming by quote id never reaches another customer's quote", async (t) 
   assert.equal(withoutAQuote.isError, true);
   assert.match(JSON.stringify(withoutAQuote.content), /Name the quote/);
 });
+
+test("tool responses provide a shopper-facing fallback",async()=>{
+  const {toolError}=await import("./mcp.server");
+  const result=toolError(new Error("Unexpected provider response: internal reference 12345"),"https://refund.test");
+  assert.match(JSON.stringify(result),/Check status/);
+  assert.doesNotMatch(JSON.stringify(result),/12345/);
+});

@@ -447,10 +447,10 @@ export async function endConnection(
     where: { connectionId, revokedAt: null },
     data: { revokedAt },
   });
+  await db.connectionEmail.deleteMany({ where: { connectionId } });
   await db.emailVerification.deleteMany({ where: { connectionId } });
   await db.agentStoreLink.deleteMany({ where: { connectionId } });
   await db.agentStoreLinkRequest.deleteMany({ where: { connectionId } });
-  await db.connectionEmail.deleteMany({ where: { connectionId } });
 }
 
 // Revoked connections are kept a day so a late replayed token still finds its
@@ -574,8 +574,17 @@ export async function revokeAgentGrant(publicId: string, sessionId: string) {
   });
   const owned = await customerStoreLinks(sessionId);
   const unlinked = owned
-    ? await prisma.agentStoreLink.deleteMany({
-        where: { id: publicId, ...owned },
+    ? await prisma.$transaction(async tx=>{
+        const where={id:publicId,...owned};
+        const link=await tx.agentStoreLink.findFirst({where});
+        if(!link)return {count:0};
+        await tx.$executeRaw`SELECT "id" FROM "AgentConnection" WHERE "id"=${link.connectionId} FOR UPDATE`;
+        await tx.$executeRaw`INSERT INTO "EmailStoreExclusion" ("connectionEmailId", "shop")
+          SELECT "id", ${owned.shop} FROM "ConnectionEmail"
+          WHERE "connectionId" = ${link.connectionId} ORDER BY "id" FOR UPDATE
+          ON CONFLICT DO NOTHING`;
+        await tx.emailVerification.deleteMany({where:{connectionId:link.connectionId,shop:owned.shop}});
+        return tx.agentStoreLink.deleteMany({where});
       })
     : { count: 0 };
   return { count: revoked.count + unlinked.count };

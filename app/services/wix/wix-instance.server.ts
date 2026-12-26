@@ -94,7 +94,7 @@ export function verifyWixDashboardInstance(
   return {
     instanceId: shop.slice("wix-".length),
     shop,
-    userId: optionalString(payload.uid),
+    userId: payload.aid || payload.anonymous === true ? undefined : optionalString(payload.uid),
     permissions: optionalString(payload.permissions),
     siteOwnerId: optionalString(payload.siteOwnerId),
     vendorProductId: optionalString(payload.vendorProductId),
