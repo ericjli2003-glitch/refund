@@ -1,3 +1,4 @@
+import { refundsEnabled } from "./refund-controls.server";
 import { adminData, type AdminGraphql } from "./shopify-admin.server";
 
 // Gooper.io charges through Shopify App Pricing (App Store requirement 1.2.1).
@@ -115,6 +116,23 @@ export const planSelectionPath = (appHandle: string) =>
   `shopify://admin/charges/${encodeURIComponent(appHandle)}/pricing_plans`;
 
 const requestPlans = new WeakMap<Request, Promise<PlanStatus>>();
+
+// Never grant paid dashboard access when billing fails. Only authenticated
+// loaders may offer the off-only page instead of the normal plan redirect.
+export async function authenticateDashboardAdmin(request: Request) {
+  const { authenticate } = await import("../shopify.server");
+  const context = await authenticate.admin(request);
+  try {
+    return await requireAppPlan(context, request);
+  } catch (error) {
+    if (
+      !new URL(request.url).searchParams.has("continueToPlan") &&
+      (await refundsEnabled(context.session.shop))
+    )
+      throw context.redirect("/app/refunds-off");
+    throw error;
+  }
+}
 
 // Child loaders can run independently and actions run before revalidation.
 // Check the current installation before reading merchant data or making changes.
