@@ -107,9 +107,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       prisma.$executeRaw`INSERT INTO "EmailStoreExclusion" ("connectionEmailId", "shop")
         SELECT "id", ${shop} FROM "ConnectionEmail"
         WHERE "emailHash" = ANY(${subjectHashes}::text[])
-          AND "sourceShop" IS DISTINCT FROM ${shop}
         ORDER BY "id" FOR UPDATE
         ON CONFLICT DO NOTHING`,
+      prisma.connectionEmail.updateMany({
+        where:{sourceShop:shop,emailHash:customerSubjectHash,storeLinks:{some:{shop:{not:shop}}}},
+        data:{sourceShop:null},
+      }),
       prisma.agentStoreLink.deleteMany({ where: { shop, customerSubjectHash } }),
       prisma.emailVerification.deleteMany({
         where: { shop, emailHash: customerSubjectHash },
@@ -123,7 +126,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { shop, customerSubjectHash },
       }),
       prisma.returnDraft.deleteMany({ where: { shop, customerSubjectHash } }),
-      prisma.agentReturn.deleteMany({ where: { shop, customerSubjectHash, ...inScope } }),
+      prisma.agentReturn.deleteMany({
+        where:{shop,customerSubjectHash,...inScope, OR:[
+          {status:"NOT_SUBMITTED"},{status:"RESOLVED"},
+          {refundStatus:"SUCCESS",itemReceivedAt:{not:null},status:{in:["REFUND_RECORDED","REFUND_SUBMITTED"]}}
+        ]},
+      }),
+      prisma.agentReturn.updateMany({
+        where:{shop,customerSubjectHash,...inScope},
+        data:{customerSubjectHash:"redacted-"+crypto.randomUUID(),orderName:null,
+          trackingNumber:null,trackingDeliveryId:null,trackingUrl:null,trackingPendingAt:null,failureReason:null},
+      }),
       prisma.privacyRequest.deleteMany({
         where: { shop, customerSubjectHash },
       }),

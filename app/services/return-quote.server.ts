@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import { effectivePolicy } from "./order-window.server";
 import { merchantLabel } from "./merchant-label.server";
 import type { AgentReturn } from "@prisma/client";
@@ -110,7 +111,7 @@ function checkPlatformIds(orders: OrderSelection[], shop: string) {
         order.items.some((item) => !linePattern.test(item.lineItemId)),
     )
   )
-    throw new Error(
+    throw new ShopperError(
       "Use the order and item IDs from this store's purchase list.",
     );
 }
@@ -118,7 +119,7 @@ function checkPlatformIds(orders: OrderSelection[], shop: string) {
 function parseQuoteInput(input: unknown) {
   const parsed = quoteInputSchema.safeParse(input);
   if (!parsed.success)
-    throw new Error(
+    throw new ShopperError(
       parsed.error.issues.find((issue) => issue.code === "custom")?.message ??
         "Check the order IDs, product names and quantities. Use only the fields listed for this tool.",
     );
@@ -138,21 +139,21 @@ export function basketFromInput(
       : [{ orderId: raw.orderId!, items: raw.items! }]);
   checkPlatformIds(orders, shop);
   if (orders.length > MAX_ORDERS)
-    throw new Error(`A return can hold at most ${MAX_ORDERS} orders.`);
+    throw new ShopperError(`A return can hold at most ${MAX_ORDERS} orders.`);
   if (new Set(orders.map((order) => order.orderId)).size !== orders.length)
-    throw new Error("Each order can appear only once in a return.");
+    throw new ShopperError("Each order can appear only once in a return.");
   if (
     orders.reduce((count, order) => count + order.items.length, 0) >
     MAX_BASKET_ITEMS
   )
-    throw new Error(`A return can hold at most ${MAX_BASKET_ITEMS} items.`);
+    throw new ShopperError(`A return can hold at most ${MAX_BASKET_ITEMS} items.`);
   return orders;
 }
 
 const MONEY = /^-?\d+(\.\d{1,6})?$/;
 const micros = (amount: string) => {
   if (!MONEY.test(amount))
-    throw new Error(
+    throw new ShopperError(
       "Shopify returned an invalid amount. Nothing was submitted.",
     );
   const negative = amount.startsWith("-");
@@ -176,9 +177,9 @@ export function addMoney(
   values: Array<{ amount: string; currencyCode: string }>,
 ) {
   const [first] = values;
-  if (!first) throw new Error("There is nothing to add up.");
+  if (!first) throw new ShopperError("There is nothing to add up.");
   if (values.some((value) => value.currencyCode !== first.currencyCode))
-    throw new Error(
+    throw new ShopperError(
       "Those orders were paid in different currencies, so they need separate returns.",
     );
   const places = Math.max(
@@ -230,16 +231,16 @@ function authenticatedQuote(token: string, shop: string, subject: string) {
         ]
       : []);
   if (!orders.length)
-    throw new Error("This quote has no items. Request a new quote.");
+    throw new ShopperError("This quote has no items. Request a new quote.");
   if (quote.shop !== shop || quote.subject !== subject)
-    throw new Error("This quote belongs to a different customer or store.");
+    throw new ShopperError("This quote belongs to a different customer or store.");
   checkPlatformIds(orders, shop);
   return { ...quote, orders };
 }
 
 function assertUnexpired(expiresAt: number, now = Date.now()) {
   if (expiresAt <= now)
-    throw new Error(
+    throw new ShopperError(
       "This quote expired. Check return status before requesting a new quote.",
     );
 }
@@ -297,14 +298,14 @@ export async function createReturnQuote(
   for (const selection of selections) {
     const order = orders.find((entry) => entry.id === selection.orderId);
     if (!order)
-      throw new Error(
+      throw new ShopperError(
         "That order is not available in your authenticated account.",
       );
     const age = (Date.now() - Date.parse(order.processedAt)) / 86_400_000;
     if (!Number.isFinite(age))
-      throw new Error("Shopify did not provide a valid purchase date.");
+      throw new ShopperError("Shopify did not provide a valid purchase date.");
     if (policy?.automaticRefundsEnabled && age > policy.returnWindowDays)
-      throw new Error(
+      throw new ShopperError(
         `Order ${merchantLabel(order.name)} is outside the store's ${policy.returnWindowDays}-day automatic return window.`,
       );
     await withReturnOrderLock(shop, order.id, (tx) =>
@@ -324,7 +325,7 @@ export async function createReturnQuote(
         (available.find((entry) => entry.lineItem.id === item.lineItemId)
           ?.quantity ?? 0)
       )
-        throw new Error(
+        throw new ShopperError(
           `An item or quantity chosen from order ${merchantLabel(order.name)} is not currently returnable.`,
         );
     }
@@ -338,7 +339,7 @@ export async function createReturnQuote(
         ),
       })
     )
-      throw new Error(
+      throw new ShopperError(
         `Some of the items chosen from order ${merchantLabel(order.name)} were already refunded to you through Gooper, so they can't be refunded again.`,
       );
     const calculation = await calculateReturn(
@@ -347,7 +348,7 @@ export async function createReturnQuote(
       order,
       selection.items,
     );
-    if (submissionAvailable)
+    if (submissionAvailable || isWixStore(shop))
       await checkPayment(
         shop,
         order.id,
@@ -389,7 +390,7 @@ export async function createReturnQuote(
     policy &&
     policyAmount.currencyCode !== policy.currencyCode
   )
-    throw new Error(
+    throw new ShopperError(
       `This store's automatic-refund policy is configured for ${policy.currencyCode}, but its Shopify currency is ${policyAmount.currencyCode}. Nothing was submitted.`,
     );
   if (
@@ -397,7 +398,7 @@ export async function createReturnQuote(
     policy &&
     moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)
   ) {
-    throw new Error(
+    throw new ShopperError(
       `This amount is outside the store's automatic-refund limit: ${policyAmount.amount} ${policyAmount.currencyCode}, compared with the ${policy.maxAutoRefundAmount} ${policy.currencyCode} maximum. Nothing was submitted.`,
     );
   }
@@ -658,11 +659,11 @@ export async function submitReturnQuote(
   const customerSubjectHash = customerIdentityHash(customerId);
   const quote = authenticatedQuote(quoteToken, shop, customerSubjectHash);
   if (quoteId && quoteId !== quote.id)
-    throw new Error(
+    throw new ShopperError(
       "The quote ID and token disagree. Check the saved quote before confirming.",
     );
   if (!quote.submissionAvailable)
-    throw new Error(
+    throw new ShopperError(
       "This estimate cannot submit a return or refund. Contact the merchant for approval.",
     );
   const replay = await replaySavedQuote(
@@ -679,7 +680,7 @@ export async function submitReturnQuote(
       !policy?.automaticRefundsEnabled ||
       refundTimingOf(policy.refundTiming) !== quote.refundTiming
     )
-      throw new Error(
+      throw new ShopperError(
         "The store's refund policy changed. Nothing was submitted. Check the current policy.",
       );
     // A per-order check alone would allow a basket over a newly lowered
@@ -688,7 +689,7 @@ export async function submitReturnQuote(
     for (const selection of quote.orders) {
       const order = orders.find((order) => order.id === selection.orderId);
       if (!order)
-        throw new Error(
+        throw new ShopperError(
           "This order is no longer available. Check return status.",
         );
       const calculation = await calculateReturn(
@@ -709,7 +710,7 @@ export async function submitReturnQuote(
       current.currencyCode !== policy.currencyCode ||
       moneyIsAbove(current.amount, policy.maxAutoRefundAmount)
     )
-      throw new Error(
+      throw new ShopperError(
         "This basket exceeds the store's current automatic refund limit per request. Nothing was submitted.",
       );
   }
@@ -752,7 +753,7 @@ export async function submitReturnQuote(
         record.status !== "NOT_SUBMITTED"
       ) {
         if (!basket && record.status === "NEEDS_ATTENTION")
-          throw new Error(describeRefundProgress(record).message);
+          throw new ShopperError(describeRefundProgress(record).message);
         submitted.push(savedOrder(record));
         continue;
       }

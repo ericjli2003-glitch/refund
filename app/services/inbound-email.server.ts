@@ -98,6 +98,7 @@ export function parseInboundEmailEvent(
 export type ReceivedEmail = {
   from: string;
   to: string[];
+  reply_to?: string[];
   subject: string;
   html: string | null;
   text: string | null;
@@ -120,6 +121,7 @@ export async function fetchReceivedEmail(
   const body = (await response.json()) as {
     from: string;
     to: string[];
+  reply_to?: string[];
     subject: string;
     html: string | null;
     text: string | null;
@@ -127,6 +129,7 @@ export async function fetchReceivedEmail(
   };
   return {
     from: body.from,
+    reply_to:Array.isArray(body.reply_to)?body.reply_to.filter(v=>typeof v==="string"):[],
     to: Array.isArray(body.to)
       ? body.to.filter((value) => typeof value === "string")
       : [],
@@ -145,11 +148,11 @@ const singleLine = (value: string) =>
 
 function mailbox(value: string) {
   if (!value || /[\p{Cc}\p{Cf}]/u.test(value)) return null;
-  const address = value.trim().match(/^(?:[^<>@]*<([^<>]+)>|([^<>]+))$/);
+  const address = value.trim().match(/^(?:[^<>]*<([^<>]+)>|([^<>]+))$/);
   const email = address?.[1] ?? address?.[2];
   return email &&
     isEmailAddress(email) &&
-    /^[a-z0-9._%+'-]+@[a-z0-9.-]+$/i.test(email)
+    /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+$/i.test(email)
     ? email
     : null;
 }
@@ -161,11 +164,10 @@ export function skipForward(
 ) {
   const sender = mailbox(email.from)?.toLowerCase();
   return (
-    !email.to?.length ||
     forwardTo.toLowerCase().endsWith("@" + domain) ||
     sender === forwardTo.toLowerCase() ||
     sender === "forwarder@" + domain ||
-    email.to.some(
+    email.to?.some(
       (to) => mailbox(to)?.toLowerCase() === forwardTo.toLowerCase(),
     ) ||
     /^\[Gooper\.io forwarded\]/i.test(singleLine(email.subject))
@@ -178,10 +180,11 @@ export function buildForwardPayload(
   fromDomain: string,
 ) {
   const receivedAt = singleLine(email.to?.[0] || "unknown recipient");
-  const reply = mailbox(email.from);
+  const reply = (email.reply_to?.length===1 && mailbox(email.reply_to[0])) || mailbox(email.from);
   const text = [
     `Forwarded from ${receivedAt}`,
     `Original sender: ${singleLine(email.from)}`,
+    ...(reply ? [`Reply address: ${reply}`] : []),
     "External message. The sender and contents have not been verified.",
     ...(email.attachments?.length
       ? [

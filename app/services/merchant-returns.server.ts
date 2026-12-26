@@ -35,6 +35,7 @@ export async function returnPage(shop: string, archived: boolean, url: URL) {
       updatedAt: true,
       status: true,
       returnId: true,
+      refundAttemptedAt: true,
       refundId: true,
       refundStatus: true,
       amount: true,

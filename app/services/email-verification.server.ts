@@ -24,7 +24,7 @@ import {
   unseal,
 } from "./customer-security.server";
 import { maskEmail, normalizeEmail } from "./email-address.server";
-import { emailConfigured, escapeHtml, sendEmail } from "./email.server";
+import { emailConfigured, EmailRefused, escapeHtml, sendEmail } from "./email.server";
 import { resolveMerchant } from "./merchant-directory.server";
 import { reserveEmail } from "./email-send-window.server";
 import { merchantLabel } from "./merchant-label.server";
@@ -95,19 +95,21 @@ export async function startEmailVerification(
     select: { clientId: true },
   });
   if (!connection) return emailUnavailable(store);
-  if ((await reserveEmail(email, { connectionId, shop: store.shop }, now)) !== "reserved")
-    return {
-      status: "try_again_later" as const,
-      merchant: store,
-      nextStep:
-        "Gooper.io has sent a few confirmation emails already. Let the customer know kindly that the most recent email still works for 20 minutes, or that they can try again in about an hour.",
-    };
   let hasOrders: boolean;
   try {
     hasOrders = await hasOrdersForEmail(store.shop, email, admin);
   } catch (error) {
     return orderLookupDenied(error) ? storeNotReady(store) : lookupUnavailable(store);
   }
+  const reservation=await reserveEmail(email, { connectionId, shop: store.shop }, now);
+  if(reservation==="blocked") return emailUnavailable(store);
+  if (typeof reservation!=="function")
+    return {
+      status: "try_again_later" as const,
+      merchant: store,
+      nextStep:
+        "Gooper.io has sent a few confirmation emails already. Let the customer know kindly that the most recent email still works for 20 minutes, or that they can try again in about an hour.",
+    };
   const raw = randomToken();
   const id = digest(raw);
   const matchNumber = randomInt(10, 100);
@@ -157,7 +159,12 @@ export async function startEmailVerification(
             idempotencyKey: id,
           },
     );
-  } catch {
+  } catch (error) {
+    if(error instanceof EmailRefused){
+      await prisma.emailVerification.deleteMany({where:{id}});
+      await reservation();
+      return emailUnavailable(store);
+    }
     // A lost provider response can still mean a delivered, usable link.
     return emailUnavailable(store);
   }

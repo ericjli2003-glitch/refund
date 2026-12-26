@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import * as z from "zod/v4";
 
 import type { ReturnableOrder } from "./automatic-return.server";
@@ -174,7 +175,7 @@ export function exactConversationMerchant(input: string, name: string) {
   }
 }
 
-export class MerchantUnresolved extends Error {}
+export class MerchantUnresolved extends ShopperError {}
 
 export class MerchantSelectionRequired extends Error {
   constructor(
@@ -239,35 +240,35 @@ export function resolveReturning(
   for (const entry of returning) {
     const product = entry.product.trim();
     if (!product)
-      throw new Error("Name the product the customer is sending back.");
+      throw new ShopperError("Name the product the customer is sending back.");
     const named = entry.order?.trim();
     let searched = orders;
     if (named) {
       const wanted = orderKey(named);
       searched = orders.filter((order) => orderKey(order.name) === wanted);
       if (!searched.length)
-        throw new Error(
+        throw new ShopperError(
           `This customer has no returnable order ${merchantLabel(named)} at this store. Check return status and the return window. Never substitute another order.`,
         );
     }
     const matches = candidates(searched, product);
     if (!matches.length) {
-      throw new Error(
+      throw new ShopperError(
         named
           ? "That item is not returnable on this order. Check return status for an existing return. Never substitute another order."
           : `Nothing called "${merchantLabel(product)}" is returnable for this customer at this store. Use find_returnable_items to see what is.`,
       );
     }
     if (matches.length > 1)
-      throw new Error(
+      throw new ShopperError(
         `More than one returnable item matches "${merchantLabel(product)}": ${describe(matches)}. Ask the customer which one they mean; if their words can't tell the items apart, take the one they pick from find_returnable_items and pass it as orders with items.`,
       );
     const [match] = matches;
     if(!searched.some(o=>o.id===match.orderId && o.returnInformation.returnableLineItems.nodes.some(n=>n.quantity>0 && n.lineItem.id===match.lineItemId)))
-      throw new Error("That item is not returnable. Check return status or ask the store. Never substitute another product.");
+      throw new ShopperError("That item is not returnable. Check return status or ask the store. Never substitute another product.");
     const items = chosen.get(match.orderId) ?? new Map<string, number>();
     if (items.has(match.lineItemId))
-      throw new Error(
+      throw new ShopperError(
         `"${merchantLabel(match.title)}" on order ${merchantLabel(match.orderName)} is listed twice. List it once, with the total quantity.`,
       );
     items.set(match.lineItemId, entry.quantity ?? 1);

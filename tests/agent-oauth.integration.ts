@@ -718,6 +718,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         "fetch",
         async (input: string | URL | Request, init?: RequestInit) => {
           if (String(input) === "https://api.resend.com/emails") {
+            if(refuseOnce){refuseOnce=false;return new Response(null,{status:422});}
             emails.push(JSON.parse(String(init?.body)));
             return Response.json({ id: "ci" });
           }
@@ -725,6 +726,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           return realFetch(input, init);
         },
       );
+      let refuseOnce=false;
       const emailStep = async (flow: Flow, body: Record<string, string>) => {
         const url = `https://refund.test/agent/authorize/${flow.rawId}`;
         const result = await consentAction({
@@ -770,6 +772,10 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         const reviewer = await start("returns:read", { resource: endpoint });
         const other = await start("returns:read", { resource: endpoint });
         const before = emails.length;
+        assert.equal((await emailStep(reviewer,{intent:"send",email:"test@Gooper.io"})).ok,false);
+        refuseOnce=true;
+        assert.equal((await emailStep(reviewer,{intent:"send",email:address})).ok,false);
+        assert.equal(await prisma.consentEmailCheck.count({where:{requestId:reviewer.flow.id}}),0);
         assert.ok((await emailStep(reviewer, { intent: "send", email: address })).ok);
         assert.equal(emails.length, before + 1);
         const mail = emails[before];
@@ -1179,7 +1185,9 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         value.name.includes("all-stores connection"),
       );
       assert.ok(listed);
+      const emailCount=await prisma.connectionEmail.count({where:{connectionId}});
       assert.equal((await revokeAgentGrant(listed.id, linkSessionId)).count, 1);
+      assert.equal(await prisma.emailStoreExclusion.count({where:{shop,connectionEmail:{connectionId}}}),emailCount);
       await assert.rejects(
         connectionStore(connectionId, shop),
         StoreLinkRequiredError,

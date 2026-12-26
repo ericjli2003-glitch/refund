@@ -23,6 +23,7 @@ class LimitReached extends Error {
 // locks in the same order, including keys from a rolling deploy. Charge
 // before delivery, even on a lost reply. No network calls under lock.
 export async function reserveEmail(email: string, source: Source, now: number) {
+  if (/@gooper\.io\.?$/i.test(email.trim())) return "blocked" as const;
   const address = deliveryAddress(email);
   const budgets: Array<[string, number, number?]> = [[`address:${address}`, 5]];
   if ("requestId" in source)
@@ -73,7 +74,25 @@ export async function reserveEmail(email: string, source: Source, now: number) {
         });
       }
     });
-    return "reserved" as const;
+    // Release one occurrence per bucket only after a definitive refusal.
+    const charged = buckets.map((b) => b.keys[0]).sort();
+    return async () => {
+      await prisma.$transaction(async (tx) => {
+        for (const key of charged) {
+          const [row] = await tx.$queryRaw<
+            { sentAt: Date[] }[]
+          >`SELECT "sentAt" FROM "EmailSendWindow" WHERE "key"=${key} FOR UPDATE`;
+          const index =
+            row?.sentAt.findIndex((date) => date.getTime() === now) ?? -1;
+          if (index < 0) continue;
+          row.sentAt.splice(index, 1);
+          await tx.emailSendWindow.update({
+            where: { key },
+            data: { sentAt: row.sentAt },
+          });
+        }
+      });
+    };
   } catch (error) {
     if (error instanceof LimitReached) return error.reason;
     throw error;

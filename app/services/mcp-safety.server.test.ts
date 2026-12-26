@@ -1,3 +1,4 @@
+import { refundLimits } from "../refund-limits";
 import { customerAccountGraphql, CustomerAccountApiError } from "./customer-account.server";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -128,4 +129,11 @@ test("customer request reports a retryable response once", async (t) => {
     (e: unknown) => e instanceof CustomerAccountApiError && e.status === 429 && e.rejected,
   );
   assert.equal(writes, 1);
+});
+
+test("refund settings use shop currency amounts",()=>{
+  assert.equal(refundLimits("JPY").initial,"10000.00");
+  assert.equal(refundLimits("KRW").initial,"100000.00");
+  assert.ok(refundLimits("KRW").maximum>100000);
+  assert.equal(refundLimits("USD").initial,"100.00");
 });

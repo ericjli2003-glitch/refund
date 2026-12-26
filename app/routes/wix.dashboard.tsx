@@ -1,3 +1,4 @@
+import { refundLimits } from "../refund-limits";
 import type { ReactNode } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
@@ -455,7 +456,7 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
                 name="maxAutoRefundAmount"
                 type="number"
                 min={0.01}
-                max={100000}
+                max={refundLimits(policy.currencyCode).maximum}
                 step={0.01}
                 required
                 defaultValue={policy.maxAutoRefundAmount}

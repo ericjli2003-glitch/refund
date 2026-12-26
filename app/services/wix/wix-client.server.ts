@@ -65,7 +65,7 @@ async function wixError(response: Response, what: string) {
   }
   const requestId = response.headers.get("x-wix-request-id");
   const status = response.status;
-  const rejected = status >= 400 && status < 500 && status !== 409 && status !== 429;
+  const rejected = status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
   return new WixApiError(
     `${what} failed with status ${status}${code ? ` (${code})` : ""}${detail ? `: ${detail}` : ""}${requestId ? ` [request ${requestId.slice(0, 80)}]` : ""}`,
     status,

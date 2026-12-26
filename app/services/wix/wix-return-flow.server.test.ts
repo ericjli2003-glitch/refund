@@ -78,6 +78,7 @@ test("an immediate Wix return refunds now without restocking", async (t) => {
   await submitWixReturn({ record: record(), items, confirmed, api, deps });
   assert.equal(refunds.length, 1);
   assert.deepEqual(refunds[0], {
+    approvedRestocking:undefined,approvedShipping:undefined,beforePayment:refunds[0].beforePayment,
     shop,
     orderId: "order-1",
     items,
@@ -178,7 +179,10 @@ test("a retry of an on-receipt return whose item isn't back refunds nothing", as
   assert.equal(refunds.length, 1);
   assert.equal(refunds[0].restock, true);
   assert.equal(refunds[0].idempotencyKey, "key-1");
-  assert.equal(refunds[0].reconcileOnly, true);
+  assert.equal(typeof refunds[0].beforePayment,"function");
+  await retryWixReturn(record({refundAttemptedAt:new Date()}),items,api,deps);
+  assert.equal(refunds[1].reconcileOnly,true);
+  assert.equal(refunds[1].beforePayment,undefined);
 });
 
 test("a refund Wix reports as only partly processed needs the merchant's attention", async (t) => {

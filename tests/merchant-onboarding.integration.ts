@@ -20,7 +20,7 @@ assert.ok(
 const prefix = `onboarding-${randomUUID()}`;
 const shops = [`${prefix}.myshopify.com`, `${prefix}-duplicate.myshopify.com`];
 const name = `Demo ${randomUUID()}`;
-const admin = (shop: string) =>
+const admin = (shop: string,host=shop,currencyCode="CAD") =>
   ({
     graphql: async () =>
       Response.json({
@@ -28,8 +28,8 @@ const admin = (shop: string) =>
           shop: {
             myshopifyDomain: shop,
             name,
-            currencyCode: "CAD",
-            primaryDomain: { host: shop },
+            currencyCode,
+            primaryDomain: { host },
           },
         },
       }),
@@ -47,6 +47,11 @@ try {
     });
     await provisionMerchant(shop, admin(shop));
   }
+  const host=prefix+".example.com";
+  await provisionMerchant(shops[0],admin(shops[0],host));
+  const moved=await provisionMerchant(shops[1],admin(shops[1],host));
+  assert.equal(moved.primaryDomain,shops[1]);
+  await provisionMerchant(shops[0],admin(shops[0]));
   const policy = await prisma.storePolicy.findUniqueOrThrow({
     where: { shop: shops[0] },
   });

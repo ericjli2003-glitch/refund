@@ -1,3 +1,4 @@
+import { refundLimits } from "../../refund-limits";
 import { carrierUrl } from "../carrier-url.server";
 import { WIX_INSTANCE_FIELD } from "../../wix-dashboard-fields";
 import prisma from "../../db.server";
@@ -129,7 +130,7 @@ export async function requireWixDashboardSession(
   }
   // The store key must be the one this instance maps to, whatever the
   // verifier returned alongside it.
-  if (!identity?.instanceId) throw unauthorized();
+  if (!identity?.instanceId || !identity.userId?.trim() || identity.userId.toLowerCase()==="anonymous" || identity.permissions !== "OWNER") throw unauthorized();
   let shop: string;
   try {
     shop = wixStoreKey(identity.instanceId);
@@ -333,7 +334,7 @@ export async function loadWixDashboard(
           updatedAt: undefined,
           automaticRefundsEnabled: false,
           returnWindowDays: 30,
-          maxAutoRefundAmount: "100.00",
+          maxAutoRefundAmount: refundLimits(installation.currencyCode).initial,
           currencyCode: installation.currencyCode ?? null,
           returnInstructions: null as string | null,
           returnPolicyUrl: null as string | null,

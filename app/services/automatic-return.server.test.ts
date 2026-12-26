@@ -6,6 +6,8 @@ import {
   canRemoveReturn,
   canRetryReturn,
   resolveInShopify,
+  reopenReturn,
+  canResolveReturn,
   executeAutomaticReturn,
   getReturnableOrders,
   processApprovedReturn,
@@ -966,7 +968,7 @@ test("idle claims are recoverable, active rows and pending payments never archiv
   assert.equal(canArchiveReturn({ ...archivable, refundStatus: "PENDING" }), false);
   const updates = mockRecords(t);
   await resolveInShopify(SHOP, "agent-return-1");
-  assert.deepEqual(updates.at(-1), { status: "RESOLVED" });
+  assert.deepEqual(updates.at(-1), { status: "RESOLVED", resolvedFrom: "NEEDS_ATTENTION" });
   assert.equal(canArchiveReturn({ ...archivable, status: "RESOLVED", refundId: null }), true);
 });
 
@@ -1017,4 +1019,41 @@ test("processing handles a busy response once", async t=>{
   await assert.rejects(approvedReturn(api.admin,false),/temporarily busy/);
   assert.equal(api.names().filter(n=>n==="ProcessAutomaticReturn").length,1);
   assert.equal(writes.at(-1)?.refundAttemptedAt,null);
+});
+
+test("reopening restores merchant review without sending a payment", async (t) => {
+  assert.equal(canResolveReturn({ status: "AWAITING_ITEM" }), false);
+  const updates = mockRecords(t, { status: "RESOLVED" });
+  await reopenReturn(SHOP, "agent-return-1");
+  assert.deepEqual(updates.at(-1), { status:"NEEDS_ATTENTION", archivedAt:null, resolvedFrom:null });
+});
+
+test("inventory details can be read again", async (t) => {
+  const updates = mockRecords(t, { status:"REFUND_SUBMITTED", refundTiming:"IMMEDIATE", refundId:REFUND });
+  const shopify = fakeShopify({ReturnDetailsForProcessing:()=>{throw new Error("busy");}});
+  await assert.rejects(receiveReturnedItems(SHOP,"agent-return-1",shopify.admin));
+  assert.equal(updates.at(-1)?.itemReceivedAt,null);
+  assert.equal(updates.at(-1)?.restockRequested,null);
+});
+
+test("declined local requests have no remote dependencies", async (t) => {
+  mockRecords(t,{status:"NOT_SUBMITTED",returnId:null});
+  mockDelegate(t,prisma.agentReturn,"deleteMany",async()=>({count:1}));
+  const shopify=fakeShopify({});
+  await removeUnsubmittedReturn(SHOP,"agent-return-1",shopify.admin);
+  assert.deepEqual(shopify.names(),[]);
+});
+
+test("a declined record can be cleared after checking the order",async(t)=>{
+  mockRecords(t,{returnStatus:"DECLINED"});
+  mockDelegate(t,prisma.agentReturn,"deleteMany",async()=>({count:1}));
+  const shopify=fakeShopify({ReturnStatusForRetry:status("DECLINED"),OrderRefundsForReturn:()=>({order:{refunds:[]}})});
+  await removeUnsubmittedReturn(SHOP,"agent-return-1",shopify.admin);
+  assert.deepEqual(shopify.names(),["ReturnStatusForRetry","OrderRefundsForReturn"]);
+});
+
+test("Wix can recover an idle reservation",()=>{
+  const row={...archivable,shop:"wix-0f8a7c1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b",returnId:null,refundId:null,status:"IN_PROGRESS"};
+  assert.ok(canRetryReturn({...row,updatedAt:new Date(Date.now()-360000)}));
+  assert.equal(canRetryReturn({...row,updatedAt:new Date()}),false);
 });

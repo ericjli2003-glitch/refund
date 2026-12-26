@@ -25,7 +25,7 @@ const escapeHtml = (value: string) =>
 // text itself is the marker.
 const POLICY_LEAD = "Returns through Gooper.io:";
 const POLICY_PARAGRAPH =
-  /<p\b[^>]*>(?:(?!<\/p>)[\s\S])*?Returns through Gooper\.io:(?:(?!<\/p>)[\s\S])*?<\/p>\s*/i;
+  /(<p\b[^>]*>)?((?:<strong>)?Returns through Gooper\.io:(?:<\/strong>)? This store handles returns and refunds through Gooper\.io\. Start a return at <a\b[^>]*>[^<]*<\/a>\.[^<>]*?Refunds go to the original payment method, after the customer confirms the exact items and amount\.)(<\/p>\s*)?/i;
 
 export function refundPolicyParagraph(shop: string) {
   const origin = appOrigin();
@@ -34,13 +34,13 @@ export function refundPolicyParagraph(shop: string) {
 }
 
 export function policyWithGooperParagraph(body: string, paragraph: string) {
-  return POLICY_PARAGRAPH.test(body)
-    ? body.replace(POLICY_PARAGRAPH, `${paragraph}\n`)
-    : `${paragraph}\n${body}`;
+  return `${paragraph}\n${policyWithoutGooperParagraph(body)}`;
 }
 
 export const policyWithoutGooperParagraph = (body: string) =>
-  body.replace(POLICY_PARAGRAPH, "");
+  body.replace(POLICY_PARAGRAPH, (_, open, _copy, close) =>
+    open && close ? "" : open || close || "",
+  );
 
 export const hasGooperParagraph = (body: string | null | undefined) =>
   Boolean(body && POLICY_PARAGRAPH.test(body));

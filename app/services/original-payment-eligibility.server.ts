@@ -30,8 +30,11 @@ export async function assertOriginalPayment(
   expectedRefund: Money,
   admin?: AdminGraphql,
 ) {
-  // Wix checks the order's payment and refundability in calculateWixReturn.
-  if (isWixStore(shop)) return;
+  if (isWixStore(shop)) {
+    const {checkWixPayment}=await import("./wix/wix-returns.server");
+    const {wixApiFor}=await import("./wix/wix-client.server");
+    return checkWixPayment(await wixApiFor(shop),orderId,expectedRefund);
+  }
   const unavailable =
     "This order's original payment can't be verified for an automatic refund. Contact the store. Nothing was submitted.";
   const { order } = await adminData<{

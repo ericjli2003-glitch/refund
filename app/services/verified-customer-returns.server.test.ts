@@ -95,7 +95,7 @@ const order = {
           quantity: 2,
           lineItem: {
             id: "gid://shopify/LineItem/1",
-            presentmentTitle: "Shirt",
+            presentmentTitle: "Shirt - Blue / M",
             currentTotalPrice: money("40.00"),
           },
         },
@@ -120,7 +120,7 @@ test("a verified customer's orders come only from their own account, without fin
                 nodes: [
                   {
                     id: "gid://shopify/LineItem/1",
-                    title: "Shirt",
+                    title: "Shirt", variantTitle:"Blue / M",
                     product: { id: "gid://shopify/Product/1" },
                     discountedTotalSet: { presentmentMoney: money("40.00") },
                   },
@@ -154,6 +154,8 @@ test("a verified customer's orders come only from their own account, without fin
     throw new Error(`Unexpected query: ${query}`);
   });
   const result = await verifiedCustomerOrders(shop, { customerId }, admin);
+  assert.match(calls[0].query,/variantTitle/);
+  assert.equal(result.orders[0].lineItems?.nodes[0].presentmentTitle,"Shirt - Blue / M");
   assert.equal(calls[0].variables.query, "customer_id:42");
   assert.equal(calls[0].variables.withProducts, true);
   // Another customer's order is dropped even if the search returned it.
