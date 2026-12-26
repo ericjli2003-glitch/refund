@@ -294,8 +294,11 @@ async function reservedUnits(shop: string, orderIds: string[], exceptKey?: strin
     where: {
       shop,
       orderId: { in: orderIds },
-      refundId: null,
-      status: { in: IN_FLIGHT },
+      OR: [
+        { status: { in: IN_FLIGHT } },
+        { status: { in: ["REFUND_SUBMITTED", "REFUND_RECORDED"] },
+          OR: [{ refundStatus: null }, { refundStatus: { not: "SUCCESS" } }] },
+      ],
       ...(exceptKey ? { NOT: { idempotencyKey: exceptKey } } : {}),
     },
     select: { orderId: true, requestedLineItems: true },
@@ -365,11 +368,10 @@ async function returnableOrders(
               orderShipped === "ALL" ? ordered : orderShipped?.get(line.id) ?? 0;
             // Refunded units may be ones that never shipped, so this errs on
             // the side of returning fewer.
-            const quantity = Math.max(
-              0,
-              Math.min(available, ordered - refunded, sent - refunded) -
-                (reserved.get(`${order.id}:${line.id}`) ?? 0),
-            );
+            // Even one unresolved unit blocks the line: the customer may
+            // be repeating a request whose refund response was lost.
+            if (reserved.has(`${order.id}:${line.id}`)) return [];
+            const quantity = Math.min(available, ordered - refunded, sent - refunded);
             if (quantity < 1) return [];
             const productId = productIdOf(line);
             if (productId && excluded.has(productId)) {
@@ -674,11 +676,10 @@ function findEarlierRefund(
       return !Number.isFinite(created) || created >= notBefore.getTime() - 60_000;
     });
     if (
-      since.some((refund) =>
-        [...(refund.details?.items ?? []), ...(refund.details?.lineItems ?? [])].some(
-          (line) => line.lineItemId && lines.has(line.lineItemId),
-        ),
-      )
+      since.some((refund) => {
+        const items = [...(refund.details?.items ?? []), ...(refund.details?.lineItems ?? [])];
+        return !items.length || items.some(line => !line.lineItemId || lines.has(line.lineItemId));
+      })
     )
       throw new Error(
         "This order was refunded in Wix after the customer's request. Gooper.io issued no further refund; check the order in Wix.",
@@ -834,6 +835,7 @@ export async function refundWixReturn(
     // When the customer asked for this return. A refund of these items made
     // since then outside this return stops this one.
     notBefore?: Date;
+    reconcileOnly?: boolean;
   },
   api: WixApi,
 ): Promise<{ refundId: string; status: WixRefundStatus }> {
@@ -844,6 +846,8 @@ export async function refundWixReturn(
   const transactions = await orderTransactionsOf(api, input.orderId);
   const earlier = findEarlierRefund(transactions, reference, input.items, input.notBefore);
   if (earlier) return earlier;
+  if (input.reconcileOnly)
+    throw new Error("Wix has not confirmed this refund. Check the order in Wix. No additional payment was requested.");
   assertNoStoredValuePayments(transactions);
 
   const paymentRefunds = await prepareRefund(input, api).catch((error: unknown) => {

@@ -336,7 +336,7 @@ export async function startFundedCaseFromOrder(input: {
     0,
   );
   const alreadyFunded = (await reservedFundedUnits(shop, orderId))
-    .filter((units) => units.lineItemId === lineItemId && !units.shopifyReturnId)
+    .filter((units) => units.lineItemId === lineItemId)
     .reduce((sum, units) => sum + units.quantity, 0);
   if (quantity > available - alreadyFunded)
     throw new FundedConflictError(
@@ -364,17 +364,16 @@ export async function startFundedCaseFromOrder(input: {
         ]),
       );
     },
-  });
-  await createFundedSandbox(shop, caseId, currency.data, {
-    amountMinor,
-    order: { orderId, orderName: order.name, lineItemId, title: line.title, quantity },
+    createCase: transaction => createFundedSandbox(shop, caseId, currency.data, {
+      amountMinor,
+      order: { orderId, orderName: order.name, lineItemId, title: line.title, quantity },
+    }, transaction),
   });
   const returnId = await attachShopifyReturn({ admin: input.admin, shop, caseId });
   return { caseId, returnId };
 }
 
-// Gives funded units back when no Gooper money went out (no payout requested,
-// or the payout is confirmed failed). The units are released in Gooper's
+// Gives funded units back before a payout request. The units are released in Gooper's
 // records first; only then is the Shopify return cancelled. If the cancel
 // fails, Shopify still holds the units, which can't cause a double payment,
 // and the merchant is told to cancel the return in Shopify.

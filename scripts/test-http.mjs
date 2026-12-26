@@ -214,6 +214,16 @@ try {
     lookup.merchants[0].returnPage,
     `https://refund.test/stores/${shop}`,
   );
+  for(const path of ["/stores","/webhooks/refunds"]){
+    const limit=path==="/stores"?300000:5400000;
+    const huge=await fetch("http://127.0.0.1:3037"+path,{method:"POST",body:"x".repeat(limit)});
+    assert.equal(huge.status,413);
+  }
+  const chunked=await fetch("http://127.0.0.1:3037/stores",{
+    method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},duplex:"half",
+    body:(async function* chunks(){yield "q=";for(let i=0;i<5;i++)yield "a".repeat(60000);})()
+  });
+  assert.equal(chunked.status,413);
   const reportingUrl = "http://127.0.0.1:3037/api/merchant-discovery-failure";
   const beforeDrafts = await prisma.returnDraft.count();
   for (let attempt = 0; attempt < 2; attempt++) {

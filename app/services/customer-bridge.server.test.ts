@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
+import { assertOriginalPayment } from "./original-payment-eligibility.server";
 import {
   customerIdentityHash,
   digest,
@@ -31,8 +32,6 @@ import { getReturnSession, saveReturnQuote } from "./return-draft.server";
 
 process.env.SHOPIFY_API_SECRET ||= "test-secret";
 process.env.SHOPIFY_API_KEY ||= "test-key";
-// Production requires HTTPS even when the surrounding CI job uses localhost.
-process.env.SHOPIFY_APP_URL = "https://refund.test";
 
 // Prisma delegates are proxies without method descriptors; mock their callable
 // properties directly and restore them after each test.
@@ -49,6 +48,11 @@ function mockDelegate(
     Reflect.set(target, name, original);
   });
   return mock;
+}
+
+function mockLock(t: TestContext) {
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => unknown) => run(prisma));
+  mockDelegate(t, prisma, "$executeRaw", async () => 1);
 }
 
 test("customer tokens are encrypted and bound to their store and session", () => {
@@ -120,6 +124,7 @@ test("return quotes persist as customer-bound resumable drafts without plaintext
     shop: "example.myshopify.com",
     customerSubjectHash: "customer-a",
   };
+  mockLock(t);
   let record: Record<string, unknown> | null = null;
   mockDelegate(
     t,
@@ -423,6 +428,9 @@ test("changed quote stops before any return record or Shopify mutation", async (
 
 test("quotes use Shopify shop money for policy limits without changing customer currency", async (t) => {
   const shop = "currency-test.myshopify.com";
+  mockLock(t);
+  mockDelegate(t, prisma.agentReturn, "findMany", async () => []);
+  const checkPayment = async () => {};
   let automation = true;
   let limit = "100.00";
   let calculatedAmount = "-14.00";
@@ -501,22 +509,22 @@ test("quotes use Shopify shop money for policy limits without changing customer 
   // Units Gooper funded with no Shopify return yet leave nothing to quote.
   funded = [{ lineItemId: "gid://shopify/LineItem/1", quantity: 1, shopifyReturnId: null }];
   await assert.rejects(
-    createReturnQuote(shop, "test-token", input),
+    createReturnQuote(shop, "test-token", input, checkPayment),
     /already refunded to you through Gooper/,
   );
   funded = [];
-  const quote = await createReturnQuote(shop, "test-token", input);
+  const quote = await createReturnQuote(shop, "test-token", input, checkPayment);
   assert.deepEqual(quote.expectedRefund, {
     amount: "14.00",
     currencyCode: "CAD",
   });
   limit = "9.00";
   await assert.rejects(
-    createReturnQuote(shop, "test-token", input),
+    createReturnQuote(shop, "test-token", input, checkPayment),
     /outside.*limit/,
   );
   automation = false;
-  const estimate = await createReturnQuote(shop, "test-token", input);
+  const estimate = await createReturnQuote(shop, "test-token", input, checkPayment);
   assert.equal(estimate.submissionAvailable, false, "Installation provides estimates without enabling payments");
   // A quote-only credential must remain non-submittable even if the merchant
   // enables automatic payments later. A fresh quote is required.
@@ -528,13 +536,13 @@ test("quotes use Shopify shop money for policy limits without changing customer 
   for (const amount of ["0.00", "14.00"]) {
     calculatedAmount = amount;
     await assert.rejects(
-      createReturnQuote(shop, "test-token", input),
+      createReturnQuote(shop, "test-token", input, checkPayment),
       /no money owed back/,
     );
   }
   calculatedAmount = "invalid";
   await assert.rejects(
-    createReturnQuote(shop, "test-token", input),
+    createReturnQuote(shop, "test-token", input, checkPayment),
     /not return a valid refund amount/,
   );
   assert.equal(writes.mock.callCount(), 0);
@@ -591,6 +599,13 @@ test("one order failing never hides another that already refunded", async (t) =>
   const { signQuote } = await import("./customer-security.server");
   const { submitReturnQuote } = await import("./return-quote.server");
   const shop = "basket-test.myshopify.com";
+  let limit = "100.00";
+  mockDelegate(t, prisma.storePolicy, "findUnique", async () => ({
+    automaticRefundsEnabled: true, currencyCode: "CAD", maxAutoRefundAmount: limit,
+  }));
+  let recorded: Record<string, unknown> | null = null;
+  mockDelegate(t, prisma.agentReturn, "findMany", async () => []);
+  mockDelegate(t, prisma.agentReturn, "findUnique", async () => recorded);
   const customerId = "gid://shopify/Customer/1";
   const order = (number: string) => ({
     id: `gid://shopify/Order/${number}`,
@@ -606,6 +621,13 @@ test("one order failing never hides another that already refunded", async (t) =>
   t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
     if (!init?.body)
       return Response.json({ graphql_api: "https://shopify.com/1/customer/api/2026-07/graphql" });
+    const { query, variables } = JSON.parse(String(init.body));
+    if (query.includes("CalculateCustomerReturn")) {
+      const value = money(variables.orderId.endsWith("/1") ? "-14.00" : "-6.50");
+      return Response.json({ data: { returnCalculate: { financialSummary: {
+        returnTotalSet: { presentmentMoney: value, shopMoney: value },
+      } } } });
+    }
     return Response.json({
       data: { customer: { id: customerId, orders: { nodes: [order("1"), order("2")] } } },
     });
@@ -657,9 +679,60 @@ test("one order failing never hides another that already refunded", async (t) =>
   assert.equal(result.orders.length, 2);
   assert.equal(result.orders[0].status, "REFUND_SUBMITTED");
   assert.equal(result.orders[1].status, "NOT_SUBMITTED");
-  assert.match(result.orders[1].message, /turned this one down/);
+  assert.match(result.orders[1].message, /Check its status before retrying/);
+  assert.doesNotMatch(result.orders[1].message, /turned this one down/, "Do not echo raw upstream errors in a basket");
   // Only the order that refunded counts towards the total.
   assert.deepEqual({ amount: result.amount, currencyCode: result.currencyCode }, money("14.00"));
   // Each order carries its own key, so a retry can't refund the first twice.
   assert.equal(new Set(keys).size, 2);
+  const confirm = { quoteToken, customerConfirmed: true };
+  const lostReply = async () => { throw new Error("Lost response"); };
+  recorded = {
+    shop, customerSubjectHash: customerIdentityHash(customerId),
+    orderId: "gid://shopify/Order/2", orderName: "#2",
+    status: "NEEDS_ATTENTION", returnId: "return-2", refundId: null,
+    amount: "6.50", currencyCode: "CAD", refundStatus: null,
+  };
+  const lost = await submitReturnQuote(shop, "customer-token", confirm, lostReply);
+  assert.equal(lost.orders[1].status, "NEEDS_ATTENTION");
+  assert.equal(lost.orders[1].returnId, "return-2");
+  assert.equal(lost.amount, null);
+  limit = "20.49";
+  await assert.rejects(submitReturnQuote(shop, "customer-token", confirm, lostReply), /basket exceeds/);
+  await assert.rejects(submitReturnQuote(shop, "customer-token", { ...confirm, quoteId: randomUUID() }, lostReply), /disagree/);
+});
+
+test("platform-specific quote IDs, conflicting forms and unknown fields", async () => {
+  const { basketFromInput } = await import("./return-quote.server");
+  const shop = `wix-${randomUUID()}`;
+  const order = { orderId: randomUUID(), items: [{ lineItemId: randomUUID(), quantity: 1 }] };
+  assert.deepEqual(basketFromInput(order, [], shop), [order]);
+  assert.throws(() => basketFromInput(order, [], "example.myshopify.com"));
+  assert.throws(() => basketFromInput({ ...order, returning: [{ product: "Mug" }] }, [], shop));
+  assert.throws(() => basketFromInput({ ...order, orders: [order] }, [], shop));
+  assert.throws(() => basketFromInput({ ...order, qty: 2 }, [], shop));
+  assert.throws(() => basketFromInput({ ...order, items: [{ ...order.items[0], qty: 2 }] }, [], shop));
+  const subject = "test-wix";
+  const expectedRefund = { amount: "10.00", currencyCode: "CAD" };
+  const token = signQuote({
+    id: randomUUID(), version: 1, subject, shop, orders: [{ ...order, expectedRefund }],
+    expectedRefund, expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(readBoundQuote(token, shop, subject).orders[0].orderId, order.orderId);
+  assert.throws(() => readBoundQuote(`${token}.`, shop, subject));
+});
+
+test("automatic payment eligibility rejects hand payments and depleted captures", async () => {
+  const amount = { amount: "25", currencyCode: "CAD" };
+  const transaction = {
+    manualPaymentGateway: false, gateway: "card", kind: "SALE", status: "SUCCESS",
+    amountSet: { presentmentMoney: amount },
+  };
+  const check = (...transactions: unknown[]) => assertOriginalPayment("shop.myshopify.com", "order", amount, {
+    graphql: async () => Response.json({ data: { order: { transactions } } }),
+  });
+  await check(transaction);
+  await assert.rejects(check({ ...transaction, manualPaymentGateway: true }), /original payment/);
+  await assert.rejects(check({ ...transaction, gateway: "manual" }), /original payment/);
+  await assert.rejects(check(transaction, { ...transaction, kind: "REFUND" }), /original payment/);
 });

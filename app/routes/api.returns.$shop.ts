@@ -12,7 +12,6 @@ import {
 import {
   createReturnQuote,
   submitReturnQuote,
-  readBoundQuote,
 } from "../services/return-quote.server";
 import prisma from "../db.server";
 import {
@@ -78,7 +77,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
         { headers: privateHeaders },
       );
     if (body.operation === "add_tracking") {
-      await addReturnTracking(customer, body);
+      await addReturnTracking(customer, {agentReturnId:body.agentReturnId,trackingNumber:body.trackingNumber,trackingUrl:body.trackingUrl});
       return Response.json(
         { shipping: await returnShippingFor(customer) },
         { headers: privateHeaders },
@@ -102,8 +101,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
         { headers: privateHeaders },
       );
     }
+    const input = { ...body };
+    delete input.operation;
+    delete input.draftId;
     if (body.operation === "quote") {
-      const quote = await createReturnQuote(shop, session.customerToken, body);
+      await recordAccess({shop,actor:"CUSTOMER",source:"PORTAL",action:"READ_ORDERS_FOR_QUOTE",subjectHash:customer.customerSubjectHash});
+      const quote = await createReturnQuote(shop, session.customerToken, input);
       const draft = await saveReturnQuote(customer, quote);
       return Response.json(
         { quote: { ...draft.quote, correlationId: draft.id } },
@@ -111,9 +114,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
       );
     }
     if (body.operation === "confirm") {
-      const quote = readBoundQuote(String(body.quoteToken || ""), shop, customer.customerSubjectHash);
-      const result = await submitReturnQuote(shop, session.customerToken, body);
-      await markDraftSubmitted(customer, result, quote.id);
+      const result = await submitReturnQuote(shop, session.customerToken, input);
+      await markDraftSubmitted(customer, result, result.quoteId).catch(()=>console.warn("return_draft_status_update_failed"));
       return Response.json(
         { result },
         { headers: privateHeaders },

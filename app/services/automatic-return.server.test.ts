@@ -4,7 +4,10 @@ import prisma from "../db.server";
 import {
   canArchiveReturn,
   canRemoveReturn,
+  canRetryReturn,
+  resolveInShopify,
   executeAutomaticReturn,
+  getReturnableOrders,
   processApprovedReturn,
   receiveReturnedItems,
   removeUnsubmittedReturn,
@@ -117,6 +120,7 @@ const outcome = (amount: string) => () => ({
 
 const refund = (returnId: string | null, createdAt = new Date().toISOString()) => ({
   id: REFUND,
+  totalRefundedSet: { presentmentMoney: CONFIRMED },
   createdAt,
   return: returnId ? { id: returnId } : null,
   transactions: {
@@ -175,7 +179,11 @@ function mockRecords(t: TestContext, record: Record<string, unknown> = {}) {
   }));
   mockFunded(t, []);
   mockDelegate(t, prisma.agentReturn, "findFirst", async () => stored);
-  mockDelegate(t, prisma.agentReturn, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.agentReturn, "findUniqueOrThrow", async () => ({ ...stored, ...updates.at(-1) }));
+  mockDelegate(t, prisma.agentReturn, "updateMany", async ({ data }: { data: Record<string, unknown> }) => {
+    updates.push(data);
+    return { count: 1 };
+  });
   mockDelegate(
     t,
     prisma.agentReturn,
@@ -464,7 +472,7 @@ test("receiving an on-receipt return rechecks Shopify, then refunds and restocks
   assert.equal(updates.at(-1)?.refundId, REFUND);
 });
 
-test("a failed receipt puts the return back to waiting for its item", async (t) => {
+test("a closed return during receipt needs review rather than another payment", async (t) => {
   const updates = mockRecords(t, { status: "AWAITING_ITEM", refundTiming: "ON_RECEIPT" });
   const shopify = fakeShopify({
     OrderRefundsForReturn: () => ({ order: { refunds: [] } }),
@@ -475,8 +483,8 @@ test("a failed receipt puts the return back to waiting for its item", async (t) 
     /shows this return as closed/,
   );
   assert.ok(!shopify.names().includes("ProcessAutomaticReturn"));
-  assert.equal(updates.at(-1)?.itemReceivedAt, null);
-  assert.equal(updates.at(-1)?.status, "AWAITING_ITEM");
+  assert.ok(!("itemReceivedAt" in updates.at(-1)!));
+  assert.equal(updates.at(-1)?.status, "NEEDS_ATTENTION");
   assert.match(String(updates.at(-1)?.failureReason), /closed/);
 });
 
@@ -516,6 +524,9 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
     refundTiming: "IMMEDIATE",
   }));
   mockFunded(t, []);
+  mockDelegate(t, prisma, "$transaction", async (work: (tx: typeof prisma) => Promise<unknown>) => work(prisma));
+  mockDelegate(t, prisma, "$executeRaw", async () => 1);
+  mockDelegate(t, prisma.agentReturn, "findMany", async () => []);
   let existing: Record<string, unknown> | null = null;
   mockDelegate(t, prisma.agentReturn, "findUnique", async () => existing);
   const created: Array<Record<string, unknown>> = [];
@@ -612,6 +623,7 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
       expectedRefund: { amount: "14.00", currencyCode: "CAD" },
       refundTiming: "IMMEDIATE",
       lookupReturnReason: async () => REASON,
+      checkPayment: async () => {},
     });
 
   await assert.rejects(submit(), /Nothing was submitted.*customer_write_customers/);
@@ -673,24 +685,31 @@ test("only a request Shopify never created a return for can be removed", async (
   assert.equal(canRemoveReturn({ status: "NEEDS_ATTENTION", ...none, returnId: RETURN }), false);
   assert.equal(canRemoveReturn({ status: "NEEDS_ATTENTION", ...none, refundId: REFUND }), false);
   assert.equal(canRemoveReturn({ status: "IN_PROGRESS", ...none }), false);
+  mockRecords(t, { returnId: null });
+  const shopify = fakeShopify({
+    OrderReturnsForRecovery: () => ({ order: { returns: { nodes: [], pageInfo: { hasNextPage: false } } } }),
+    OrderRefundsForReturn: () => ({ order: { refunds: [] } }),
+  });
   const deletes: unknown[] = [];
   let count = 1;
   mockDelegate(t, prisma.agentReturn, "deleteMany", async (args: never) => {
     deletes.push(args);
     return { count };
   });
-  await removeUnsubmittedReturn(SHOP, "agent-return-1");
+  await removeUnsubmittedReturn(SHOP, "agent-return-1", shopify.admin);
   assert.deepEqual(deletes[0], {
     where: {
       id: "agent-return-1",
       shop: SHOP,
-      status: { in: ["NOT_SUBMITTED", "NEEDS_ATTENTION"] },
+      status: "NEEDS_ATTENTION",
+      updatedAt: undefined,
+      refundAttemptedAt: null,
       returnId: null,
       refundId: null,
     },
   });
   count = 0;
-  await assert.rejects(removeUnsubmittedReturn(SHOP, "agent-return-1"), /never created a return/);
+  await assert.rejects(removeUnsubmittedReturn(SHOP, "agent-return-1", shopify.admin), /never created a return/);
 });
 
 test("a return Gooper funded is never refunded to the original payment method", async (t) => {
@@ -713,11 +732,11 @@ test("funded units not yet in a Shopify return block a refund of that line item"
   assert.deepEqual(shopify.names(), []);
 });
 
-test("funded units on another line item or return don't block this refund", async (t) => {
+test("funded units on another line item do not block this refund", async (t) => {
   mockRecords(t);
   mockFunded(t, [
     { lineItemId: "gid://shopify/LineItem/99", quantity: 1, shopifyReturnId: null },
-    { lineItemId: LINE_ITEM, quantity: 1, shopifyReturnId: "gid://shopify/Return/77" },
+
   ]);
   const shopify = fakeShopify({
     ReturnDetailsForProcessing: details,
@@ -789,6 +808,7 @@ test("a customer can't request a return of units Gooper already funded", async (
       expectedRefund: { amount: "14.00", currencyCode: "CAD" },
       refundTiming: "IMMEDIATE",
       lookupReturnReason: async () => REASON,
+      checkPayment: async () => {},
     });
   await assert.rejects(submit(2), /already funded/);
   assert.equal(created, 0, "No return record was created");
@@ -814,6 +834,7 @@ test("the dashboard's two received buttons map to restocking or not", () => {
 });
 
 const archivable = {
+  refundStatus: "SUCCESS",
   status: "REFUND_SUBMITTED",
   returnId: RETURN,
   refundId: REFUND,
@@ -861,4 +882,119 @@ test("an archived return is not offered for archiving again", () => {
     canArchiveReturn({ ...archivable, archivedAt: new Date() }),
     false,
   );
+});
+
+test("retry refuses a later refund on a different return, including the same second", async (t) => {
+  mockRecords(t);
+  const shopify = fakeShopify({
+    OrderRefundsForReturn: () => ({ order: { refunds: [refund("gid://shopify/Return/999")] } }),
+  });
+  await assert.rejects(retryApprovedReturn(SHOP, "agent-return-1", shopify.admin), /refunded in Shopify/);
+  assert.deepEqual(shopify.names(), ["OrderRefundsForReturn"]);
+});
+
+test("retry finds its own refund, and flags partial payment instead of claiming the full quote", async (t) => {
+  mockRecords(t);
+  const partial = { ...refund(RETURN), totalRefundedSet: { presentmentMoney: { ...CONFIRMED, amount: "4.00" } } };
+  const shopify = fakeShopify({
+    OrderRefundsForReturn: () => ({ order: { refunds: [{ ...refund(null), id: "unrelated" }, partial] } }),
+  });
+  const saved = await retryApprovedReturn(SHOP, "agent-return-1", shopify.admin);
+  assert.equal(saved.refundId, REFUND);
+  assert.equal(saved.status, "NEEDS_ATTENTION");
+  assert.equal(saved.refundStatus, "MISMATCH");
+});
+
+test("a lost response and delayed refund listing cannot repeat returnProcess", async (t) => {
+  const writes = mockRecords(t);
+  const shopify = fakeShopify({
+    ReturnDetailsForProcessing: details,
+    SuggestedReturnOutcome: outcome("12.60"),
+    ProcessAutomaticReturn: () => { throw new Error("lost reply"); },
+    OrderRefundsForReturn: () => ({ order: { refunds: [] } }),
+  });
+  await assert.rejects(approvedReturn(shopify.admin, false), /lost reply/);
+  const intent = writes.find((data) => data.refundAttemptedAt);
+  assert.ok(intent?.refundAttemptedAt instanceof Date);
+  mockRecords(t, intent);
+  await assert.rejects(retryApprovedReturn(SHOP, "agent-return-1", shopify.admin), /may already have been sent/);
+  assert.equal(shopify.names().filter((call) => call === "ProcessAutomaticReturn").length, 1);
+});
+
+test("a return with a missing reply cannot be removed if Shopify lists a match", async (t) => {
+  mockRecords(t, { returnId: null });
+  const shopify = fakeShopify({
+    OrderReturnsForRecovery: () => ({
+      order: { returns: { pageInfo: { hasNextPage: false }, nodes: [{
+        id: RETURN, createdAt: new Date().toISOString(),
+        returnLineItems: { ...details().return.returnLineItems, pageInfo: { hasNextPage: false } },
+      }] } },
+    }),
+  });
+  await assert.rejects(removeUnsubmittedReturn(SHOP, "agent-return-1", shopify.admin), /already has a matching return/);
+});
+
+test("receiving damaged goods honors no restock and allows an unrelated item refund", async (t) => {
+  mockRecords(t, { status: "AWAITING_ITEM", refundTiming: "ON_RECEIPT" });
+  let processedOnce = false;
+  const shopify = fakeShopify({
+    OrderRefundsForReturn: () => ({ order: { refunds: [processedOnce ? refund(RETURN) : refund(null)] } }),
+    RefundItemsForReceipt: () => ({ node: { refundLineItems: {
+      nodes: [{ lineItem: { id: "gid://shopify/LineItem/99" } }], pageInfo: { hasNextPage: false },
+    } } }),
+    ReturnStatusForRetry: status("OPEN"),
+    ReturnDetailsForProcessing: details,
+    SuggestedReturnOutcome: outcome("12.60"),
+    ProcessAutomaticReturn: () => { processedOnce = true; return processed(); },
+  });
+  await receiveReturnedItems(SHOP, "agent-return-1", shopify.admin, false);
+  const input = shopify.variables("ProcessAutomaticReturn").input as Record<string, unknown>;
+  assert.deepEqual(input.returnLineItems, [{
+    id: RETURN_LINE_ITEM, quantity: 1,
+    dispositions: [{ reverseFulfillmentOrderLineItemId: REVERSE_LINE_ITEM, quantity: 1, dispositionType: "NOT_RESTOCKED" }],
+  }]);
+});
+
+test("idle claims are recoverable, active rows and pending payments never archivable", async (t) => {
+  for (const status of ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN", "RECEIVING", "RETRYING"]) {
+    const row = { ...archivable, status, refundId: null };
+    assert.equal(canArchiveReturn(row), false);
+    assert.equal(canRetryReturn({ ...row, updatedAt: new Date() }), false);
+    assert.equal(canRetryReturn({ ...row, updatedAt: new Date(Date.now() - 360_000) }), true);
+  }
+  assert.equal(canArchiveReturn({ ...archivable, refundStatus: "PENDING" }), false);
+  const updates = mockRecords(t);
+  await resolveInShopify(SHOP, "agent-return-1");
+  assert.deepEqual(updates.at(-1), { status: "RESOLVED" });
+  assert.equal(canArchiveReturn({ ...archivable, status: "RESOLVED", refundId: null }), true);
+});
+
+test("retry and receive cannot select another store's record", async (t) => {
+  mockDelegate(t, prisma.agentReturn, "findFirst", async ({ where }: { where: { shop: string } }) => {
+    assert.equal(where.shop, SHOP);
+    return null;
+  });
+  const shopify = fakeShopify({});
+  await assert.rejects(retryApprovedReturn(SHOP, "foreign", shopify.admin), /Only a return/);
+  await assert.rejects(receiveReturnedItems(SHOP, "foreign", shopify.admin), /Only an approved return/);
+  assert.deepEqual(shopify.names(), []);
+});
+
+test("signed-in customers can return an order beyond the first page", async (t) => {
+  const cursors: (string | null)[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ graphql_api: "https://shopify.com/1/customer/api/2026-07/graphql" });
+    const { variables } = JSON.parse(String(init.body));
+    cursors.push(variables.after);
+    return Response.json({ data: { customer: {
+      id: "customer",
+      orders: {
+        nodes: [{ id: variables.after ? ORDER : "recent" }],
+        pageInfo: { hasNextPage: !variables.after, endCursor: "cursor" },
+      },
+    } } });
+  });
+  const result = await getReturnableOrders("pages.myshopify.com", "test-token");
+  assert.deepEqual(cursors, [null, "cursor"]);
+  assert.deepEqual(result.orders.map((order) => order.id), ["recent", ORDER]);
 });

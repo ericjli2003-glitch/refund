@@ -223,8 +223,8 @@ test("policy hosts are the directory domain and the site's own host", () => {
 
 test("tracking links are shown only for https addresses", () => {
   assert.equal(
-    safeTrackingUrl("https://track.example/abc"),
-    "https://track.example/abc",
+    safeTrackingUrl("https://www.ups.com/abc"),
+    "https://www.ups.com/abc",
   );
   assert.equal(safeTrackingUrl("http://track.example/abc"), null);
   assert.equal(safeTrackingUrl("javascript:alert(1)"), null);

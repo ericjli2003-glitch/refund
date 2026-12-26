@@ -179,3 +179,24 @@ test("receiving an item with no restock location records it as not restocked", (
     },
   ]);
 });
+
+test("split parcels use each return line once and dispose against the matching fulfillment", () => {
+  const input = {
+    items: [{ lineItemId: LINE_ITEM, quantity: 3 }],
+    returnLineItems: ["A", "B"].map((id) => ({
+      id, quantity: 2, fulfillmentLineItem: { id, lineItem: { id: LINE_ITEM } },
+    })),
+    reverseFulfillmentLineItems: ["B", "A"].map((id) => ({
+      id: "reverse-" + id, totalQuantity: 2, fulfillmentLineItem: { id, lineItem: { id: LINE_ITEM } },
+    })),
+    locationId: LOCATION,
+  };
+  const lines = buildReturnProcessLineItems(input);
+  assert.deepEqual(lines.map(({ id, quantity, dispositions }) => [
+    id, quantity, dispositions[0].reverseFulfillmentOrderLineItemId, dispositions[0].quantity,
+  ]), [["A", 2, "reverse-A", 2], ["B", 1, "reverse-B", 1]]);
+  for (const line of buildReturnProcessLineItems({ ...input, locationId: null }))
+    assert.deepEqual(line.dispositions, []);
+  for (const line of buildReturnProcessLineItems({ ...input, reverseFulfillmentLineItems: input.reverseFulfillmentLineItems.slice(1) }))
+    assert.deepEqual(line.dispositions, []);
+});

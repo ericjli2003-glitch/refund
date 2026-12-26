@@ -2,7 +2,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { isEmailAddress } from "../services/email.server";
 import {
   InboundWebhookRejected,
-  buildForwardPayload,
+  buildForwardPayload, skipForward,
   fetchReceivedEmail,
   parseInboundEmailEvent,
   sendForward,
@@ -44,6 +44,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!event) return Response.json({ ignored: true });
 
     const email = await fetchReceivedEmail(event.emailId, apiKey);
+    if(skipForward(email,forwardTo,"gooper.io"))return Response.json({ignored:true});
     const payload = buildForwardPayload(email, forwardTo, "gooper.io");
     // Idempotency key ties to the received email, so a retried webhook
     // delivery can never forward the same message twice.

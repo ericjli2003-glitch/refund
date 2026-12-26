@@ -14,7 +14,7 @@ import {
 import { appOrigin } from "./customer-security.server";
 import { maskEmail } from "./email-address.server";
 import { linkStore } from "./email-verification.server";
-import { findStore, manualReviewHandoff } from "./merchant-lookup.server";
+import { findConnectionStore, resolveConnectionMerchant, manualReviewHandoff } from "./merchant-lookup.server";
 
 const scopesByTool: Record<string, AgentScope> = {
   ...returnToolScopes,
@@ -52,9 +52,10 @@ export const handleNetworkMcp = (request: Request, resourceMetadataPath: string)
             ),
           stores: {
             find: async (merchant, manualReview) => {
-              await connection();
-              return manualReview ? manualReviewHandoff(merchant) : findStore(merchant);
+              const {connectionId}=await connection();
+              return manualReview ? manualReviewHandoff(merchant) : findConnectionStore(connectionId,merchant);
             },
+            resolve: async merchant=>(await resolveConnectionMerchant((await connection()).connectionId,merchant))?.shop,
             list: async () => listConnectionStores((await connection()).connectionId),
             link: async (merchant, email) =>
               linkStore((await connection()).connectionId, merchant, email),

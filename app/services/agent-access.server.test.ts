@@ -466,6 +466,10 @@ test("one confirmed email reaches a store the connection never linked, with noth
       confirmedAt: new Date(now),
     },
   ]);
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) =>
+    run(prisma));
+  mockDelegate(t, prisma.connectionEmail, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.emailStoreExclusion, "findUnique", async () => null);
   const links: Array<Record<string, unknown>> = [];
   mockDelegate(t, prisma.agentStoreLink, "upsert", async (args: never) => {
     const { create } = args as unknown as { create: Record<string, unknown> };
@@ -647,6 +651,9 @@ test("one connection reaches a Shopify store and a Wix site side by side", async
       confirmedAt: new Date(now),
     },
   ]);
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) => run(prisma));
+  mockDelegate(t, prisma.connectionEmail, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.emailStoreExclusion, "findUnique", async () => null);
   mockDelegate(t, prisma.agentStoreLink, "upsert", async (args: never) => {
     const { create } = args as unknown as { create: Record<string, unknown> };
     return { id: `link-${String(create.shop)}`, ...create, session: null };
@@ -668,6 +675,6 @@ test("one connection reaches a Shopify store and a Wix site side by side", async
   // A Wix key for a site without the app opens nothing.
   await assert.rejects(
     connectionStore(connectionId, "wix-11111111-2222-4333-8444-555555555555", now, lookup),
-    /no longer uses Gooper\.io/,
+    /unavailable through Gooper\.io/,
   );
 });

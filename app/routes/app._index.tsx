@@ -31,6 +31,8 @@ import {
   canReceiveReturn,
   canRemoveReturn,
   canRetryReturn,
+  canResolveReturn,
+  resolveInShopify,
   receiveReturnedItems,
   removeUnsubmittedReturn,
   retryApprovedReturn,
@@ -130,7 +132,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         // Keep customer hashes, idempotency keys and line-item snapshots
         // server-side; the dashboard only needs display and action fields.
         select: {
-          id: true, orderId: true, orderName: true, createdAt: true,
+          id: true, orderId: true, orderName: true, createdAt: true, updatedAt: true,
           status: true, returnId: true, refundId: true, refundStatus: true,
           amount: true, currencyCode: true, failureReason: true,
           refundTiming: true, itemReceivedAt: true, archivedAt: true,
@@ -218,6 +220,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ...agentReturn,
       archivable: canArchiveReturn(agentReturn),
       retryable: canRetryReturn(agentReturn),
+      resolvable: canResolveReturn(agentReturn),
       receivable: canReceiveReturn(agentReturn),
       removable: canRemoveReturn(agentReturn),
     })),
@@ -327,6 +330,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       };
     }
     return redirect(retry ? "/app?retried=true" : "/app?received=true");
+  }
+
+  if (formData.get("intent") === "resolveReturn") {
+    const id = formData.get("agentReturnId");
+    if (typeof id !== "string" || !id || formData.get("verified") !== "yes")
+      throw new Response("Confirm you checked this return in Shopify.", { status: 400 });
+    try {
+      await resolveInShopify(session.shop, id);
+      return redirect("/app");
+    } catch (error) {
+      return { heading: "Return not resolved", error: error instanceof Error ? error.message : "Check the order." };
+    }
   }
 
   if (formData.get("intent") === "removeReturn") {
@@ -791,6 +806,7 @@ export default function RefundDashboard() {
   const returnAction = (
     intent:
       | "retryReturn"
+      | "resolveReturn"
       | "receiveReturn"
       | "removeReturn"
       | "archiveReturn"
@@ -806,6 +822,9 @@ export default function RefundDashboard() {
       method="post"
       onSubmit={(event) => {
         event.preventDefault();
+        if (intent === "resolveReturn" && !window.confirm(
+          "Have you verified the return, payments and inventory in Shopify? This closes the request without moving money or stock and allows new requests for these items."
+        )) return;
         submit(event.currentTarget);
       }}
     >
@@ -1188,6 +1207,7 @@ export default function RefundDashboard() {
                             )}
                             {!preview &&
                               agentReturn.returnId &&
+                              agentReturn.status !== "RESOLVED" &&
                               !agentReturn.itemReceivedAt && (
                                 <s-link
                                   href={`shopify:admin/orders/${agentReturn.orderId.split("/").pop()}`}
@@ -1282,13 +1302,23 @@ export default function RefundDashboard() {
                                   "Retry refund",
                                 )}
                               {agentReturn.receivable &&
-                                agentReturn.refundTiming === "ON_RECEIPT" &&
-                                returnAction(
-                                  "receiveReturn",
-                                  agentReturn.id,
-                                  "Once the item is back, this checks Shopify for any existing refund, then refunds the amount the customer confirmed and restocks the item.",
-                                  "Mark received and refund",
+                                agentReturn.refundTiming === "ON_RECEIPT" && (
+                                  <s-stack gap="small-200">
+                                    {returnAction(
+                                      "receiveReturn", agentReturn.id, null,
+                                      "Mark received and refund without restocking", { restock: "false" },
+                                    )}
+                                    {returnAction(
+                                      "receiveReturn", agentReturn.id, null,
+                                      "Mark received, refund and restock",
+                                    )}
+                                  </s-stack>
                                 )}
+                              {agentReturn.resolvable && returnAction(
+                                "resolveReturn", agentReturn.id,
+                                "Use only after reconciling the return, payments and inventory in Shopify.",
+                                "Resolved in Shopify", { verified: "yes" },
+                              )}
                             </>
                           )}
                         </s-stack>
@@ -1445,7 +1475,7 @@ export default function RefundDashboard() {
                           required
                         ></s-number-field>
                         <s-money-field
-                          label={`Maximum automatic refund (${policy.currencyCode})`}
+                          label={`Maximum automatic refund per request (${policy.currencyCode})`}
                           min={0.01}
                           max={100000}
                           value={maxAutoRefundAmount}

@@ -17,7 +17,8 @@ export function publicRatePolicy(path: string): RatePolicy | null {
   const normalized = path
     .toLowerCase()
     .replace(/\/+$/, "")
-    .replace(/\.data$/, "");
+    .replace(/\.data$/, "")
+    .replace(/\/+$/, "");
   // Shopify forwards all proxy paths here. Use one shared pre-authentication
   // quota; forwarded shop/customer values are not trusted rate-limit identities.
   if (normalized === "/proxy/refund" || normalized.startsWith("/proxy/refund/"))
@@ -42,10 +43,13 @@ export function publicRatePolicy(path: string): RatePolicy | null {
   // The consent page refreshes itself while waiting for an email tap.
   if (normalized.startsWith("/agent/authorize/"))
     return { bucket: "consent", limit: 240, seconds: 60 };
-  if (["/mcp/public", "/api/return-intake", "/start-return"].includes(normalized))
+  if (
+    ["/mcp/public", "/api/return-intake", "/start-return"].includes(normalized)
+  )
     return { bucket: "intake", limit: 120, seconds: 60 };
   if (
     [
+      "/stores",
       "/api/merchant-readiness",
       "/api/merchants",
       "/api/merchant-discovery-failure",

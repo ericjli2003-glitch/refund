@@ -36,31 +36,36 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // A Gooper-funded return changed outside Gooper: record it for review.
       await flagFundedReturnChanges(transaction, shop, returnId, returnStatus);
 
-      // A return waiting for its item that Shopify processes or closes outside
-      // Gooper.io may already have been refunded there. Flag it so Retry refund
-      // records that refund instead of the merchant refunding twice. Gooper.io's
-      // own receipt processing holds the record in RECEIVING, so it is skipped.
-      if (["PROCESSED", "CLOSED"].includes(returnStatus))
+      const terminalFailure = ["CANCELLED", "DECLINED"].includes(returnStatus);
+      const finished = ["PROCESSED", "CLOSED"].includes(returnStatus);
+      const blocked = ["CANCELLED", "DECLINED"];
+      if (!terminalFailure && !finished) blocked.push("PROCESSED", "CLOSED");
+      if (returnStatus === "REQUESTED") blocked.push("OPEN");
+      if (returnStatus === "PROCESSED") blocked.push("CLOSED");
+      // Newer lifecycle states win over delayed deliveries. A finished
+      // return during approval must not turn back into a waiting return.
+      if (finished)
         await transaction.agentReturn.updateMany({
-          where: { shop, returnId, status: "AWAITING_ITEM" },
+          where: {
+            shop, returnId, refundId: null, refundAttemptedAt: null,
+            status: { in: ["RETURN_REQUESTED", "RETURN_OPEN", "AWAITING_ITEM", "RETRYING", "RECEIVING"] },
+          },
           data: {
             status: "NEEDS_ATTENTION",
-            failureReason:
-              "Shopify processed this return outside Gooper.io while it waited for the item. Use Retry refund to record any refund, or check the order in Shopify.",
+            failureReason: "Shopify processed this return outside Gooper.io. Check payments and stock in Shopify.",
           },
         });
-
-      const terminalFailure = ["CANCELLED", "DECLINED"].includes(returnStatus);
       await transaction.agentReturn.updateMany({
-        where: { shop, returnId },
+        where: {
+          shop, returnId, status: { not: "RESOLVED" },
+          OR: [{ returnStatus: null }, { returnStatus: { notIn: blocked } }],
+        },
         data: {
           returnStatus,
-          ...(terminalFailure
-            ? {
-                status: "NEEDS_ATTENTION",
-                failureReason: `Shopify marked the return ${returnStatus.toLowerCase()}.`,
-              }
-            : {}),
+          ...(terminalFailure ? {
+            status: "NEEDS_ATTENTION", archivedAt: null,
+            failureReason: `Shopify marked the return ${returnStatus.toLowerCase()}.`,
+          } : {}),
         },
       });
     },

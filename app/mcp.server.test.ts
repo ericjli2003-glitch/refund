@@ -277,6 +277,10 @@ test("the all-stores server names the store on every private tool and asks to li
 });
 
 test("returnable order discovery accepts Shopify's null non-returnable summary", async (t) => {
+  const db=(await import("./db.server")).default;
+  const savedPolicy=db.storePolicy.findUnique;
+  Reflect.set(db.storePolicy,"findUnique",async()=>null);
+  t.after(()=>Reflect.set(db.storePolicy,"findUnique",savedPolicy));
   const { createCustomerReturnsMcpServer } = await import("./mcp.server");
   t.mock.method(
     globalThis,
@@ -417,6 +421,10 @@ const returnableOrders = (t: TestContext) =>
   );
 
 test("a quote asked for in words refuses every reading but the only one", async (t) => {
+  const db=(await import("./db.server")).default;
+  const savedPolicy=db.storePolicy.findUnique;
+  Reflect.set(db.storePolicy,"findUnique",async()=>null);
+  t.after(()=>Reflect.set(db.storePolicy,"findUnique",savedPolicy));
   const { createCustomerReturnsMcpServer } = await import("./mcp.server");
   returnableOrders(t);
   const [clientTransport, serverTransport] =
@@ -461,7 +469,7 @@ test("a quote asked for in words refuses every reading but the only one", async 
   assert.equal(otherOrder.isError, true);
   assert.match(
     JSON.stringify(otherOrder.content),
-    /isn.{0,3}t on order #1001.*order #1002/,
+    /Never substitute another order/,
   );
 });
 
@@ -478,6 +486,13 @@ test("confirming by quote id never reaches another customer's quote", async (t) 
       sealedQuoteToken: "sealed",
     },
   ];
+  const replay=prisma.agentReturn.findMany;
+  Reflect.set(prisma.agentReturn,"findMany",async({where}:{where:{shop:string;customerSubjectHash:string}})=>{
+    assert.equal(where.shop,"shared.myshopify.com");
+    assert.equal(where.customerSubjectHash,"customer-b");
+    return [];
+  });
+  t.after(()=>Reflect.set(prisma.agentReturn,"findMany",replay));
   const lookups: unknown[] = [];
   const original = prisma.returnDraft.findFirst;
   Reflect.set(
@@ -524,7 +539,7 @@ test("confirming by quote id never reaches another customer's quote", async (t) 
   assert.equal(result.isError, true);
   assert.match(
     JSON.stringify(result.content),
-    /isn.t one of this customer's/,
+    /unavailable or was replaced/,
   );
   // The lookup is scoped to the confirming customer and store, which is why
   // customer A's quote is simply not there.
@@ -532,7 +547,6 @@ test("confirming by quote id never reaches another customer's quote", async (t) 
     {
       shop: "shared.myshopify.com",
       customerSubjectHash: "customer-b",
-      quoteId: QUOTE_ID,
     },
   ]);
   assert.equal(upstream.mock.callCount(), 0);

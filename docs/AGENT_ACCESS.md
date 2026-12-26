@@ -217,8 +217,9 @@ failure category; this instrumentation is not itself a compatibility fix.
   redirect, and Muse's https://agent.meta.ai/api/hatch/oauth/callback. Arbitrary websites, redirect queries/fragments and loopback/native
   clients are rejected in this rollout. Registered names are not trusted.
 - No arbitrary client metadata URL is fetched. Registration is rate-limited and
-  capped at 5,000 clients for the initial rollout. Client records persist across
-  restarts; confidential-client secrets are encrypted and do not silently expire.
+  capped at 5,000 clients. Unreferenced registrations expire after 30 days or
+  after one hour at capacity. Registrations with connections, grants or
+  authorization requests are retained. Confidential-client secrets are encrypted.
 - Authorization requests bind client, exact callback, resource, scopes, a separate
   opaque HttpOnly browser cookie and CSRF protection. They expire in 20 minutes.
 - Consent cannot be supplied by an MCP argument. The customer must confirm an
@@ -236,7 +237,8 @@ failure category; this instrumentation is not itself a compatibility fix.
   fee applies. Claude gets
   HTTP insufficient-scope challenges, not only tool metadata errors.
 - Access tokens last one hour. Clients registered for `refresh_token` receive
-  rotating Gooper.io refresh tokens, and reusing one revokes the chain. A refresh
+  rotating Gooper.io refresh tokens. A duplicate within one minute is rejected
+  without ending the connection. Later replay revokes the token family. A refresh
   token works while the connection lasts, and each refresh keeps the connection
   for another year, so a connection in regular use doesn't need reconnecting.
   Refresh can't add scopes the customer didn't approve. No offline_access scope

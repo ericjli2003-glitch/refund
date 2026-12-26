@@ -22,7 +22,7 @@ import {
   fundedPaymentProvider,
   ingestProviderEvent,
   listSandboxPayments,
-  reconcilePaymentIntents,
+  reconcilePaymentIntents, resolveReviewedPayment,
   requestSandboxPayment,
 } from "./funded-payment-intents.server";
 import {
@@ -147,6 +147,9 @@ export async function fundedReturnsAction(
         });
         notice = `Shopify return ${returnId} holds the funded units.`;
       }
+    } else if(intent==="reviewLookup"){
+      const outcome=await resolveReviewedPayment(shop,z.string().uuid().parse(form.get("id")));
+      notice=`The sandbox provider confirmed ${outcome}. The review hold is cleared.`;
     } else if (intent === "deliver") {
       notice = await deliver(await releaseSandboxEvents(shop));
     } else if (intent === "replay") {

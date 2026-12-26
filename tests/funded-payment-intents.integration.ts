@@ -11,7 +11,7 @@ import {
   dispatchPaymentIntents,
   fundedPaymentProvider,
   ingestProviderEvent,
-  reconcilePaymentIntents,
+  reconcilePaymentIntents,resolveReviewedPayment,
   requestSandboxPayment,
   SUBMISSION_LEASE_MS,
 } from "../app/services/funded-payment-intents.server";
@@ -328,6 +328,10 @@ try {
     });
     assert.equal((await intent(payout.id)).status, "REVIEW");
     await assert.rejects(request(shop, id, "payout", "SUCCEED"));
+    await assert.rejects(resolveReviewedPayment("other.myshopify.com",payout.id));
+    assert.equal(await resolveReviewedPayment(shop,payout.id),"SUCCEEDED");
+    assert.equal((await intent(payout.id)).status,"SUCCEEDED");
+    await assert.rejects(resolveReviewedPayment(shop,payout.id));
   }
 
   // 8. Reversal after success is recorded for review; balances stay put.

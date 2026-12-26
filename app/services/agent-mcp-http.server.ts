@@ -43,8 +43,13 @@ export type AgentMcpEndpoint = {
   continueUrl: string;
   note: string;
   scopesByTool: Record<string, AgentScope>;
-  authorize: (authorization: string | null, scope?: AgentScope) => Promise<unknown>;
-  createServer: (authorization: string | null) => McpServer | Promise<McpServer>;
+  authorize: (
+    authorization: string | null,
+    scope?: AgentScope,
+  ) => Promise<unknown>;
+  createServer: (
+    authorization: string | null,
+  ) => McpServer | Promise<McpServer>;
 };
 
 // Every request needs a Gooper.io access token, and a tool call is also checked
@@ -82,15 +87,23 @@ export async function handleAgentMcp(
         typeof call.params?.name === "string" &&
         Object.hasOwn(config.scopesByTool, call.params.name)
       )
-        await config.authorize(authorization, config.scopesByTool[call.params.name]);
+        await config.authorize(
+          authorization,
+          config.scopesByTool[call.params.name],
+        );
     } catch (error) {
       if (error instanceof AgentSubmitUnavailableError)
-        return privateResponse(Response.json({
-          error: "submission_unavailable",
-          message: error.message,
-          returnSubmitted: false,
-          refundSubmitted: false,
-        }, { status: 403 }));
+        return privateResponse(
+          Response.json(
+            {
+              error: "submission_unavailable",
+              message: error.message,
+              returnSubmitted: false,
+              refundSubmitted: false,
+            },
+            { status: 403 },
+          ),
+        );
       if (!(error instanceof AgentAccessError)) throw error;
       return privateResponse(
         Response.json(
@@ -119,9 +132,37 @@ export async function handleAgentMcp(
     });
     server = await config.createServer(authorization);
     await server.connect(transport);
-    return privateResponse(
-      await transport.handleRequest(request, { parsedBody }),
-    );
+    const response = await transport.handleRequest(request, { parsedBody });
+    // Keep SDK/Zod internals and raw arguments out of the public tool result.
+    if (response.headers.get("content-type")?.includes("application/json")) {
+      const envelope = await response.clone().json();
+      let changed = false;
+      for (const message of Array.isArray(envelope) ? envelope : [envelope]) {
+        const result = message?.result;
+        if (
+          result?.isError &&
+          /^MCP error -32602: Input validation error:|^Input validation error:/i.test(
+            result.content?.[0]?.text || "",
+          )
+        ) {
+          result.content = [
+            {
+              type: "text",
+              text: "Check the tool fields and their types. Use quantity for the number of items, and supply only one selection format.",
+            },
+          ];
+          changed = true;
+        }
+      }
+      if (changed) {
+        const headers = new Headers(response.headers);
+        headers.delete("content-length");
+        return privateResponse(
+          Response.json(envelope, { status: response.status, headers }),
+        );
+      }
+    }
+    return privateResponse(response);
   } catch (error) {
     return privateResponse(
       error instanceof Response

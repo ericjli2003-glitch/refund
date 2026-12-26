@@ -15,7 +15,7 @@ import {
   getConsentTap,
 } from "../services/consent-email.server";
 import { privateHeaders, unseal } from "../services/customer-security.server";
-import { maskEmail, numberChoices } from "../services/email-address.server";
+import { maskEmail } from "../services/email-address.server";
 import { ConnectionError } from "../components/ConnectionError";
 import "../styles/customer-returns.css";
 
@@ -33,7 +33,6 @@ export async function loader({ params }: LoaderFunctionArgs) {
     {
       assistant: await assistantName(check.request.clientId),
       sentTo: maskEmail(unseal(check.sealedEmail, consentEmailContext(check.id))),
-      choices: numberChoices(check.matchNumber),
       csrf: consentTapCsrf(check.id),
     },
     { headers: headers() },
@@ -61,13 +60,15 @@ export default function ConfirmConnectEmail() {
       </p>
       <Form method="post">
         <input type="hidden" name="csrf" value={info.csrf} />
-        <div className="button-row choice-row" role="group" aria-label="Number shown on the Gooper.io page">
-          {info.choices.map((choice) => (
-            <button key={choice} name="choice" value={choice} disabled={busy}>
-              {choice}
-            </button>
-          ))}
-        </div>
+        <label>
+          Enter the two-digit number
+          <input name="choice" inputMode="numeric" autoComplete="off"
+            pattern="[0-9]{2}" maxLength={2} required />
+        </label>
+        <button type="submit" disabled={busy}>Confirm email</button>
+      </Form>
+      <Form method="post">
+        <input type="hidden" name="csrf" value={info.csrf} />
         <div className="button-row">
           <button name="choice" value="deny" disabled={busy}>
             I didn’t ask for this

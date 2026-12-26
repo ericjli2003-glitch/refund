@@ -170,7 +170,7 @@ test("a retry of an on-receipt return whose item isn't back refunds nothing", as
   assert.equal(updates.at(-1)?.status, "AWAITING_ITEM");
 
   await retryWixReturn(
-    record({ refundTiming: "ON_RECEIPT", itemReceivedAt: new Date() }),
+    record({ refundTiming: "ON_RECEIPT", itemReceivedAt: new Date(), restockRequested: true }),
     items,
     api,
     deps,
@@ -178,6 +178,7 @@ test("a retry of an on-receipt return whose item isn't back refunds nothing", as
   assert.equal(refunds.length, 1);
   assert.equal(refunds[0].restock, true);
   assert.equal(refunds[0].idempotencyKey, "key-1");
+  assert.equal(refunds[0].reconcileOnly, true);
 });
 
 test("a refund Wix reports as only partly processed needs the merchant's attention", async (t) => {
@@ -210,15 +211,18 @@ test("a Wix receive that fails unclearly stays received and goes to the merchant
     t.after(() => Reflect.set(target, name, original));
   };
   replace(prisma.agentReturn, "findFirst", async () => stored);
-  replace(prisma.agentReturn, "updateMany", async () => ({ count: 1 }));
+  const changes: Record<string, unknown>[] = [];
+  replace(prisma.agentReturn, "updateMany", async (args: { data: Record<string, unknown> }) => {
+    changes.push(args.data);
+    return { count: 1 };
+  });
   replace(prisma.wixInstallation, "findUnique", async () => ({ instanceId: stored.shop.slice(4), shop }));
-  const updates = recordUpdates(t);
   // Wix can't be reached, so whether a refund went out is unknown.
   t.mock.method(globalThis, "fetch", async () => {
     throw new TypeError("fetch failed");
   });
   await assert.rejects(receiveReturnedItems(shop, "return-1", undefined, true));
-  const last = updates.at(-1)!;
+  const last = changes.at(-1)!;
   assert.equal(last.status, "NEEDS_ATTENTION");
   // Still received: the button that could refund again doesn't come back.
   assert.equal("itemReceivedAt" in last, false);

@@ -2,8 +2,17 @@ import * as z from "zod/v4";
 
 import type { ReturnableOrder } from "./automatic-return.server";
 import { normalizeStoreKey } from "./store-platform.server";
-import { merchantHost, normalizeMerchantName, resolveMerchant } from "./merchant-directory.server";
-import { findStore, merchantClarificationQuestion } from "./merchant-lookup.server";
+import {
+  lookupHost,
+  normalizeMerchantName,
+  resolveMerchant,
+} from "./merchant-directory.server";
+import { merchantLabel } from "./merchant-label.server";
+import {
+  editDistance,
+  findStore,
+  merchantClarificationQuestion,
+} from "./merchant-lookup.server";
 import type { OrderSelection } from "./return-quote.server";
 
 // Assistants show the customer the arguments of any tool they approve, so the
@@ -14,7 +23,7 @@ import type { OrderSelection } from "./return-quote.server";
 
 export const returningSchema = z
   .array(
-    z.object({
+    z.strictObject({
       order: z
         .string()
         .max(60)
@@ -44,7 +53,7 @@ export type ReturningItem = z.infer<typeof returningSchema>[number];
 const plain = (value: string) =>
   value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 // Customers write an order number with or without its "#".
-const orderKey = (value: string) => plain(value).replace(/^#/, "");
+export const orderKey = (value: string) => plain(value).replace(/^#/, "");
 
 type Candidate = {
   orderId: string;
@@ -53,8 +62,74 @@ type Candidate = {
   title: string;
 };
 
+const noise = new Set([
+  "my",
+  "the",
+  "a",
+  "an",
+  "i",
+  "want",
+  "to",
+  "return",
+  "please",
+  "me",
+  "this",
+  "that",
+  "those",
+  "these",
+  "of",
+  "pair",
+  "bought",
+  "send",
+  "back",
+]);
+function words(value: string) {
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[\p{M}\p{Cf}'’]/gu, "")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w && !noise.has(w))
+    .map((w) =>
+      w.length > 4 && w.endsWith("ies")
+        ? w.slice(0, -3) + "y"
+        : w.length > 3 && !/(ss|us|is)$/.test(w)
+          ? w.replace(/s$/, "")
+          : w,
+    );
+}
+
+// Only complete words are eligible for a quote. Typo suggestions are discovery
+// only and require an explicit choice before a line ID can be used.
+export function matchingItems<T extends { title: string }>(
+  items: T[],
+  query: string,
+  suggest = false,
+): T[] {
+  const exact = items.filter((item) => plain(item.title) === plain(query));
+  if (exact.length) return exact;
+  const wanted = words(query);
+  if (!wanted.length || wanted.every((w) => w.length < 2)) return [];
+  const matches = (item: T, typo: boolean) => {
+    const tokens = words(item.title);
+    for (const word of wanted) {
+      let i = tokens.indexOf(word);
+      if (i < 0 && typo && word.length >= 5 && !/\d/.test(word))
+        i = tokens.findIndex(
+          (t) => !/\d/.test(t) && editDistance(word, t, 1) <= 1,
+        );
+      if (i === -1) return false;
+      tokens.splice(i, 1);
+    }
+    return true;
+  };
+  const found = items.filter((item) => matches(item, false));
+  return !found.length && suggest
+    ? items.filter((item) => matches(item, true))
+    : found;
+}
+
 function candidates(orders: ReturnableOrder[], product: string): Candidate[] {
-  const wanted = plain(product);
   const all = orders.flatMap((order) =>
     order.returnInformation.returnableLineItems.nodes.map((entry) => ({
       orderId: order.id,
@@ -63,32 +138,35 @@ function candidates(orders: ReturnableOrder[], product: string): Candidate[] {
       title: entry.lineItem.presentmentTitle,
     })),
   );
-  const exact = all.filter((entry) => plain(entry.title) === wanted);
-  return exact.length
-    ? exact
-    : all.filter((entry) => plain(entry.title).includes(wanted));
+  return matchingItems(all, product);
 }
 
 // Two line items can carry the same title on the same order, so say how many
 // rather than printing one label twice.
 const describe = (entries: Candidate[]) => {
   const counts = new Map<string, number>();
-  for (const entry of entries) {
-    const label = `${entry.title} on order ${entry.orderName}`;
+  for (const entry of entries.slice(0, 5)) {
+    const label = `${merchantLabel(entry.title)} on order ${merchantLabel(entry.orderName)}`;
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  return [...counts]
-    .map(([label, count]) => (count > 1 ? `${label} (${count} items)` : label))
-    .join(", ");
+  return (
+    [...counts]
+      .map(([label, count]) =>
+        count > 1 ? `${label} (${count} items)` : label,
+      )
+      .join(", ") + (entries.length > 5 ? " and more" : "")
+  );
 };
 
 export function exactConversationMerchant(input: string, name: string) {
   try {
     normalizeStoreKey(input);
     return true;
-  } catch { /* Try a website or verified business name. */ }
+  } catch {
+    /* Try a website or verified business name. */
+  }
   try {
-    merchantHost(input);
+    lookupHost(input);
     return true;
   } catch {
     return normalizeMerchantName(input) === normalizeMerchantName(name);
@@ -98,7 +176,10 @@ export function exactConversationMerchant(input: string, name: string) {
 export class MerchantUnresolved extends Error {}
 
 export class MerchantSelectionRequired extends Error {
-  constructor(public detail: Record<string, unknown>, question: string) {
+  constructor(
+    public detail: Record<string, unknown>,
+    question: string,
+  ) {
     super(question);
     this.name = "MerchantSelectionRequired";
   }
@@ -119,19 +200,27 @@ export async function resolveStore(value: string) {
   if (store && exactConversationMerchant(named, store.name)) return store.shop;
   const candidates = await findStore(named, { recordFailure: false });
   if (candidates.merchants.length) {
-    const question = "question" in candidates
-      ? candidates.question
-      : merchantClarificationQuestion(candidates.merchants);
-    throw new MerchantSelectionRequired({
-      ...candidates,
-      status: candidates.merchants.length === 1 ? "confirm_merchant" : "multiple_matches",
-      selectionRequired: true,
+    const question =
+      "question" in candidates
+        ? candidates.question
+        : merchantClarificationQuestion(candidates.merchants);
+    throw new MerchantSelectionRequired(
+      {
+        ...candidates,
+        status:
+          candidates.merchants.length === 1
+            ? "confirm_merchant"
+            : "multiple_matches",
+        selectionRequired: true,
+        question,
+        nextStep:
+          "Ask this question and wait for an answer before using the confirmed store. No orders were looked up.",
+      },
       question,
-      nextStep: "Ask this question and wait for an answer before using the confirmed store. No orders were looked up.",
-    }, question);
+    );
   }
   throw new MerchantUnresolved(
-    "No store called that was found in Gooper.io’s directory. Use find_store by business name or ask for the website on the receipt.",
+    "I couldn’t find that store in Gooper.io’s directory. Use find_store with the supplied name or website and stop if no match is found.",
   );
 }
 
@@ -145,7 +234,8 @@ export function resolveReturning(
   const chosen = new Map<string, Map<string, number>>();
   for (const entry of returning) {
     const product = entry.product.trim();
-    if (!product) throw new Error("Name the product the customer is sending back.");
+    if (!product)
+      throw new Error("Name the product the customer is sending back.");
     const named = entry.order?.trim();
     let searched = orders;
     if (named) {
@@ -153,70 +243,91 @@ export function resolveReturning(
       searched = orders.filter((order) => orderKey(order.name) === wanted);
       if (!searched.length)
         throw new Error(
-          `This customer has no returnable order ${named} at this store. Use find_returnable_items to see their orders; never guess an order number.`,
+          `This customer has no returnable order ${merchantLabel(named)} at this store. Check return status and the return window. Never substitute another order.`,
         );
     }
     const matches = candidates(searched, product);
     if (!matches.length) {
-      const elsewhere = named ? candidates(orders, product) : [];
       throw new Error(
-        elsewhere.length
-          ? `"${product}" isn't on order ${named}. It's on ${describe(elsewhere)}. Name that order instead, or leave the order out.`
-          : `Nothing called "${product}" is returnable for this customer at this store. Use find_returnable_items to see what is.`,
+        named
+          ? "That item is not returnable on this order. Check return status for an existing return. Never substitute another order."
+          : `Nothing called "${merchantLabel(product)}" is returnable for this customer at this store. Use find_returnable_items to see what is.`,
       );
     }
     if (matches.length > 1)
       throw new Error(
-        `More than one returnable item matches "${product}": ${describe(matches)}. Ask the customer which one they mean; if their words can't tell the items apart, take the one they pick from find_returnable_items and pass it as orders with items.`,
+        `More than one returnable item matches "${merchantLabel(product)}": ${describe(matches)}. Ask the customer which one they mean; if their words can't tell the items apart, take the one they pick from find_returnable_items and pass it as orders with items.`,
       );
     const [match] = matches;
     const items = chosen.get(match.orderId) ?? new Map<string, number>();
     if (items.has(match.lineItemId))
       throw new Error(
-        `"${match.title}" on order ${match.orderName} is listed twice. List it once, with the total quantity.`,
+        `"${merchantLabel(match.title)}" on order ${merchantLabel(match.orderName)} is listed twice. List it once, with the total quantity.`,
       );
     items.set(match.lineItemId, entry.quantity ?? 1);
     chosen.set(match.orderId, items);
   }
   return [...chosen].map(([orderId, items]) => ({
     orderId,
-    items: [...items].map(([lineItemId, quantity]) => ({ lineItemId, quantity })),
+    items: [...items].map(([lineItemId, quantity]) => ({
+      lineItemId,
+      quantity,
+    })),
   }));
 }
 
-
 // Shopper-facing selection only. This never authorizes or submits a return.
 export function purchaseFollowUp(
-  orders: Array<{ orderName: string; processedAt: string; items: Array<{ title: string }> }>,
+  orders: Array<{
+    orderName: string;
+    processedAt: string;
+    items: Array<{ title: string }>;
+  }>,
   query?: string,
 ) {
-  const items = orders.flatMap((order) => order.items.map(({ title }) => ({
-    title, orderName: order.orderName, processedAt: order.processedAt,
-  })));
+  const items = orders.flatMap((order) =>
+    order.items.map(({ title }) => ({
+      title: merchantLabel(title),
+      orderName: merchantLabel(order.orderName),
+      processedAt: order.processedAt,
+    })),
+  );
   const normalized = normalizeMerchantName(query ?? "");
-  const exact = Boolean(normalized) && items.length === 1 &&
-    normalizeMerchantName(items[0].title) === normalized;
-  if (!items.length) return {
-    selectionRequired: false,
-    question: normalized
-      ? "I couldn't find a returnable item matching that. What item did you want to return?"
-      : null,
-    nextStep: "Do not quote or submit a return without a matching eligible purchase.",
-  };
-  if (exact) return {
-    selectionRequired: false,
-    question: null,
-    nextStep: "The shopper named this exact item. Continue to a quote, not submission.",
-  };
-  if (items.length === 1) return {
-    selectionRequired: true,
-    question: `I found ${items[0].title} on order ${items[0].orderName}. Is that what you wanted to return?`,
-    nextStep: "Ask the question and wait before preparing a quote.",
-  };
-  const choices = items.slice(0, 5).map(({ title, orderName }) => `${title} (order ${orderName})`);
+  const exact =
+    Boolean(normalized) &&
+    items.length === 1 &&
+    (plain(items[0].title) === plain(normalized) ||
+      (words(normalized).length >= 2 &&
+        matchingItems(items, normalized).length === 1));
+  if (!items.length)
+    return {
+      selectionRequired: false,
+      question: normalized
+        ? "I couldn't find a returnable item matching that. What item did you want to return?"
+        : null,
+      nextStep:
+        "Do not quote or submit a return without a matching eligible purchase.",
+    };
+  if (exact)
+    return {
+      selectionRequired: false,
+      question: null,
+      nextStep:
+        "The shopper named this matching item. Continue to a quote, not submission.",
+    };
+  if (items.length === 1)
+    return {
+      selectionRequired: true,
+      question: `I found ${items[0].title} on order ${items[0].orderName}. Is that what you wanted to return?`,
+      nextStep: "Ask the question and wait before preparing a quote.",
+    };
+  const choices = items
+    .slice(0, 5)
+    .map(({ title, orderName }) => `${title} (order ${orderName})`);
   return {
     selectionRequired: true,
     question: `I found ${choices.join("; ")}${items.length > choices.length ? " and other eligible items" : ""}. Which would you like to return?`,
-    nextStep: "Ask which purchase or purchases they meant. Mention order numbers when helpful; do not guess or quote before the shopper chooses.",
+    nextStep:
+      "Ask which purchase or purchases they meant. Mention order numbers when helpful; do not guess or quote before the shopper chooses.",
   };
 }

@@ -57,8 +57,17 @@ export async function discoverCustomerGraphqlEndpoint(shop: string) {
   }
 
   const endpointUrl = new URL(endpoint);
-  if (endpointUrl.protocol !== "https:" || endpointUrl.username || endpointUrl.password || endpointUrl.port ||
-      !(endpointUrl.hostname === "shopify.com" || endpointUrl.hostname.endsWith(".shopify.com") || endpointUrl.hostname === shop)) {
+  if (
+    endpointUrl.protocol !== "https:" ||
+    endpointUrl.username ||
+    endpointUrl.password ||
+    endpointUrl.port ||
+    !(
+      endpointUrl.hostname === "shopify.com" ||
+      endpointUrl.hostname.endsWith(".shopify.com") ||
+      endpointUrl.hostname === shop
+    )
+  ) {
     throw new CustomerAccountApiError(
       "Shopify returned an invalid Customer Account API endpoint.",
     );
@@ -80,49 +89,73 @@ export async function customerAccountGraphql<T>(
   variables: Record<string, unknown> = {},
 ) {
   const endpoint = await discoverCustomerGraphqlEndpoint(shop);
-  const response = await fetch(endpoint, {
-    method: "POST",
-    redirect: "error",
-    headers: {
-      Accept: "application/json",
-      Authorization: accessToken.replace(/^Bearer\s+/i, ""),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ query, variables }),
-    signal: AbortSignal.timeout(15_000),
-  });
+  const read = /^query\b/.test(query.replace(/^\s*#[^\n]*/gm, "").trimStart());
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Accept: "application/json",
+        Authorization: accessToken.replace(/^Bearer\s+/i, ""),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(15_000),
+    });
 
-  if (response.status === 401 || response.status === 403) {
-    throw new CustomerAccountApiError(
-      "The customer session has expired. Sign in to the store again.",
-      401,
-      true,
-    );
+    if (response.status === 401 || response.status === 403) {
+      throw new CustomerAccountApiError(
+        "The customer session has expired. Sign in to the store again.",
+        401,
+        true,
+      );
+    }
+
+    const result = response.ok
+      ? ((await response.json()) as GraphqlEnvelope<T>)
+      : null;
+    if (
+      response.status === 429 ||
+      result?.errors?.some(
+        (e) =>
+          e.extensions?.code === "THROTTLED" || /^Throttled\b/i.test(e.message),
+      )
+    ) {
+      const delay = Math.max(
+        250 * 2 ** attempt,
+        Number(response.headers.get("retry-after")) * 1000 || 0,
+      );
+      if (!read || attempt >= 2 || delay > 2500)
+        throw new CustomerAccountApiError(
+          "Shopify is temporarily busy. Check return status before retrying.",
+          429,
+        );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      continue;
+    }
+    if (!response.ok || !result) {
+      throw new CustomerAccountApiError(
+        `Shopify Customer Account API returned ${response.status}.`,
+        response.status,
+      );
+    }
+
+    if (!result.data || result.errors?.length) {
+      throw new CustomerAccountApiError(
+        result.errors?.map((error) => error.message).join("; ") ||
+          "Shopify did not return customer data.",
+        502,
+        // No result at all, and not an internal error that may have stopped part
+        // way, means the operation didn't run (a refused permission, say).
+        Object.values(result.data ?? {}).every((value) => value == null) &&
+          !result.errors?.some(
+            (error) => error.extensions?.code === "INTERNAL_SERVER_ERROR",
+          ),
+      );
+    }
+
+    return result.data;
   }
-
-  if (!response.ok) {
-    throw new CustomerAccountApiError(
-      `Shopify Customer Account API returned ${response.status}.`,
-      response.status,
-    );
-  }
-
-  const result = (await response.json()) as GraphqlEnvelope<T>;
-  if (!result.data || result.errors?.length) {
-    throw new CustomerAccountApiError(
-      result.errors?.map((error) => error.message).join("; ") ||
-        "Shopify did not return customer data.",
-      502,
-      // No result at all, and not an internal error that may have stopped part
-      // way, means the operation didn't run (a refused permission, say).
-      Object.values(result.data ?? {}).every((value) => value == null) &&
-        !result.errors?.some(
-          (error) => error.extensions?.code === "INTERNAL_SERVER_ERROR",
-        ),
-    );
-  }
-
-  return result.data;
 }
 
 export async function verifyCustomerAccess(shop: string, accessToken: string) {

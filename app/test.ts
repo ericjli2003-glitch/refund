@@ -1,3 +1,4 @@
+import "./test-origin";
 import "./services/return-guards.server.test";
 import "./services/shopify-inputs.server.test";
 import "./services/return-processing.server.test";
@@ -47,3 +48,5 @@ import "./services/wix/wix-dashboard.server.test";
 import "./services/wix/wix-webhook-route.server.test";
 import "./services/wix/wix-returns.server.test";
 import "./services/wix/wix-return-flow.server.test";
+
+import "./services/mcp-safety.server.test";

@@ -186,6 +186,11 @@ try {
       assertNotFunded({ shop, orderId: ORDER, items: [{ lineItemId: SHIRT, quantity: 1 }], returnId }),
       /Gooper funded this return/,
     );
+    // A cancellation can restore every unit before the webhook reaches us.
+    await assert.rejects(
+      assertNotFunded({ shop, orderId: ORDER, items: [{ lineItemId: SHIRT, quantity: 2 }], returnable: new Map([[SHIRT, 2]]) }),
+      /already funded/,
+    );
     // Attaching again is a no-op: no second Shopify return.
     assert.equal(await attachShopifyReturn({ admin: store.admin, shop, caseId }), returnId);
     assert.equal(store.count("CreateFundedReturn"), 1);

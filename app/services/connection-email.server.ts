@@ -2,6 +2,10 @@ import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import {
   customerIdentityHash,
+  customerIdentityHashes,
+  verifyQuoteSignature,
+  signQuote,
+  unseal,
   seal,
   unsealWithRotation,
 } from "./customer-security.server";
@@ -26,6 +30,11 @@ const ORDERS_BY_EMAIL = `#graphql
   }
 `;
 
+export function orderLookupDenied(error: unknown) {
+  return error instanceof Error &&
+    /access denied|permission denied|not authorized|missing required scope/i.test(error.message);
+}
+
 export async function hasOrdersForEmail(
   shop: string,
   email: string,
@@ -38,6 +47,49 @@ export async function hasOrdersForEmail(
     orders: { nodes: Array<{ id: string; email: string | null }> };
   }>(client, ORDERS_BY_EMAIL, { query: `email:"${email}"` }, "Shopify could not look up orders.");
   return orders.nodes.some((order) => order.email?.toLowerCase() === email);
+}
+
+// Only called with an email already proven by a connection. Keep historical
+// returns and the saved quote bound to the same store and exact address.
+export async function migrateEmailSubject(
+  tx: Prisma.TransactionClient,
+  shop: string,
+  email: string,
+) {
+  const [customerSubjectHash, ...previous] = customerIdentityHashes(emailSubject(email));
+  if (!previous.length) return customerSubjectHash;
+  const where = { shop, customerSubjectHash: { in: previous } };
+  const data = { customerSubjectHash };
+  const drafts = await tx.returnDraft.findMany({
+    where: { ...where, sealedQuoteToken: { not: null }, quoteExpiresAt: { gt: new Date() } },
+  });
+  for (const draft of drafts) {
+    const context = `return-draft:${draft.id}:${shop}`;
+    let sealedQuoteToken: string;
+    try {
+      const token = unseal(draft.sealedQuoteToken!, context);
+      const quote = verifyQuoteSignature(token) as Record<string, unknown>;
+      if (quote.shop !== shop || quote.subject !== draft.customerSubjectHash ||
+          quote.id !== draft.quoteId || quote.expiresAt !== draft.quoteExpiresAt?.getTime()) continue;
+      sealedQuoteToken = seal(signQuote({ ...quote, subject: customerSubjectHash }), context);
+    } catch {
+      // Never re-sign a damaged token. The customer must request a fresh quote.
+      continue;
+    }
+    await tx.returnDraft.updateMany({
+      where: { ...where, id: draft.id, sealedQuoteToken: draft.sealedQuoteToken },
+      data: { ...data, sealedQuoteToken, updatedAt: draft.updatedAt },
+    });
+  }
+  // Preserve the original recency ordering used for draft selection and
+  // refund reconciliation.
+  await tx.$executeRaw`UPDATE "ReturnDraft" SET "customerSubjectHash" = ${customerSubjectHash}
+    WHERE "shop" = ${shop} AND "customerSubjectHash" = ANY(${previous}::text[])`;
+  await tx.$executeRaw`UPDATE "AgentReturn" SET "customerSubjectHash" = ${customerSubjectHash}
+    WHERE "shop" = ${shop} AND "customerSubjectHash" = ANY(${previous}::text[])`;
+  await tx.privacyRequest.updateMany({ where, data });
+  await tx.personalDataAccess.updateMany({ where, data });
+  return customerSubjectHash;
 }
 
 export async function addConnectionEmail(
@@ -65,6 +117,7 @@ export async function addConnectionEmail(
 export async function listConnectionEmails(connectionId: string) {
   const rows = await prisma.connectionEmail.findMany({
     where: { connectionId },
+    include: { exclusions: { select: { shop: true } } },
     orderBy: { confirmedAt: "desc" },
     take: 20,
   });
@@ -73,23 +126,27 @@ export async function listConnectionEmails(connectionId: string) {
     id: string;
     email: string;
     emailHash: string;
+    excludedShops: string[];
     source: string;
     confirmedAt: Date;
   }> = [];
   for (const row of rows) {
     try {
       const opened = unsealWithRotation(row.sealedEmail, context);
-      if (!opened.current)
+      const hashes = customerIdentityHashes(emailSubject(opened.value));
+      if (!hashes.includes(row.emailHash)) continue;
+      if (!opened.current || row.emailHash !== hashes[0])
         await prisma.connectionEmail
           .updateMany({
             where: { id: row.id },
-            data: { sealedEmail: seal(opened.value, context) },
+            data: { emailHash: hashes[0], sealedEmail: seal(opened.value, context) },
           })
           .catch(() => {});
       emails.push({
         id: row.id,
         email: opened.value,
-        emailHash: row.emailHash,
+        emailHash: hashes[0],
+        excludedShops: row.exclusions?.map((item) => item.shop) ?? [],
         source: row.source,
         confirmedAt: row.confirmedAt,
       });
@@ -119,14 +176,15 @@ export async function linkStoreByConnectionEmail(
   only?: string,
 ) {
   const emails = (await listConnectionEmails(connectionId)).filter(
-    (entry) => !only || entry.email === only,
+    (entry) => (!only || entry.email === only) && !entry.excludedShops.includes(shop),
   );
   if (!emails.length) return { status: "no_emails" as const };
   for (const entry of emails) {
     let found: boolean;
     try {
       found = await lookup(shop, entry.email);
-    } catch {
+    } catch (error) {
+      if (orderLookupDenied(error)) return { status: "store_not_ready" as const };
       return { status: "lookup_unavailable" as const };
     }
     if (!found) continue;
@@ -139,12 +197,25 @@ export async function linkStoreByConnectionEmail(
       sessionId: null,
       lastUsedAt: new Date(now),
     };
-    const link = await prisma.agentStoreLink.upsert({
-      where: { connectionId_shop: { connectionId, shop } },
-      create: { connectionId, shop, ...linkData },
-      update: { ...linkData, createdAt: new Date(now) },
-      include: { session: true },
+    const link = await prisma.$transaction(async (tx) => {
+      // The lookup can finish after a redaction, disconnect or removal.
+      // Lock the confirmation and re-check before writing a link.
+      const live = await tx.connectionEmail.updateMany({
+        where: { id: entry.id, connectionId },
+        data: { emailHash: entry.emailHash },
+      });
+      if (!live.count || await tx.emailStoreExclusion.findUnique({
+        where: { connectionEmailId_shop: { connectionEmailId: entry.id, shop } },
+      })) return null;
+      await migrateEmailSubject(tx, shop, entry.email);
+      return tx.agentStoreLink.upsert({
+        where: { connectionId_shop: { connectionId, shop } },
+        create: { connectionId, shop, ...linkData },
+        update: { ...linkData, createdAt: new Date(now) },
+        include: { session: true },
+      });
     });
+    if (!link) continue;
     return { status: "linked" as const, link };
   }
   return { status: "no_match" as const };
@@ -173,6 +244,7 @@ export async function storesWithCustomerOrders(
       .filter((shop) => !result.has(shop))
       .map(async (shop) => {
         for (const entry of emails) {
+          if (entry.excludedShops.includes(shop)) continue;
           try {
             if (await lookup(shop, entry.email)) {
               result.set(shop, true);

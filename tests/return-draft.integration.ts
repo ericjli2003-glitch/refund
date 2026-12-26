@@ -11,8 +11,8 @@ assert.ok(["localhost", "127.0.0.1"].includes(database.hostname) && database.pat
 process.env.SHOPIFY_APP_URL = "https://refund.test";
 const shop = `draft-${randomUUID()}.myshopify.com`;
 const context = { shop, customerSubjectHash: "verified-a" };
-function quote(number: string) {
-  const expiresAt = Date.now() + 600_000;
+function quote(number: string,lifetime=600_000) {
+  const expiresAt = Date.now() + lifetime;
   const items = [{ lineItemId: `gid://shopify/LineItem/${number}`, quantity: 1 }];
   const expectedRefund = { amount: number, currencyCode: "CAD" };
   const value = {
@@ -28,6 +28,15 @@ function quote(number: string) {
 }
 try {
   await prisma.session.create({ data: { id: `offline_${shop}`, shop, isOnline: false, state: "test", accessToken: "test-only-never-sent" } });
+  const short=await saveReturnQuote(context,quote("12",15_000));
+  const renewed=await saveReturnQuote(context,quote("12"));
+  assert.notEqual(renewed.quoteId,short.quoteId);
+  assert.ok(Date.parse(renewed.quote.expiresAt)-Date.now()>300000);
+  await prisma.returnDraft.deleteMany({where:context});
+  const fresh=await Promise.allSettled([saveReturnQuote(context,quote("11")),saveReturnQuote(context,quote("12"))]);
+  assert.ok(fresh.some(r=>r.status==="fulfilled"));
+  assert.equal(await prisma.returnDraft.count({where:context}),1,"two simultaneous first quotes share one draft");
+  await prisma.returnDraft.deleteMany({where:context});
   const input = { merchant: shop, itemName: "Snowboard", idempotencyKey: randomUUID() };
   const intake = await startReturnIntake(input);
   assert.equal(intake.status, "verification_required");

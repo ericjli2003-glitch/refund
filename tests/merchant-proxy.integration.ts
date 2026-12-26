@@ -8,6 +8,7 @@ import {
   abstractFetch,
   setAbstractFetchFunc,
 } from "@shopify/shopify-api/runtime";
+import {submitReturnQuote} from "../app/services/return-quote.server";
 import prisma from "../app/db.server";
 import { handleMerchantProxy } from "../app/services/merchant-proxy-http.server";
 import { action as returnAction } from "../app/routes/api.returns.$shop";
@@ -197,6 +198,13 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         request.headers.get("X-Shopify-Access-Token"),
         "fixture-admin-token",
       );
+      if (query.includes("OriginalPaymentEligibility")) {
+        const payment = { order: { transactions: [{
+          kind: "SALE", status: "SUCCESS", gateway: "card", manualPaymentGateway: false,
+          amountSet: { presentmentMoney: { amount: "1000.00", currencyCode: "CAD" } },
+        }] } };
+        return Response.json({ data: payment });
+      }
       if (query.includes("ReturnReasonDefinitions"))
         return Response.json({
           data: {
@@ -324,6 +332,7 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
               refunds: [
                 {
                   id: refundId,
+                  totalRefundedSet: { presentmentMoney: { amount, currencyCode: "CAD" } },
                   return: { id: returnId },
                   transactions: {
                     nodes: [{ kind: "REFUND", status: paymentStatus }],
@@ -864,6 +873,7 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         string,
         unknown
       >;
+      assert.equal((await portal("confirm",{quoteId:randomUUID(),quoteToken,customerConfirmed:true})).status,400);
       for (const changes of [
         { subject: "another-customer" },
         { shop: missingShop },
@@ -879,6 +889,18 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
           400,
         );
       }
+      for(const change of [{refundTiming:"ON_RECEIPT"},{automaticRefundsEnabled:false},{maxAutoRefundAmount:"10.00"}]){
+        await prisma.storePolicy.update({where:{shop},data:change});
+        const invalid=await portal("confirm",{quoteToken,customerConfirmed:true});
+        assert.equal(invalid.status,400,await invalid.clone().text());
+        assert.equal(mutations.length,0);
+        await prisma.storePolicy.update({where:{shop},data:{refundTiming:"IMMEDIATE",automaticRefundsEnabled:true,maxAutoRefundAmount:"100.00"}});
+      }
+      const purchase=orders.customer.orders.nodes[0];
+      const purchasedAt=purchase.processedAt;
+      purchase.processedAt=new Date(Date.now()-31*86_400_000).toISOString();
+      assert.equal((await portal("confirm",{quoteToken,customerConfirmed:true})).status,400);
+      purchase.processedAt=purchasedAt;
       amount = "26.00";
       assert.equal(
         (await portal("confirm", { quoteToken, customerConfirmed: true }))
@@ -889,15 +911,59 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       assert.equal(mutations.length, 0);
     },
   );
+  await t.test("a basket checks the whole limit and reports the durable result after a lost reply",async()=>{
+    const secondOrder="gid://shopify/Order/999";
+    const secondLine="gid://shopify/LineItem/999";
+    const first=orders.customer.orders.nodes[0];
+    const copy=structuredClone(first);
+    copy.id=secondOrder;
+    copy.name="#999";
+    copy.returnInformation.returnableLineItems.nodes[0].lineItem.id=secondLine;
+    orders.customer.orders.nodes.push(copy);
+    const signed=verifyQuoteSignature(quoteToken) as {subject:string};
+    const id=randomUUID();
+    const expectedRefund={amount:"25.00",currencyCode:"CAD"};
+    const selections=[{orderId,items:[{lineItemId,quantity:1}],expectedRefund},
+      {orderId:secondOrder,items:[{lineItemId:secondLine,quantity:1}],expectedRefund}];
+    const basket={quoteToken:signQuote({...signed,id,orders:selections,expectedRefund:{...expectedRefund,amount:"50.00"}}),customerConfirmed:true};
+    const customerToken="fixture-customer-token";
+    try{
+      await prisma.storePolicy.update({where:{shop},data:{maxAutoRefundAmount:"40.00"}});
+      await assert.rejects(submitReturnQuote(shop,customerToken,basket,async()=>assert.fail("no payment")),/basket exceeds/);
+      await prisma.storePolicy.update({where:{shop},data:{maxAutoRefundAmount:"100.00"}});
+      let writes=0;
+      const result=await submitReturnQuote(shop,customerToken,basket,async args=>{
+        writes++;
+        if(args.orderId===secondOrder)throw new Error("Store declined");
+        await prisma.agentReturn.create({data:{shop,customerSubjectHash:signed.subject,orderId,
+          requestedLineItems:selections[0].items,idempotencyKey:args.idempotencyKey,status:"NEEDS_ATTENTION",returnId}});
+        throw new Error("Dropped reply");
+      });
+      assert.equal(writes,2);
+      assert.equal(result.status,"PARTIAL");
+      assert.equal(result.orders[0].status,"NEEDS_ATTENTION");
+      assert.equal(result.orders[1].status,"NOT_SUBMITTED");
+      assert.equal(result.amount,null);
+      const again=await submitReturnQuote(shop,customerToken,basket,async()=>assert.fail("no second payment"));
+      assert.equal(again.orders[0].status,"NEEDS_ATTENTION");
+      assert.equal(again.status,"PARTIAL");
+    }finally{
+      orders.customer.orders.nodes.pop();
+      await prisma.agentReturn.deleteMany({where:{shop,idempotencyKey:{startsWith:id+":"}}});
+      await prisma.storePolicy.update({where:{shop},data:{maxAutoRefundAmount:"100.00"}});
+    }
+  });
   await t.test(
     "explicit confirmation reaches Customer and Admin APIs once; retry/status never duplicates payment",
     async () => {
-      const confirmed = await portal("confirm", {
-        quoteToken,
-        customerConfirmed: true,
-      });
-      assert.equal(confirmed.status, 200, await confirmed.clone().text());
-      const { result } = await confirmed.json();
+      const both=await Promise.all([1,2].map(()=>portal("confirm",{quoteToken,customerConfirmed:true})));
+      const results=await Promise.all(both.map(async response=>{
+        assert.equal(response.status,200,await response.clone().text());
+        return (await response.json()).result;
+      }));
+      assert.ok(results.every(row=>row.status!=="NOT_SUBMITTED"));
+      const result=results.find(row=>row.status==="REFUND_SUBMITTED");
+      assert.ok(result,JSON.stringify(results));
       assert.equal(result.status, "REFUND_SUBMITTED");
       assert.equal(result.refundStatus, "PENDING");
       assert.equal(result.paymentMethod, "Original payment method");
@@ -914,12 +980,19 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         customerConfirmed: true,
       });
       assert.equal(retry.status, 200, await retry.clone().text());
+      const expired=signQuote({...verifyQuoteSignature(quoteToken) as Record<string,unknown>,expiresAt:Date.now()-1000});
+      const recovered=await portal("confirm",{quoteToken:expired,customerConfirmed:true});
+      assert.equal(recovered.status,200,await recovered.clone().text());
+      assert.equal((await recovered.json()).result.refundId,refundId);
       const status = await (await portal("status")).json();
       assert.ok(JSON.stringify(status).includes("REFUND_SUBMITTED"));
       assert.equal(status.session.submissions[0].refundStatus, "PENDING");
       assert.match(status.session.submissions[0].message, /not yet confirmed/);
       assert.equal(mutations.length, 3);
       assert.equal(await prisma.agentReturn.count({ where: { shop } }), 1);
+      // A pending payment keeps the whole line reserved.
+      assert.equal((await portal("quote", { orderId, items: [{ lineItemId, quantity: 1 }] })).status, 400);
+      await prisma.agentReturn.updateMany({ where: { shop, refundId }, data: { refundStatus: "SUCCESS",updatedAt:new Date(Date.now()-1000) } });
       assert.equal(
         await prisma.agentAccessGrant.count({ where: { shop } }),
         0,
@@ -984,6 +1057,8 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
     },
   );
   await t.test("processor failure retains the refund ID and blocks a second payment on retry", async () => {
+    // Reconcile the previous failed approval before requesting another unit.
+    await prisma.agentReturn.updateMany({ where: { shop, status: "NEEDS_ATTENTION" }, data: { status: "RESOLVED",updatedAt:new Date(Date.now()-1000) } });
     approvalFails = false;
     paymentStatus = "FAILURE";
     const next = await (await portal("quote", { orderId, items: [{ lineItemId, quantity: 2 }] })).json();
@@ -1035,5 +1110,22 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
     assert.equal(await prisma.webhookReceipt.count({ where: { id: event } }), 1);
     const status = await (await portal("status")).json();
     assert.ok(status.session.submissions.some((record: { message: string }) => /bank may still take time/.test(record.message)));
+  });
+  await t.test("on-receipt confirmation opens the return without processing a payment",async()=>{
+    await prisma.storePolicy.update({where:{shop},data:{refundTiming:"ON_RECEIPT"}});
+    await prisma.agentReturn.updateMany({where:{shop},data:{status:"RESOLVED",updatedAt:new Date(Date.now()-5000)}});
+    paymentStatus="SUCCESS";
+    approvalFails=false;
+    const before=mutations.length;
+    const next=await portal("quote",{orderId,items:[{lineItemId,quantity:1}]});
+    assert.equal(next.status,200,await next.clone().text());
+    const {quote}=await next.json();
+    const response=await portal("confirm",{quoteToken:quote.quoteToken,customerConfirmed:true});
+    assert.equal(response.status,200,await response.clone().text());
+    const {result}=await response.json();
+    assert.equal(result.status,"AWAITING_ITEM");
+    assert.equal(result.amount,null);
+    assert.equal(result.refundId,null);
+    assert.deepEqual(mutations.slice(before),["orderRequestReturn","returnApproveRequest"]);
   });
 });

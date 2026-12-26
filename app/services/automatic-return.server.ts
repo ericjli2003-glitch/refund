@@ -1,8 +1,10 @@
-import { Prisma } from "@prisma/client";
+import type { AgentReturn, Prisma } from "@prisma/client";
 
 import prisma from "../db.server";
 import { assertNotFunded } from "./funded-entitlements.server";
-import { refundPaymentStatus } from "../refund-status";
+import { assertNoUnresolvedReturn, withReturnOrderLock } from "./return-order-guard.server";
+import { assertOriginalPayment } from "./original-payment-eligibility.server";
+import { conflictsWithReceipt, discoverReturn, orderRefunds, recordRefund } from "./shopify-refund-recovery.server";
 import {
   CustomerAccountApiError,
   customerAccountGraphql,
@@ -77,7 +79,10 @@ export type ReturnableOrder = {
 };
 
 type CustomerOrdersResponse = {
-  customer: { id: string; orders: { nodes: ReturnableOrder[] } };
+  customer: {
+    id: string;
+    orders: { nodes: ReturnableOrder[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+  };
 };
 
 export type ReturnCalculation = {
@@ -93,21 +98,12 @@ export type ReturnCalculation = {
 
 type ReturnCalculationResponse = { returnCalculate: ReturnCalculation };
 
-type OrderRefund = {
-  id: string;
-  createdAt?: string | null;
-  return: { id: string } | null;
-  transactions: {
-    nodes: Array<{ kind: string; status: string }>;
-    pageInfo: { hasNextPage: boolean };
-  };
-};
-
 const CUSTOMER_ORDERS_QUERY = `#graphql
-  query CustomerReturnableOrders($first: Int!) {
+  query CustomerReturnableOrders($first: Int!, $after: String) {
     customer {
       id
-      orders(first: $first, sortKey: PROCESSED_AT, reverse: true) {
+      orders(first: $first, after: $after, sortKey: PROCESSED_AT, reverse: true) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           name
@@ -208,7 +204,7 @@ const RETURN_DETAILS_QUERY = `#graphql
           ... on ReturnLineItem {
             id
             quantity
-            fulfillmentLineItem { lineItem { id } }
+            fulfillmentLineItem { id lineItem { id } }
           }
         }
       }
@@ -218,7 +214,7 @@ const RETURN_DETAILS_QUERY = `#graphql
             nodes {
               id
               totalQuantity
-              fulfillmentLineItem { lineItem { id } }
+              fulfillmentLineItem { id lineItem { id } }
             }
           }
         }
@@ -276,24 +272,6 @@ const DISPOSE_MUTATION = `#graphql
   }
 `;
 
-// returnProcess does not echo the refund it creates, so the refund a return
-// produced is found by matching Refund.return.id.
-const ORDER_REFUNDS_QUERY = `#graphql
-  query OrderRefundsForReturn($orderId: ID!) {
-    order(id: $orderId) {
-      refunds(first: 250) {
-        id
-        createdAt
-        return { id }
-        transactions(first: 100) {
-          nodes { kind status }
-          pageInfo { hasNextPage }
-        }
-      }
-    }
-  }
-`;
-
 function throwOnUserErrors(errors: UserError[], action: string) {
   if (!errors.length) return;
   throw new Error(
@@ -333,37 +311,6 @@ async function approveReturn(
     throw new Error(
       "Shopify did not confirm that this order's return is open. No refund was submitted.",
     );
-}
-
-async function orderRefunds(admin: AdminGraphql, orderId: string) {
-  const { order } = await adminData<{ order: { refunds: OrderRefund[] } | null }>(
-    admin,
-    ORDER_REFUNDS_QUERY,
-    { orderId },
-    "Shopify could not list this order's refunds.",
-  );
-  if (!order) throw new Error("Shopify could not find this order.");
-  return order.refunds;
-}
-
-function recordRefund(recordId: string, refund: OrderRefund) {
-  const paymentStatus = refundPaymentStatus(
-    refund.transactions.nodes,
-    refund.transactions.pageInfo.hasNextPage,
-  );
-  return prisma.agentReturn.update({
-    where: { id: recordId },
-    data: {
-      refundId: refund.id,
-      returnStatus: "PROCESSED",
-      status: paymentStatus === "FAILED" ? "NEEDS_ATTENTION" : "REFUND_SUBMITTED",
-      refundStatus: paymentStatus,
-      failureReason:
-        paymentStatus === "FAILED"
-          ? "Shopify reported a failed refund transaction. Check all payments before retrying; part of the refund may have succeeded."
-          : null,
-    },
-  });
 }
 
 // Maps the confirmed items onto the approved return. With `dispose`, each
@@ -431,6 +378,7 @@ export async function processApprovedReturn({
   items,
   confirmed,
   dispose,
+  restock = true,
 }: {
   admin: AdminGraphql;
   shop: string;
@@ -440,6 +388,7 @@ export async function processApprovedReturn({
   items: RequestedItem[];
   confirmed: Money;
   dispose: boolean;
+  restock?: boolean;
 }) {
   // The only place money moves; rechecked here for every path that reaches it.
   await assertNotFunded({ shop, orderId, items, returnId });
@@ -449,6 +398,7 @@ export async function processApprovedReturn({
     returnId,
     items,
     dispose,
+    restock,
   });
 
   const noRefund =
@@ -490,6 +440,19 @@ export async function processApprovedReturn({
     confirmed,
   );
 
+  // Commit the attempt before the irreversible API call. A timeout, crash,
+  // or delayed listing must never be treated as permission to pay again.
+  const intent = await prisma.agentReturn.updateMany({
+    where: {
+      id: recordId, shop, orderId, returnId, refundId: null, refundAttemptedAt: null,
+      status: { in: ["RETURN_OPEN", "RETRYING", "RECEIVING"] },
+      returnStatus: "OPEN",
+    },
+    data: { refundAttemptedAt: new Date() },
+  });
+  if (intent.count !== 1)
+    throw new Error("The return changed or payment may already have started. Check Shopify before proceeding.");
+
   const { returnProcess } = await adminData<{
     returnProcess: {
       return: { id: string; status: string } | null;
@@ -509,6 +472,11 @@ export async function processApprovedReturn({
     },
     "Shopify could not process the return.",
   );
+  if (!returnProcess.return && returnProcess.userErrors.length)
+    await prisma.agentReturn.updateMany({
+      where: { id: recordId, refundId: null, returnStatus: "OPEN" },
+      data: { refundAttemptedAt: null },
+    });
   throwOnUserErrors(returnProcess.userErrors, "Shopify could not process the return");
   // Refunding on receipt disposes the items in the same call, so Shopify closes
   // the return. An immediate refund carries no dispositions by design (decision
@@ -523,7 +491,7 @@ export async function processApprovedReturn({
       "Shopify did not confirm that this return was processed. No refund was confirmed submitted.",
     );
 
-  let refund: OrderRefund | undefined;
+  let refund;
   try {
     refund = (await orderRefunds(admin, orderId)).find(
       (candidate) => candidate.return?.id === returnId,
@@ -533,7 +501,7 @@ export async function processApprovedReturn({
   }
   if (!refund)
     return prisma.agentReturn.update({
-      where: { id: recordId },
+      where: { id: recordId, refundId: null, status: { in: ["RECEIVING", "RETRYING", "RETURN_OPEN"] } },
       data: {
         status: "NEEDS_ATTENTION",
         returnStatus: "PROCESSED",
@@ -541,7 +509,7 @@ export async function processApprovedReturn({
           "The return was processed, but its refund record could not be located to confirm payment status.",
       },
     });
-  return recordRefund(recordId, refund);
+  return recordRefund(recordId, refund, confirmed);
 }
 
 // Shopify is rechecked before any money moves. Returns the recorded row when
@@ -550,23 +518,23 @@ export async function processApprovedReturn({
 // returns null when refunding now is safe.
 async function settledOrBlocked(
   admin: AdminGraphql,
-  record: { id: string; orderId: string; returnId: string; createdAt: Date },
+  record: AgentReturn & { returnId: string },
   approveRequested: boolean,
 ) {
   const refunds = await orderRefunds(admin, record.orderId);
-  const linked = refunds.find((refund) => refund.return?.id === record.returnId);
-  if (linked) return recordRefund(record.id, linked);
-  if (
-    refunds.some(
-      (refund) =>
-        !refund.return &&
-        refund.createdAt &&
-        Date.parse(refund.createdAt) >= record.createdAt.getTime(),
-    )
-  )
+  const linked = refunds.filter((refund) => refund.return?.id === record.returnId);
+  if (linked.length === 1) return recordRefund(record.id, linked[0], record);
+  if (linked.length || refunds.length >= 250 || record.refundAttemptedAt || record.returnStatus === "PROCESSED")
+    throw new Error("A payment may already have been sent. Check the payments in Shopify. Gooper.io will not send another refund.");
+  for (const refund of refunds) {
+    // Shopify timestamps can be rounded to a whole second.
+    if (Date.parse(refund.createdAt) < record.createdAt.getTime() - 1000) continue;
+    if (!approveRequested && await conflictsWithReceipt(admin, refund.id, storedItems(record.requestedLineItems)) === false)
+      continue;
     throw new Error(
-      "This order was refunded in Shopify after the customer's request. Gooper.io issued no further refund; resolve the return in Shopify.",
+      "This order was refunded in Shopify after the customer's request. Gooper.io issued no further refund. Resolve the return in Shopify.",
     );
+  }
   const current = (
     await adminData<{
       return: { status: string; order: { id: string } } | null;
@@ -585,16 +553,26 @@ async function settledOrBlocked(
   return null;
 }
 
+const IDLE_MS = 5 * 60_000;
+function idle(record: { status: string; updatedAt?: Date; shop?: string }) {
+  return !record.shop?.startsWith("wix-") &&
+    ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN", "RETRYING", "RECEIVING"].includes(record.status) &&
+    !!record.updatedAt && record.updatedAt.getTime() <= Date.now() - IDLE_MS;
+}
+
 export function canRetryReturn(record: {
   status: string;
   returnId: string | null;
   refundId: string | null;
   amount: string | null;
   currencyCode: string | null;
+  updatedAt?: Date;
+  shop?: string;
 }) {
   return (
-    record.status === "NEEDS_ATTENTION" &&
-    Boolean(record.returnId && !record.refundId && record.amount && record.currencyCode)
+    (record.status === "NEEDS_ATTENTION" || idle(record)) &&
+    Boolean((record.returnId || (record.updatedAt && !record.shop?.startsWith("wix-"))) &&
+      !record.refundId && record.amount && record.currencyCode)
   );
 }
 
@@ -639,13 +617,27 @@ export function canArchiveReturn(record: {
   refundTiming: string | null;
   itemReceivedAt: Date | null;
   archivedAt: Date | null;
+  refundStatus?: string | null;
 }) {
-  if (record.archivedAt) return false;
-  return !(
-    canRetryReturn(record) ||
-    canReceiveReturn(record) ||
-    canRemoveReturn(record)
-  );
+  return !record.archivedAt && (record.status === "RESOLVED" ||
+    (["REFUND_SUBMITTED", "REFUND_RECORDED"].includes(record.status) &&
+      !!record.refundId && record.refundStatus === "SUCCESS" && !canReceiveReturn(record)));
+}
+
+export function canResolveReturn(record: { status: string; updatedAt?: Date }) {
+  return record.status === "NEEDS_ATTENTION" || record.status === "AWAITING_ITEM" || idle(record);
+}
+
+export async function resolveInShopify(shop: string, id: string) {
+  const record = await prisma.agentReturn.findFirst({ where: { shop, id } });
+  if (!record || isWixStore(shop) || !canResolveReturn(record))
+    throw new Error("This return cannot be resolved manually right now.");
+  // The merchant explicitly attests that Shopify has been reconciled. Keep
+  // the audit trail, without asserting a refund amount or processing stock.
+  await prisma.agentReturn.update({
+    where: { id, shop, status: record.status, updatedAt: record.updatedAt },
+    data: { status: "RESOLVED" },
+  });
 }
 
 export async function setReturnArchived(
@@ -664,23 +656,30 @@ export async function setReturnArchived(
       "This return still needs an action, so it stays on the list.",
     );
   await prisma.agentReturn.update({
-    where: { id: record.id },
+    where: { id: record.id, shop, updatedAt: record.updatedAt },
     data: { archivedAt: archived ? new Date() : null },
   });
 }
 
-export async function removeUnsubmittedReturn(shop: string, agentReturnId: string) {
+export async function removeUnsubmittedReturn(shop: string, agentReturnId: string, admin?: AdminGraphql) {
+  const record = await prisma.agentReturn.findFirst({ where: { shop, id: agentReturnId } });
+  const blocked = new Error("Only a request Shopify never created a return for can be removed.");
+  if (!record || !canRemoveReturn(record)) throw blocked;
+  if (!isWixStore(shop)) {
+    const client = admin ?? await adminFor(shop);
+    if (await discoverReturn(client, record, storedItems(record.requestedLineItems)))
+      throw new Error("Shopify already has a matching return. Use Retry to recover it.");
+    const refunds = await orderRefunds(client, record.orderId);
+    if (refunds.length >= 250 || refunds.some((entry) =>
+      !(Date.parse(entry.createdAt) < record.createdAt.getTime() - 1000))) throw blocked;
+  }
   const removed = await prisma.agentReturn.deleteMany({
     where: {
-      id: agentReturnId,
-      shop,
-      status: { in: ["NOT_SUBMITTED", "NEEDS_ATTENTION"] },
-      returnId: null,
-      refundId: null,
+      id: agentReturnId, shop, updatedAt: record.updatedAt, status: record.status,
+      returnId: null, refundId: null, refundAttemptedAt: null,
     },
   });
-  if (removed.count !== 1)
-    throw new Error("Only a request Shopify never created a return for can be removed.");
+  if (removed.count !== 1) throw blocked;
 }
 
 function storedItems(value: Prisma.JsonValue): RequestedItem[] {
@@ -717,12 +716,11 @@ export async function retryApprovedReturn(
     );
   const items = storedItems(record.requestedLineItems);
   const claimed = await prisma.agentReturn.updateMany({
-    where: { id: record.id, shop, status: "NEEDS_ATTENTION", refundId: null },
+    where: { id: record.id, shop, status: record.status, updatedAt: record.updatedAt, refundId: null },
     data: { status: "RETRYING" },
   });
   if (claimed.count !== 1)
     throw new Error("This return is already being retried.");
-  const returnId = record.returnId!;
   try {
     if (isWixStore(shop))
       return await retryWixReturn(
@@ -730,15 +728,27 @@ export async function retryApprovedReturn(
         items,
       );
     const client = admin ?? (await adminFor(shop));
+    const returnId = record.returnId ?? await discoverReturn(client, record, items);
+    if (!returnId) throw new Error("No matching return is visible in Shopify. Check the order before removing this request.");
+    if (!record.returnId) {
+      await withReturnOrderLock(shop, record.orderId, async (tx) => {
+        const taken = await tx.agentReturn.findFirst({ where: { shop, returnId } });
+        if (taken) throw new Error("This Shopify return already belongs to another request.");
+        await tx.agentReturn.update({
+          where: { id: record.id, status: "RETRYING", returnId: null },
+          data: { returnId },
+        });
+      });
+    }
     const settled = await settledOrBlocked(client, { ...record, returnId }, true);
     if (settled) return settled;
     if (record.refundTiming === "ON_RECEIPT" && !record.itemReceivedAt)
       return await prisma.agentReturn.update({
-        where: { id: record.id },
+        where: { id: record.id, status: "RETRYING", refundId: null },
         data: { status: "AWAITING_ITEM", returnStatus: "OPEN", failureReason: null },
       });
     await prisma.agentReturn.update({
-      where: { id: record.id },
+      where: { id: record.id, status: "RETRYING", refundId: null },
       data: { returnStatus: "OPEN" },
     });
     return await processApprovedReturn({
@@ -751,10 +761,11 @@ export async function retryApprovedReturn(
       confirmed: { amount: record.amount!, currencyCode: record.currencyCode! },
       // Returns from before refund timing existed restocked at refund time.
       dispose: record.refundTiming !== "IMMEDIATE",
+      restock: record.restockRequested ?? !record.refundTiming,
     });
   } catch (error) {
-    await prisma.agentReturn.update({
-      where: { id: record.id },
+    await prisma.agentReturn.updateMany({
+      where: { id: record.id, status: "RETRYING", refundId: null },
       data: {
         status: "NEEDS_ATTENTION",
         failureReason: errorText(error, "The retry failed."),
@@ -792,7 +803,12 @@ export async function receiveReturnedItems(
   // flagging the return as processed outside Gooper.io.
   const claimed = await prisma.agentReturn.updateMany({
     where: { id: record.id, shop, status: record.status, itemReceivedAt: null },
-    data: { itemReceivedAt: new Date(), ...(onReceipt ? { status: "RECEIVING" } : {}) },
+    data: {
+      itemReceivedAt: new Date(), restockRequested: restock,
+      ...(onReceipt ? { status: "RECEIVING" } : {
+        failureReason: "Receipt started. If it does not finish, verify inventory in the store before adjusting stock.",
+      }),
+    },
   });
   if (claimed.count !== 1)
     throw new Error("This return is already being marked received.");
@@ -800,7 +816,7 @@ export async function receiveReturnedItems(
   try {
     if (isWixStore(shop))
       return await receiveWixReturn(
-        { ...record, amount: record.amount!, currencyCode: record.currencyCode! },
+        { ...record, restockRequested: restock, amount: record.amount!, currencyCode: record.currencyCode! },
         items,
         restock,
       );
@@ -846,28 +862,23 @@ export async function receiveReturnedItems(
       items,
       confirmed: { amount: record.amount!, currencyCode: record.currencyCode! },
       dispose: true,
+      restock,
     });
   } catch (error) {
-    // Wix refunds and restocks can't be looked up and undone the way Shopify
-    // returns can, so anything but a clear refusal may already have moved
-    // money or stock: it stays received and goes to the merchant rather than
-    // back to a button that would do it again.
-    if (isWixStore(shop) && !(error instanceof ReturnNotCreatedError)) {
-      await prisma.agentReturn.update({
-        where: { id: record.id },
-        data: {
-          status: "NEEDS_ATTENTION",
-          failureReason: errorText(error, "Marking the return received failed."),
-        },
-      });
-      throw error;
-    }
-    await prisma.agentReturn.update({
-      where: { id: record.id },
+    // Never re-arm a payment or inventory button on a lost write response.
+    // An inventory problem does not undo a payment or suppress its webhooks.
+    const refused = error instanceof ReturnNotCreatedError;
+    await prisma.agentReturn.updateMany({
+      where: {
+        id: record.id, shop,
+        ...(onReceipt ? { status: "RECEIVING", refundId: null }
+          : { status: { in: ["REFUND_SUBMITTED", "REFUND_RECORDED"] } }),
+      },
       data: {
-        itemReceivedAt: null,
-        ...(onReceipt ? { status: "AWAITING_ITEM" } : {}),
-        failureReason: errorText(error, "Marking the return received failed."),
+        ...(onReceipt ? { status: refused ? "AWAITING_ITEM" : "NEEDS_ATTENTION" } : {}),
+        ...(refused ? { itemReceivedAt: null, restockRequested: null } : {}),
+        failureReason: onReceipt ? errorText(error, "Check the refund and stock in the store.")
+          : "Inventory update unconfirmed. Check the returned items in the store before adjusting stock.",
       },
     });
     throw error;
@@ -888,17 +899,22 @@ export async function getReturnableOrders(
     return wixCustomerOrders(shop, access, await wixApiFor(shop));
   }
   if (typeof access !== "string") return verifiedCustomerOrders(shop, access);
-  const result = await customerAccountGraphql<CustomerOrdersResponse>(
-    shop,
-    access,
-    CUSTOMER_ORDERS_QUERY,
-    { first: 20 },
-  );
-
-  return {
-    customerId: result.customer.id,
-    orders: result.customer.orders.nodes,
-  };
+  const orders: ReturnableOrder[] = [];
+  let customerId: string | undefined;
+  let after: string | null = null;
+  const seen = new Set<string>();
+  for (;;) {
+    const { customer }: CustomerOrdersResponse = await customerAccountGraphql<CustomerOrdersResponse>(
+      shop, access, CUSTOMER_ORDERS_QUERY, { first: 20, after },
+    );
+    if (customerId && customerId !== customer.id) throw new Error("Customer session changed. Sign in again.");
+    customerId = customer.id;
+    orders.push(...customer.orders.nodes);
+    if (!customer.orders.pageInfo?.hasNextPage) return { customerId, orders };
+    after = customer.orders.pageInfo.endCursor;
+    if (!after || seen.has(after) || seen.size>=49) throw new Error("Shopify could not load the remaining orders.");
+    seen.add(after);
+  }
 }
 
 export async function calculateReturn(
@@ -967,6 +983,8 @@ export async function executeAutomaticReturn({
   idempotencyKey,
   expectedRefund,
   refundTiming,
+  quotedAt = new Date(),
+  checkPayment = assertOriginalPayment,
   lookupReturnReason = (store) => otherReturnReasonId(store),
 }: {
   shop: string;
@@ -977,6 +995,8 @@ export async function executeAutomaticReturn({
   idempotencyKey: string;
   expectedRefund: Money;
   refundTiming: RefundTiming;
+  quotedAt?: Date;
+  checkPayment?: typeof assertOriginalPayment;
   lookupReturnReason?: (shop: string) => Promise<string>;
 }) {
   const policy = await prisma.storePolicy.findUnique({ where: { shop } });
@@ -990,140 +1010,118 @@ export async function executeAutomaticReturn({
   // Earlier identity hashes still match a retry recorded before a secret rotation.
   const subjectHashes = customerIdentityHashes(customerId);
   const subjectHash = subjectHashes[0];
-  const existing = await prisma.agentReturn.findUnique({
-    where: { shop_idempotencyKey: { shop, idempotencyKey } },
-  });
-  if (existing) {
-    if (
-      !subjectHashes.includes(existing.customerSubjectHash) ||
-      existing.orderId !== orderId ||
-      !sameReturnItems(existing.requestedLineItems, items)
-    ) {
+  const key = { shop_idempotencyKey: { shop, idempotencyKey } };
+  function verifyExisting(existing: AgentReturn | null) {
+    if (existing && (!subjectHashes.includes(existing.customerSubjectHash) ||
+      existing.orderId !== orderId || !sameReturnItems(existing.requestedLineItems, items)))
+      throw new Error("This idempotency key belongs to a different customer return request.");
+    return existing && existing.status !== "NOT_SUBMITTED" ? existing : null;
+  }
+  const existing = verifyExisting(await prisma.agentReturn.findUnique({ where: key }));
+  if (existing) return existing;
+
+  const reserve = async () => {
+    // The customer agreed to when the refund would arrive; a store that changed
+    // its timing since the quote needs a fresh confirmation.
+    if (refundTimingOf(policy.refundTiming) !== refundTiming)
       throw new Error(
-        "This idempotency key belongs to a different customer return request.",
+        "The store changed when refunds are issued after this quote. Nothing was submitted. Request a new quote and confirm it again.",
+      );
+
+    const order = orders.find((candidate) => candidate.id === orderId);
+    if (!order) {
+      throw new Error(
+        "That order is not available in the authenticated customer's account.",
       );
     }
-    // Shopify turned the earlier attempt down before creating a return, so
-    // this confirmation can be tried again.
-    if (existing.status !== "NOT_SUBMITTED") return existing;
-  }
 
-  // The customer agreed to when the refund would arrive; a store that changed
-  // its timing since the quote needs a fresh confirmation.
-  if (refundTimingOf(policy.refundTiming) !== refundTiming)
-    throw new Error(
-      "The store changed when refunds are issued after this quote. Nothing was submitted. Request a new quote and confirm it again.",
-    );
-
-  const order = orders.find((candidate) => candidate.id === orderId);
-  if (!order) {
-    throw new Error(
-      "That order is not available in the authenticated customer's account.",
-    );
-  }
-
-  const ageInDays =
-    (Date.now() - new Date(order.processedAt).getTime()) / 86_400_000;
-  if (!Number.isFinite(ageInDays) || ageInDays > policy.returnWindowDays) {
-    throw new Error(
-      `This order is outside the store's ${policy.returnWindowDays}-day return window.`,
-    );
-  }
-
-  const returnable = new Map(
-    order.returnInformation.returnableLineItems.nodes.map((entry) => [
-      entry.lineItem.id,
-      entry.quantity,
-    ]),
-  );
-  if (!items.length || items.length > 50 || hasDuplicateLineItems(items)) {
-    throw new Error("Each line item can appear only once in a return request.");
-  }
-  for (const item of items) {
-    const available = returnable.get(item.lineItemId) ?? 0;
-    if (!Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > available) {
+    const ageInDays =
+      (Date.now() - new Date(order.processedAt).getTime()) / 86_400_000;
+    if (!Number.isFinite(ageInDays) || ageInDays > policy.returnWindowDays) {
       throw new Error(
-        "One or more requested quantities are not currently returnable.",
+        `This order is outside the store's ${policy.returnWindowDays}-day return window.`,
       );
     }
-  }
-  // Units Gooper already paid the customer for must not also be refunded to
-  // the original payment method. Checked before Shopify is asked for a return.
-  await assertNotFunded({ shop, orderId, items, returnable });
 
-  const calculation = await calculateReturn(
-    shop,
-    customerToken,
-    order,
-    items,
-  );
-  const quote = refundFromReturnTotal(calculation.financialSummary.returnTotalSet.presentmentMoney);
-  assertConfirmedAmount(quote, expectedRefund);
-  const policyAmount = refundFromReturnTotal(calculation.financialSummary.returnTotalSet.shopMoney);
-  if (policyAmount.currencyCode !== policy.currencyCode) {
-    throw new Error(
-      `The store's automatic-refund policy currency (${policy.currencyCode}) does not match its Shopify currency (${policyAmount.currencyCode}). Nothing was submitted.`,
+    const returnable = new Map(
+      order.returnInformation.returnableLineItems.nodes.map((entry) => [
+        entry.lineItem.id,
+        entry.quantity,
+      ]),
     );
-  }
-  if (moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)) {
-    throw new Error(
-      `The ${quote.amount} ${quote.currencyCode} refund exceeds this store's automatic refund limit.`,
-    );
-  }
+    if (!items.length || items.length > 50 || hasDuplicateLineItems(items)) {
+      throw new Error("Each line item can appear only once in a return request.");
+    }
+    for (const item of items) {
+      const available = returnable.get(item.lineItemId) ?? 0;
+      if (!Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > available) {
+        throw new Error(
+          "One or more requested quantities are not currently returnable.",
+        );
+      }
+    }
+    // Units Gooper already paid the customer for must not also be refunded to
+    // the original payment method. Checked before Shopify is asked for a return.
+    await assertNotFunded({ shop, orderId, items, returnable });
 
-  let record;
-  if (existing) {
-    const claimed = await prisma.agentReturn.updateMany({
-      where: { id: existing.id, shop, status: "NOT_SUBMITTED" },
-      data: {
-        status: "IN_PROGRESS",
-        failureReason: null,
+    const calculation = await calculateReturn(
+      shop,
+      customerToken,
+      order,
+      items,
+    );
+    const quote = refundFromReturnTotal(calculation.financialSummary.returnTotalSet.presentmentMoney);
+    assertConfirmedAmount(quote, expectedRefund);
+    const policyAmount = refundFromReturnTotal(calculation.financialSummary.returnTotalSet.shopMoney);
+    if (policyAmount.currencyCode !== policy.currencyCode) {
+      throw new Error(
+        `The store's automatic-refund policy currency (${policy.currencyCode}) does not match its Shopify currency (${policyAmount.currencyCode}). Nothing was submitted.`,
+      );
+    }
+    if (moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)) {
+      throw new Error(
+        `The ${quote.amount} ${quote.currencyCode} refund exceeds this store's automatic refund limit.`,
+      );
+    }
+
+    await checkPayment(shop, orderId, quote);
+    return withReturnOrderLock(shop, orderId, async (tx) => {
+      const previous = await tx.agentReturn.findUnique({ where: key });
+      const replay = verifyExisting(previous);
+      if (replay) return { replay };
+      await assertNoUnresolvedReturn(shop, orderId, items, previous?.id, quotedAt, tx);
+      await assertNotFunded({ shop, orderId, items, returnable, client: tx });
+      const data = {
         orderName: order.name,
         customerSubjectHash: subjectHash,
         amount: quote.amount,
         currencyCode: quote.currencyCode,
         refundTiming,
-      },
-    });
-    // Another request is already trying it again.
-    if (claimed.count !== 1)
-      return prisma.agentReturn.findUniqueOrThrow({ where: { id: existing.id } });
-    record = existing;
-  } else {
-    try {
-      record = await prisma.agentReturn.create({
-        data: {
-          shop,
-          orderId,
-          orderName: order.name,
-          idempotencyKey,
-          requestedLineItems: items,
-          customerSubjectHash: subjectHash,
-          amount: quote.amount,
-          currencyCode: quote.currencyCode,
-          refundTiming,
-        },
-      });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2002"
-      ) {
-        const concurrent = await prisma.agentReturn.findUnique({
-          where: { shop_idempotencyKey: { shop, idempotencyKey } },
+      };
+      if (previous) {
+        const claimed = await tx.agentReturn.updateMany({
+          where: { id: previous.id, shop, status: "NOT_SUBMITTED" },
+          data: { ...data, status: "IN_PROGRESS", failureReason: null },
         });
-        if (
-          concurrent &&
-          subjectHashes.includes(concurrent.customerSubjectHash) &&
-          concurrent.orderId === orderId &&
-          sameReturnItems(concurrent.requestedLineItems, items)
-        ) {
-          return concurrent;
-        }
+        if (claimed.count !== 1) throw new Error("This return has already been claimed.");
+        return { record: { ...previous, ...data }, quote, order };
       }
-      throw error;
-    }
-  }
+      const record = await tx.agentReturn.create({
+        data: { ...data, shop, orderId, idempotencyKey, requestedLineItems: items },
+      });
+      return { record, quote, order };
+    });
+  };
+
+  const reservation = await reserve().catch(async (error: unknown) => {
+    // A concurrent submit can use the last returnable unit during preflight.
+    const replay = verifyExisting(await prisma.agentReturn.findUnique({ where: key }));
+    if (replay) return { replay };
+    throw error;
+  });
+  if ("replay" in reservation && reservation.replay) return reservation.replay;
+  if (!("record" in reservation) || !reservation.record) throw new Error("The return could not be reserved.");
+  const { record, quote, order } = reservation;
 
   if (isWixStore(shop))
     return submitWixReturn({
@@ -1155,7 +1153,7 @@ export async function executeAutomaticReturn({
     // may have created a return, so the merchant checks first.
     const refused = error instanceof ReturnNotCreatedError;
     await prisma.agentReturn.update({
-      where: { id: record.id },
+      where: { id: record.id, status: "IN_PROGRESS" },
       data: {
         status: refused ? "NOT_SUBMITTED" : "NEEDS_ATTENTION",
         failureReason: errorText(error, "Unknown automatic return error."),
@@ -1170,7 +1168,7 @@ export async function executeAutomaticReturn({
 
   try {
     await prisma.agentReturn.update({
-      where: { id: record.id },
+      where: { id: record.id, status: "IN_PROGRESS" },
       data: {
         returnId,
         status: "RETURN_REQUESTED",
@@ -1182,11 +1180,11 @@ export async function executeAutomaticReturn({
     await approveReturn(admin, returnId, orderId);
     if (refundTiming === "ON_RECEIPT")
       return await prisma.agentReturn.update({
-        where: { id: record.id },
+        where: { id: record.id, status: "RETURN_REQUESTED", refundId: null },
         data: { status: "AWAITING_ITEM", returnStatus: "OPEN" },
       });
     await prisma.agentReturn.update({
-      where: { id: record.id },
+      where: { id: record.id, status: "RETURN_REQUESTED", refundId: null },
       data: { status: "RETURN_OPEN", returnStatus: "OPEN" },
     });
 
@@ -1203,8 +1201,8 @@ export async function executeAutomaticReturn({
       dispose: false,
     });
   } catch (error) {
-    await prisma.agentReturn.update({
-      where: { id: record.id },
+    await prisma.agentReturn.updateMany({
+      where: { id: record.id, status: { in: ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN"] }, refundId: null },
       data: {
         status: "NEEDS_ATTENTION",
         failureReason: errorText(error, "Unknown automatic return error."),

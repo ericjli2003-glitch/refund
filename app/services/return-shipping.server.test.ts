@@ -55,6 +55,7 @@ const shipping = (deliverable: Record<string, unknown> | null) => () => ({
 const noErrors = (field: string) => () => ({ [field]: { reverseDelivery: { id: DELIVERY }, userErrors: [] } });
 
 function ownReturn(t: TestContext, record: Record<string, unknown> | null = {}) {
+  mockDelegate(t,prisma.agentReturn,"updateMany",async()=>({count:1}));
   return mockDelegate(t, prisma.agentReturn, "findFirst", async () =>
     record && {
       id: "agent-return-1",
@@ -69,7 +70,7 @@ function ownReturn(t: TestContext, record: Record<string, unknown> | null = {}) 
 const TRACKING = {
   agentReturnId: "agent-return-1",
   trackingNumber: "1Z999AA10123456784",
-  trackingUrl: "https://carrier.example/track/1Z999AA10123456784",
+  trackingUrl: "https://www.ups.com/track/1Z999AA10123456784",
 };
 
 test("a customer shipping the item themselves adds tracking to a new reverse delivery without an email", async (t) => {
@@ -87,17 +88,10 @@ test("a customer shipping the item themselves adds tracking to a new reverse del
   assert.ok(!shopify.names().includes("UpdateReturnTracking"));
 });
 
-test("tracking is added to a store label that has none, and never overwrites label tracking", async (t) => {
+test("a store label and store-supplied tracking are protected", async(t)=>{
   ownReturn(t);
-  const withLabel = fakeShopify({
-    ReturnShipping: shipping({ label: { publicFileUrl: "https://cdn.shopify.com/label.pdf" }, tracking: null }),
-    UpdateReturnTracking: noErrors("reverseDeliveryShippingUpdate"),
-  });
-  await addReturnTracking(CUSTOMER, TRACKING, withLabel.admin);
-  assert.equal(
-    withLabel.calls.find((call) => call.name === "UpdateReturnTracking")!.variables.reverseDeliveryId,
-    DELIVERY,
-  );
+  const withLabel=fakeShopify({ReturnShipping:shipping({label:{publicFileUrl:"https://cdn.shopify.com/label.pdf"},tracking:null})});
+  await assert.rejects(addReturnTracking(CUSTOMER,TRACKING,withLabel.admin),/label/);
   const tracked = fakeShopify({
     ReturnShipping: shipping({ tracking: { number: "LABEL123", url: null, carrierName: "UPS" } }),
   });
@@ -123,6 +117,8 @@ test("malformed tracking numbers and non-https links are refused before any look
     { ...TRACKING, trackingNumber: "<script>" },
     { ...TRACKING, trackingNumber: "12" },
     { ...TRACKING, trackingUrl: "http://carrier.example/track" },
+    { ...TRACKING, trackingUrl: "https://www.ups.com@phish.example/login" },
+    { ...TRACKING, trackingUrl: "https://ups.com.example.com/" },
     { ...TRACKING, trackingUrl: "javascript:alert(1)" },
   ]) {
     await assert.rejects(addReturnTracking(CUSTOMER, input, shopify.admin));
@@ -130,7 +126,7 @@ test("malformed tracking numbers and non-https links are refused before any look
   assert.equal(lookup.mock.callCount(), 0);
 });
 
-test("shipping status shows Shopify labels and tracking, and skips returns it can't read", async (t) => {
+test("shipping status shows Shopify labels and tracking, and marks unavailable shipping", async (t) => {
   mockDelegate(t, prisma.agentReturn, "findMany", async () => [
     { id: "agent-return-1", returnId: RETURN },
     { id: "agent-return-2", returnId: "gid://shopify/Return/unreadable" },
@@ -153,5 +149,15 @@ test("shipping status shows Shopify labels and tracking, and skips returns it ca
       carrierName: "UPS",
       canAddTracking: false,
     },
+    {agentReturnId:"agent-return-2",trackingNumber:null,trackingUrl:null,labelUrl:null,carrierName:null,canAddTracking:false,shippingUnavailable:true},
   ]);
+});
+
+test("a shopper can correct only tracking recorded for this reverse delivery",async t=>{
+  ownReturn(t,{trackingDeliveryId:DELIVERY,trackingNumber:"TYPO1"});
+  const api=fakeShopify({ReturnShipping:shipping({tracking:{number:"TYPO1"}}),UpdateReturnTracking:noErrors("reverseDeliveryShippingUpdate")});
+  await addReturnTracking(CUSTOMER,TRACKING,api.admin);
+  assert.equal(api.calls[1].variables.reverseDeliveryId,DELIVERY);
+  const other=fakeShopify({ReturnShipping:shipping({tracking:{number:"NEWLABEL"}})});
+  await assert.rejects(addReturnTracking(CUSTOMER,TRACKING,other.admin),/already has tracking/);
 });

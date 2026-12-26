@@ -251,7 +251,7 @@ test("a Wix site installs, is found, links a customer, and is removed without to
   // And the Shopify store is untouched.
   assert.equal(await prisma.session.count({ where: { shop: shopifyShop } }), 1);
   assert.equal(await prisma.storePolicy.count({ where: { shop: shopifyShop } }), 1);
-  await assert.rejects(resolveStore(siteName), /No store called/);
+  await assert.rejects(resolveStore(siteName), /find that store/);
 
   // A sync that raced with the removal cannot bring the site back.
   installed = true;

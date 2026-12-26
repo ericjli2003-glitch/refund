@@ -27,6 +27,7 @@ function fakeDb(
   const lookups: unknown[] = [];
   const db = {
     agentReturn: {
+      findMany: async () => [],
       updateMany: async (args: unknown) => {
         calls.push(args);
         return { count };
@@ -140,4 +141,21 @@ test("a repeated result for a refund already recorded is acknowledged", async ()
     await recordWixRefundCompleted(db, shop, withReason("Returned with Gooper.io ref 0123456789abcdef", "SUCCEEDED")),
     0,
   );
+});
+
+
+test("a Wix completion repairs a lost refund response only with its exact reference", async () => {
+  const { wixRefundReference } = await import("./wix-returns.server");
+  const writes: { where: { id?: string }; data: { refundId?: string } }[] = [];
+  const db = { agentReturn: {
+    updateMany: async (args: typeof writes[number]) => {
+      writes.push(args);
+      return { count: Number(args.where.id === "right") };
+    },
+    findFirst: async () => null,
+    findMany: async () => [{ id: "wrong", idempotencyKey: "first" }, { id: "right", idempotencyKey: "second" }],
+  } } as unknown as Prisma.TransactionClient;
+  const reason = `Returned with ${wixRefundReference("second")}`;
+  assert.equal(await recordWixRefundCompleted(db, shop, withReason(reason, "SUCCEEDED")), 1);
+  assert.equal(writes.at(-1)?.data.refundId, "refund-1");
 });

@@ -15,13 +15,11 @@ import {
   unseal,
 } from "./customer-security.server";
 import { maskEmail, normalizeEmail } from "./email-address.server";
+import { reserveEmail } from "./email-send-window.server";
 import { escapeHtml, sendEmail } from "./email.server";
 import { emailSubject } from "./verified-customer-returns.server";
 
 const CODE_LIFETIME_MS = 15 * 60_000;
-const RESEND_COOLDOWN_MS = 30_000;
-const CODES_PER_REQUEST = 8;
-const CODES_PER_ADDRESS_PER_HOUR = 5;
 const MAX_CODE_ATTEMPTS = 5;
 const OPAQUE_TOKEN = /^[\w-]{43}$/;
 
@@ -67,43 +65,32 @@ export async function sendConsentCode(flow: Flow, input: string, now = Date.now(
     return fail("That doesn’t look like an email address. Mind checking it?");
   }
   const emailHash = customerIdentityHash(emailSubject(email));
-  const [forRequest, forAddress, latest] = await Promise.all([
-    prisma.consentEmailCheck.count({ where: { requestId: flow.id } }),
-    prisma.consentEmailCheck.count({
-      where: { emailHash, createdAt: { gt: new Date(now - 3_600_000) } },
-    }),
-    prisma.consentEmailCheck.findFirst({
-      where: { requestId: flow.id, emailHash, status: { in: ["PENDING", "CONFIRMED"] } },
-      orderBy: { createdAt: "desc" },
-    }),
-  ]);
-  if (latest?.status === "CONFIRMED") return ok("That email is already confirmed.");
-  if (latest && now - latest.createdAt.getTime() < RESEND_COOLDOWN_MS)
+  const confirmed = await prisma.consentEmailCheck.findFirst({
+    where: { requestId: flow.id, emailHash, status: "CONFIRMED" },
+  });
+  if (confirmed) return ok("That email is already confirmed.");
+  const reservation = await reserveEmail(email, { requestId: flow.id }, now);
+  if (reservation === "cooldown")
     return fail("We just sent a code. Give it a moment to arrive, then you can send another.");
-  if (forRequest >= CODES_PER_REQUEST || forAddress >= CODES_PER_ADDRESS_PER_HOUR)
+  if (reservation === "limit")
     return fail(
       "We’ve sent a few codes already. Use the most recent one, or try again in a little while.",
     );
   const raw = randomToken();
   const id = digest(raw);
   const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
-  await prisma.$transaction([
-    prisma.consentEmailCheck.updateMany({
-      where: { requestId: flow.id, emailHash, status: "PENDING" },
-      data: { status: "REPLACED" },
-    }),
-    prisma.consentEmailCheck.create({
-      data: {
-        id,
-        requestId: flow.id,
-        sealedEmail: seal(email, consentEmailContext(id)),
-        emailHash,
-        codeHash: codeDigest(id, code),
-        matchNumber: randomInt(10, 100),
-        expiresAt: new Date(now + CODE_LIFETIME_MS),
-      },
-    }),
-  ]);
+  await prisma.consentEmailCheck.create({
+    data: {
+      id,
+      requestId: flow.id,
+      sealedEmail: seal(email, consentEmailContext(id)),
+      emailHash,
+      codeHash: codeDigest(id, code),
+      matchNumber: randomInt(10, 100),
+      createdAt: new Date(now),
+      expiresAt: new Date(now + CODE_LIFETIME_MS),
+    },
+  });
   const assistant = await assistantName(flow.clientId);
   const url = `${appOrigin()}/verify/connect-email/${raw}`;
   const privacy =
@@ -112,14 +99,18 @@ export async function sendConsentCode(flow: Flow, input: string, now = Date.now(
     await sendEmail({
       to: email,
       subject: `${code} is your Gooper.io code`,
-      text: `Hi there,\n\nHere’s your code to finish connecting ${assistant} to Gooper.io:\n\n${code}\n\nOn a different device? Tap the link below and choose the number shown on the Gooper.io page:\n${url}\n\n${privacy}\n\nThe code works for 15 minutes. If you didn’t ask for this, just ignore this email.`,
-      html: `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;color:#3b1d0a;max-width:520px;margin:0 auto;padding:24px"><p style="margin:0 0 16px">Hi there,</p><p style="margin:0 0 16px">Here’s your code to finish connecting ${escapeHtml(assistant)} to Gooper.io:</p><p style="margin:0 0 20px;font-size:32px;font-weight:700;letter-spacing:6px">${code}</p><p style="margin:0 0 12px">On a different device? Tap below and choose the number shown on the Gooper.io page.</p><p style="margin:0 0 24px"><a href="${escapeHtml(url)}" style="display:inline-block;background:#c2410c;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 22px;border-radius:8px">Confirm on this device</a></p><p style="margin:0 0 8px;color:#7a4a2a;font-size:14px">${privacy}</p><p style="margin:0;color:#7a4a2a;font-size:14px">The code works for 15 minutes. If you didn’t ask for this, just ignore this email.</p></div>`,
+      text: `Hi there,\n\nHere’s your code to finish connecting ${assistant} to Gooper.io:\n\n${code}\n\nOn a different device? Tap the link below and enter the number shown on the Gooper.io page:\n${url}\n\n${privacy}\n\nThe code works for 15 minutes. If you didn’t ask for this, just ignore this email.`,
+      html: `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;color:#3b1d0a;max-width:520px;margin:0 auto;padding:24px"><p style="margin:0 0 16px">Hi there,</p><p style="margin:0 0 16px">Here’s your code to finish connecting ${escapeHtml(assistant)} to Gooper.io:</p><p style="margin:0 0 20px;font-size:32px;font-weight:700;letter-spacing:6px">${code}</p><p style="margin:0 0 12px">On a different device? Tap below and enter the number shown on the Gooper.io page.</p><p style="margin:0 0 24px"><a href="${escapeHtml(url)}" style="display:inline-block;background:#c2410c;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 22px;border-radius:8px">Confirm on this device</a></p><p style="margin:0 0 8px;color:#7a4a2a;font-size:14px">${privacy}</p><p style="margin:0;color:#7a4a2a;font-size:14px">The code works for 15 minutes. If you didn’t ask for this, just ignore this email.</p></div>`,
       idempotencyKey: id,
     });
   } catch {
-    await prisma.consentEmailCheck.deleteMany({ where: { id } });
-    return fail("We couldn’t send the email just now. Please try again in a moment.");
+    // A timeout can mean either code was delivered.
+    return fail("We couldn’t confirm delivery. If a code arrives, you can still use it.");
   }
+  await prisma.consentEmailCheck.updateMany({
+    where: { requestId: flow.id, emailHash, status: "PENDING", createdAt: { lt: new Date(now) } },
+    data: { status: "REPLACED" },
+  });
   return ok(`We sent a code to ${maskEmail(email)}.`);
 }
 
@@ -147,34 +138,34 @@ export async function verifyConsentCode(
 ) {
   const code = input.replace(/\s/g, "");
   if (!/^\d{6}$/.test(code)) return fail("Enter the 6-digit code from the email.");
-  const check = await prisma.consentEmailCheck.findFirst({
-    where: { id: checkId, requestId },
-  });
-  if (!check || check.status !== "PENDING" || check.expiresAt.getTime() <= now)
-    return fail("That code has expired. Send a new one and we’ll get you sorted.");
-  if (safeEqual(check.codeHash, codeDigest(check.id, code))) {
-    const { count } = await prisma.consentEmailCheck.updateMany({
-      where: { id: check.id, status: "PENDING" },
-      data: { status: "CONFIRMED" },
+  // Claim the attempt and compare under the same row lock.
+  return prisma.$transaction(async (tx) => {
+    const [check] = await tx.consentEmailCheck.updateManyAndReturn({
+      where: {
+        id: checkId,
+        requestId,
+        status: "PENDING",
+        expiresAt: { gt: new Date(now) },
+        attempts: { lt: MAX_CODE_ATTEMPTS },
+      },
+      data: { attempts: { increment: 1 } },
     });
-    return count === 1
-      ? ok("Email confirmed.")
-      : fail("That code has expired. Send a new one and we’ll get you sorted.");
-  }
-  // Counting attempts against the value just read stops parallel guessing.
-  const attempts = check.attempts + 1;
-  const cancelled = attempts >= MAX_CODE_ATTEMPTS;
-  const { count } = await prisma.consentEmailCheck.updateMany({
-    where: { id: check.id, status: "PENDING", attempts: check.attempts },
-    data: { attempts, ...(cancelled ? { status: "CANCELLED" } : {}) },
+    if (!check)
+      return fail("That code has expired. Send a new one and we’ll get you sorted.");
+    const matches = safeEqual(check.codeHash, codeDigest(check.id, code));
+    const left = MAX_CODE_ATTEMPTS - check.attempts;
+    if (matches || left === 0)
+      await tx.consentEmailCheck.updateMany({
+        where: { id: check.id, status: "PENDING" },
+        data: { status: matches ? "CONFIRMED" : "CANCELLED" },
+      });
+    if (matches) return ok("Email confirmed.");
+    return fail(
+      left === 0
+        ? "That code didn’t match, so we cancelled it to keep your orders safe. Send a new code to try again."
+        : "That code didn’t match. You have " + left + (left === 1 ? " try" : " tries") + " left.",
+    );
   });
-  if (count !== 1) return fail("Please try that code again.");
-  const left = MAX_CODE_ATTEMPTS - attempts;
-  return fail(
-    cancelled
-      ? "That code didn’t match, so we cancelled it to keep your orders safe. Send a new code to try again."
-      : `That code didn’t match. You have ${left} ${left === 1 ? "try" : "tries"} left.`,
-  );
 }
 
 export async function removeConsentEmail(requestId: string, checkId: string) {
@@ -206,7 +197,7 @@ export async function getConsentTap(raw: string, now = Date.now()) {
 }
 
 // The one-tap button from the email, opened on any device. The number shown
-// on the consent page must be picked, so a stranger's request can't be
+// on the consent page must be entered, so a stranger's request can't be
 // confirmed from the customer's inbox.
 export async function completeConsentTap(request: Request, raw: string) {
   const check = await getConsentTap(raw);
@@ -234,7 +225,7 @@ export async function completeConsentTap(request: Request, raw: string) {
     throw forbidden;
   const matched = choice === String(check.matchNumber);
   const { count } = await prisma.consentEmailCheck.updateMany({
-    where: { id: check.id, status: "PENDING" },
+    where: { id: check.id, status: "PENDING", expiresAt: { gt: new Date() } },
     data: { status: matched ? "CONFIRMED" : "CANCELLED" },
   });
   if (count !== 1)

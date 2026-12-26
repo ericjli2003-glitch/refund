@@ -1,3 +1,4 @@
+import {carrierUrl} from "../carrier-url.server";
 import { WIX_INSTANCE_FIELD } from "../../wix-dashboard-fields";
 import prisma from "../../db.server";
 import {
@@ -407,14 +408,7 @@ function statusTone(record: { status: string; refundStatus: string | null }) {
   return "info";
 }
 
-export function safeTrackingUrl(value: string | null | undefined) {
-  if (!value || !value.startsWith("https://")) return null;
-  try {
-    return new URL(value).href;
-  } catch {
-    return null;
-  }
-}
+export const safeTrackingUrl=carrierUrl;
 
 export async function loadWixDashboard(
   session: WixDashboardSession,

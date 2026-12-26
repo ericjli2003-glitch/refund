@@ -1,4 +1,5 @@
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
+import { adminData } from "./shopify-admin.server";
 import prisma from "../db.server";
 import { publishedDirectory } from "./directory-visibility.server";
 import { normalizeShopDomain } from "./customer-account.server";
@@ -16,12 +17,12 @@ export const merchantProfilePath = (shop: string) =>
 
 // Only published profiles with a current installation are searchable. Names are
 // hints for navigation; they never authorize access to customer information.
-export async function findPublishedMerchants(query = "") {
+export async function findPublishedMerchants(query = "", page?: number) {
   const name = normalizeMerchantName(query);
   if (name.length > 120) return [];
   let domain: string | null = null;
   try {
-    domain = merchantHost(query);
+    domain = lookupHost(query);
   } catch {
     /* A business name need not be a domain. */
   }
@@ -32,13 +33,19 @@ export async function findPublishedMerchants(query = "") {
         ? {
             OR: [
               { aliases: { has: name } },
-              ...(domain ? [{ shop: domain }, { primaryDomain: domain }] : []),
+              { name: { equals: name, mode: "insensitive" } },
+              ...(domain
+                ? [
+                    { shop: domain },
+                    { primaryDomain: { in: websiteHosts(domain) } },
+                  ]
+                : []),
             ],
           }
         : {}),
     },
     orderBy: { shop: "asc" },
-    take: 100,
+    ...(page !== undefined ? { take: 100, skip: page * 100 } : {}),
     select: {
       shop: true,
       name: true,
@@ -50,6 +57,14 @@ export async function findPublishedMerchants(query = "") {
   if (!profiles.length) return [];
   const shops = await installedStores(profiles.map((profile) => profile.shop));
   return profiles.filter((profile) => shops.has(profile.shop));
+}
+
+// Normalize a typed website for lookup only. Never fetch the supplied URL.
+export const lookupHost = (value: string) =>
+  merchantHost(value.trim().replace(/^http:\/\//i, "https://"));
+export function websiteHosts(host: string) {
+  if (/(?:^|\.)(?:myshopify|wixsite)\.com$/.test(host)) return [host];
+  return [host, host.startsWith("www.") ? host.slice(4) : "www." + host];
 }
 
 export function merchantHost(value: string) {
@@ -121,28 +136,24 @@ export async function syncMerchantDirectory(
   shop: string,
   admin: AdminApiContext,
 ) {
-  const response = await admin.graphql(`#graphql
+  const { shop: info } = await adminData<{
+    shop: {
+      myshopifyDomain: string;
+      name: string;
+      currencyCode: string;
+      primaryDomain: { host: string };
+    };
+  }>(
+    admin,
+    `#graphql
     query RefundMerchantDomain {
       shop { myshopifyDomain name currencyCode primaryDomain { host } }
     }
-  `);
-  const result = (await response.json()) as {
-    data?: {
-      shop: {
-        myshopifyDomain: string;
-        name: string;
-        currencyCode: string;
-        primaryDomain: { host: string };
-      };
-    };
-    errors?: unknown[];
-  };
-  const info = result.data?.shop;
-  if (
-    !info ||
-    result.errors?.length ||
-    normalizeShopDomain(info.myshopifyDomain) !== shop
-  )
+  `,
+    {},
+    "Could not verify the merchant's website with Shopify.",
+  );
+  if (!info || normalizeShopDomain(info.myshopifyDomain) !== shop)
     throw new Error("Could not verify the merchant's website with Shopify.");
   const primaryDomain = merchantHost(info.primaryDomain.host);
   const normalized = normalizeMerchantName(info.name);
@@ -207,26 +218,36 @@ export async function resolveMerchant(value: string) {
       domain: directory ? publicWebsite(directory.primaryDomain) : null,
     };
   }
-  if (!/[:/\\.]/.test(value)) {
+  let host: string;
+  try {
+    host = lookupHost(value);
+  } catch {
+    if (/[@\\\p{Cc}\p{Cf}]|:\/\/|[?%_]/u.test(value) || value.length > 120)
+      return null;
     const matches = await findPublishedMerchants(value);
     if (matches.length !== 1) return null;
     return resolveMerchant(matches[0].shop);
   }
-  const host = merchantHost(value);
   const canonical = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(host);
-  const directory = await prisma.merchantDirectory.findUnique({
+  let directory = await prisma.merchantDirectory.findUnique({
     where: canonical ? { shop: host } : { primaryDomain: host },
   });
+  const alternate = websiteHosts(host)[1];
+  if (!canonical && !directory && alternate)
+    directory = await prisma.merchantDirectory.findUnique({
+      where: { primaryDomain: alternate },
+    });
   const shop = canonical ? normalizeShopDomain(host) : directory?.shop;
   if (!shop || !(await storeInstallation(shop))) return null;
   // Custom domains can change owners. Recheck against the installed shop, never
   // fetch a caller-supplied hostname or infer identity from a redirect/DNS record.
   if (!canonical && isWixStore(shop)) {
     // Loaded on use: the Wix site sync builds on this module's helpers.
-    const [{ syncWixSite, WixSiteNotInstalled }, { wixApiFor }] = await Promise.all([
-      import("./wix/wix-site.server"),
-      import("./wix/wix-client.server"),
-    ]);
+    const [{ syncWixSite, WixSiteNotInstalled }, { wixApiFor }] =
+      await Promise.all([
+        import("./wix/wix-site.server"),
+        import("./wix/wix-client.server"),
+      ]);
     // A site removed while this lookup runs is simply not found.
     const current = await syncWixSite(shop, await wixApiFor(shop)).catch(
       (error: unknown) => {
@@ -234,15 +255,16 @@ export async function resolveMerchant(value: string) {
         throw error;
       },
     );
-    if (!current || current.primaryDomain !== host) return null;
-    return { shop, name: current.name, domain: host };
+    if (!current || current.primaryDomain !== directory?.primaryDomain)
+      return null;
+    return { shop, name: current.name, domain: current.primaryDomain };
   }
   if (!canonical) {
     const { unauthenticated } = await import("../shopify.server");
     const { admin } = await unauthenticated.admin(shop);
     const current = await syncMerchantDirectory(shop, admin);
-    if (current.primaryDomain !== host) return null;
-    return { shop, name: current.name, domain: host };
+    if (current.primaryDomain !== directory?.primaryDomain) return null;
+    return { shop, name: current.name, domain: current.primaryDomain };
   }
   return { shop, name: directory?.name || shop, domain: host };
 }

@@ -16,6 +16,7 @@ import {
   endConnection,
   isConnectionResource,
   issueConnectionGrant,
+  pruneUnusedClients,
 } from "./agent-access.server";
 import {
   agentFlowCookie,
@@ -56,6 +57,7 @@ async function revokeGrantChain(
     | "agentConnection"
     | "agentStoreLink"
     | "agentStoreLinkRequest"
+    | "emailVerification"
     | "connectionEmail"
   >,
   firstTokenHash: string,
@@ -165,7 +167,8 @@ export function createAgentOAuthProvider(): OAuthServerProvider {
         }
         try {
           // Refuse unbounded client accumulation during the initial hosted rollout.
-          if ((await prisma.agentOAuthClient.count()) >= 5000)
+          if ((await prisma.agentOAuthClient.count()) >= 5000 &&
+            (await pruneUnusedClients(Date.now(),true)) === 0)
             throw new ServerError(
               "[registration_capacity] Gooper.io cannot register more assistant clients at this time.",
             );
@@ -386,7 +389,9 @@ export function createAgentOAuthProvider(): OAuthServerProvider {
         });
         if (!grant || grant.clientId !== client.client_id) return null;
         if (grant.revokedAt) {
-          if (grant.rotatedToTokenHash)
+          // A duplicated request never receives tokens. Give an in-flight
+          // sibling one minute before treating reuse as a compromise.
+          if (grant.rotatedToTokenHash && now.getTime() - grant.revokedAt.getTime() >= 60_000)
             await revokeGrantChain(tx, grant.rotatedToTokenHash, now);
           return null;
         }
@@ -420,7 +425,7 @@ export function createAgentOAuthProvider(): OAuthServerProvider {
           const used = await tx.agentAccessGrant.findUnique({
             where: { tokenHash: grant.tokenHash },
           });
-          if (used?.rotatedToTokenHash)
+          if (used?.rotatedToTokenHash && used.revokedAt && now.getTime() - used.revokedAt.getTime() >= 60_000)
             await revokeGrantChain(tx, used.rotatedToTokenHash, now);
           return null;
         }

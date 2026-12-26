@@ -9,6 +9,7 @@ import {
   getConsentTap,
   moveConfirmedEmails,
   resendConsentCode,
+  removeConsentEmail,
   sendConsentCode,
   verifyConsentCode,
 } from "./consent-email.server";
@@ -43,7 +44,8 @@ function matches(row: Row, where: Where) {
   return Object.entries(where).every(([field, condition]) => {
     const value = row[field];
     if (condition && typeof condition === "object" && !(condition instanceof Date)) {
-      const rule = condition as { in?: unknown[]; gt?: Date };
+      const rule = condition as { in?: unknown[]; gt?: Date; lt?: number | Date };
+      if (rule.lt !== undefined) return Number(value) < Number(rule.lt);
       if (rule.in) return rule.in.includes(value);
       if (rule.gt) return value instanceof Date && value > rule.gt;
     }
@@ -93,14 +95,29 @@ function checks(t: TestContext) {
     for (const row of hit) Object.assign(row, data);
     return { count: hit.length };
   });
+  mockDelegate(t, table, "updateManyAndReturn", async ({ where }: { where: Where }) => {
+    const hit = rows.filter((row) => matches(row, where));
+    for (const row of hit) row.attempts++;
+    return hit;
+  });
   mockDelegate(t, table, "deleteMany", async ({ where }: { where: Where }) => {
     const before = rows.length;
     for (let index = rows.length - 1; index >= 0; index--)
       if (matches(rows[index], where)) rows.splice(index, 1);
     return { count: before - rows.length };
   });
-  mockDelegate(t, prisma, "$transaction", async (operations: never) =>
-    Promise.all(operations as unknown as Promise<unknown>[]),
+  const windows = new Map<string, Date[]>();
+  mockDelegate(t, prisma.emailSendWindow, "upsert", async ({ where }: { where: { key: string } }) =>
+    ({ sentAt: windows.get(where.key) ?? [] }));
+  mockDelegate(t, prisma.emailSendWindow, "update", async ({ where, data }: {
+    where: { key: string }; data: { sentAt: Date[] };
+  }) => windows.set(where.key, data.sentAt));
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) =>
+    (async()=>{
+      const before=new Map(windows);
+      try {return await run(prisma);}
+      catch(error){windows.clear();for(const [key,value] of before)windows.set(key,value);throw error;}
+    })(),
   );
   mockDelegate(t, prisma.agentOAuthClient, "findUnique", async () => null);
   const sent: Array<{ to: string[]; subject: string; text: string; html: string }> = [];
@@ -147,7 +164,7 @@ test("a code sent to the customer's shopping email confirms it on the approving 
   assert.equal((await verifyConsentCode(flow.id, pending.id, code, now)).ok, false);
   assert.deepEqual(await consentEmailState(flow.id, now), []);
 
-  assert.equal((await sendConsentCode(flow, "pat@example.com", now)).ok, true);
+  assert.equal((await sendConsentCode(flow, "pat@example.com", now + 31_000)).ok, true);
   const [fresh] = await consentEmailState(flow.id, now);
   // A code is bound to its own authorization request, and so to its browser.
   assert.equal(
@@ -175,9 +192,9 @@ test("resending waits a moment, and codes to one address are capped", async (t) 
   assert.equal(sent.length, 2);
   // The new code replaces the old one.
   assert.equal((await consentEmailState(flow.id, now + 31_000)).length, 1);
-  for (const id of ["request-2", "request-3", "request-4"])
+  for (const [index, id] of ["request-2", "request-3", "request-4"].entries())
     assert.equal(
-      (await sendConsentCode({ id, clientId: "client" }, "pat@example.com", now + 31_000)).ok,
+      (await sendConsentCode({ id, clientId: "client" }, "pat@example.com", now + 31_000 * (index + 2))).ok,
       true,
     );
   assert.match(
@@ -218,7 +235,7 @@ test("a tap on another device confirms only with the number shown on the page", 
     (error) => error instanceof Response && error.status === 400,
   );
 
-  await sendConsentCode(flow, "pat@example.com", now);
+  await sendConsentCode(flow, "pat@example.com", now + 31_000);
   const second = tapTokenFrom(sent[1]);
   const secondCheck = await getConsentTap(second);
   assert.deepEqual(
@@ -248,4 +265,15 @@ test("confirmed emails move to the new connection, and the codes are cleared", a
     "pat@example.com",
   );
   assert.equal(rows.length, 0);
+});
+
+test("removal does not reset the cooldown for an inbox alias", async (t) => {
+  const { rows, sent } = checks(t);
+  const now = Date.now();
+  await sendConsentCode(flow, "p.at+one@gmail.com", now);
+  await removeConsentEmail(flow.id, rows[0].id);
+  assert.equal(rows.length, 0);
+  const repeated = await sendConsentCode({ ...flow, id: "other" }, "pat+two@googlemail.com", now + 1);
+  assert.equal(repeated.ok, false);
+  assert.equal(sent.length, 1);
 });

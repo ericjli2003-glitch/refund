@@ -15,7 +15,6 @@ import {
   linkStore,
   maskEmail,
   normalizeEmail,
-  numberChoices,
   verificationEmailContext,
 } from "./email-verification.server";
 import type { AdminGraphql } from "./shopify-admin.server";
@@ -82,6 +81,10 @@ function storeReady(
       confirmedAt: new Date(),
     })),
   );
+  mockDelegate(t, prisma, "$transaction", async (run: (tx: typeof prisma) => Promise<unknown>) =>
+    run(prisma));
+  mockDelegate(t, prisma.connectionEmail, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.emailStoreExclusion, "findUnique", async () => null);
   const links: Array<Record<string, unknown>> = [];
   mockDelegate(t, prisma.agentStoreLink, "upsert", async (args: never) => {
     const { create } = args as unknown as { create: Record<string, unknown> };
@@ -103,7 +106,10 @@ function storeReady(
   }));
   mockDelegate(t, prisma.agentOAuthClient, "findUnique", async () => null);
   const counts = { value: 0 };
-  mockDelegate(t, prisma.emailVerification, "count", async () => counts.value);
+  mockDelegate(t, prisma.emailSendWindow, "upsert", async () => ({
+    sentAt: Array.from({ length: counts.value }, () => new Date()),
+  }));
+  mockDelegate(t, prisma.emailSendWindow, "update", async () => ({}));
   const created: Array<Record<string, unknown>> = [];
   mockDelegate(
     t,
@@ -141,19 +147,11 @@ function storeReady(
   return { counts, created, sent, admin, lookups, links };
 }
 
-test("emails are normalized and masked, and the number to pick is among three choices", () => {
+test("emails are normalized and masked", () => {
   assert.equal(normalizeEmail("  Pat@Example.COM "), "pat@example.com");
   for (const value of ["pat", "pat@", 'pat"@example.com', "pat @example.com"])
     assert.throws(() => normalizeEmail(value));
   assert.equal(maskEmail("pat@example.com"), "p••@example.com");
-  const choices = numberChoices(42);
-  assert.equal(choices.length, 3);
-  assert.ok(choices.includes(42));
-  assert.deepEqual(
-    [...choices].sort((left, right) => left - right),
-    choices,
-  );
-  assert.ok(choices.every((choice) => choice >= 10 && choice < 100));
 });
 
 test("an order email gets a one-tap confirmation, and the chat gets only the number to pick", async (t) => {
@@ -189,7 +187,7 @@ test("an address with no order hears the same thing in chat and gets a gentle no
   const result = await linkStore(connectionId, shop, "someone@example.com", Date.now(), admin);
   assert.equal(result.status, "email_sent");
   assert.equal(created[0].status, "NO_ORDERS");
-  assert.equal(sent[0].subject, "About your return with Example & Co");
+  assert.doesNotMatch(JSON.stringify(sent[0]), /Example &/);
   assert.doesNotMatch(sent[0].text, /verify\/email/);
 });
 
@@ -290,6 +288,8 @@ test("the confirmation page connects the store only when the customer picks the 
     },
   };
   mockDelegate(t, prisma.emailVerification, "findUnique", async () => row);
+  mockDelegate(t, prisma.agentConnection, "updateMany", async () => ({ count: 1 }));
+  mockDelegate(t, prisma.emailStoreExclusion, "deleteMany", async () => ({ count: 0 }));
   const claims: Array<{ data: { status: string } }> = [];
   mockDelegate(t, prisma.emailVerification, "updateMany", async (args: never) => {
     claims.push(args);
