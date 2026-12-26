@@ -679,7 +679,8 @@ test("one order failing never hides another that already refunded", async (t) =>
   assert.equal(result.orders.length, 2);
   assert.equal(result.orders[0].status, "REFUND_SUBMITTED");
   assert.equal(result.orders[1].status, "NOT_SUBMITTED");
-  assert.match(result.orders[1].message, /turned this one down/);
+  assert.match(result.orders[1].message, /Check its status before retrying/);
+  assert.doesNotMatch(result.orders[1].message, /turned this one down/, "Do not echo raw upstream errors in a basket");
   // Only the order that refunded counts towards the total.
   assert.deepEqual({ amount: result.amount, currencyCode: result.currencyCode }, money("14.00"));
   // Each order carries its own key, so a retry can't refund the first twice.
