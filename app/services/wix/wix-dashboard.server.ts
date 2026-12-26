@@ -1,4 +1,4 @@
-import {carrierUrl} from "../carrier-url.server";
+import { carrierUrl } from "../carrier-url.server";
 import { WIX_INSTANCE_FIELD } from "../../wix-dashboard-fields";
 import prisma from "../../db.server";
 import {
@@ -14,11 +14,13 @@ import {
 } from "../automatic-return.server";
 import { appOrigin } from "../customer-security.server";
 import { merchantProfilePath } from "../merchant-directory.server";
+import { RETURN_INSTRUCTIONS_MAX_LENGTH } from "../return-guidance.server";
+import { turnRefundsOff } from "../refund-controls.server";
 import {
-  RETURN_INSTRUCTIONS_MAX_LENGTH,
-  cleanReturnInstructions,
-  cleanReturnPolicyUrl,
-} from "../return-guidance.server";
+  PolicyError,
+  savePolicyEdits,
+  type PolicyChecks,
+} from "../policy-edits.server";
 import { isWixStore, wixStoreKey } from "../store-platform.server";
 import { FINAL_SALE_COLLECTION_LIMIT } from "../verified-customer-returns.server";
 import { describeRefundProgress } from "../../refund-status";
@@ -174,162 +176,33 @@ export const wixDashboardHeaders = () => ({
 // anything that isn't an ID; membership in the listed IDs is the real check.
 const WIX_ID = /^[0-9a-f][0-9a-f-]{0,63}$/i;
 
-export type ParsedReturnPolicy = {
-  automaticRefundsEnabled: boolean;
-  returnWindowDays: number;
-  maxAutoRefundAmount: string;
-  currencyCode: string;
-  returnLocationId: null;
-  returnInstructions: string | null;
-  returnPolicyUrl: string | null;
-  refundTiming: "IMMEDIATE" | "ON_RECEIPT";
-  verifiedStoreLinks: boolean;
-  restockingFeePercent: string;
-  returnShippingFee: string;
-  finalSaleCollectionIds: string[];
-  returnRulesConfirmedAt: Date;
-  returnRulesMismatch: null;
-};
-
-export type PolicyFormResult =
-  | { ok: true; policy: ParsedReturnPolicy }
-  | { ok: false; heading: string; error: string };
-
-const notSaved = (error: string): PolicyFormResult => ({
-  ok: false,
-  heading: "Policy not saved",
-  error,
-});
-
-export function parseReturnPolicyForm(
-  formData: FormData,
-  {
-    currencyCode,
-    knownCollectionIds,
-    allowedPolicyHosts,
-    now = new Date(),
-  }: {
-    currencyCode: string | null | undefined;
-    // Null when Gooper.io couldn't read the site's collections.
-    knownCollectionIds: string[] | null;
-    allowedPolicyHosts: string[];
-    now?: Date;
-  },
-): PolicyFormResult {
-  const returnWindowDays = Number(formData.get("returnWindowDays"));
-  const maxAutoRefundAmount = Number(formData.get("maxAutoRefundAmount"));
-  if (
-    !Number.isInteger(returnWindowDays) ||
-    returnWindowDays < 1 ||
-    returnWindowDays > 365
-  )
-    return notSaved("Enter a return window from 1 to 365 days.");
-  if (
-    !Number.isFinite(maxAutoRefundAmount) ||
-    maxAutoRefundAmount <= 0 ||
-    maxAutoRefundAmount > 100_000
-  )
-    return notSaved(
-      "Enter a maximum automatic refund above 0 and no more than 100,000.",
-    );
-
-  const restockingFeePercent = Number(
-    formData.get("restockingFeePercent") || 0,
-  );
-  const returnShippingFee = Number(formData.get("returnShippingFee") || 0);
-  if (
-    !Number.isFinite(restockingFeePercent) ||
-    restockingFeePercent < 0 ||
-    restockingFeePercent > 100
-  )
-    return notSaved("Enter a restocking fee from 0 to 100 percent.");
-  if (
-    !Number.isFinite(returnShippingFee) ||
-    returnShippingFee < 0 ||
-    returnShippingFee > 1_000
-  )
-    return notSaved("Enter a return shipping fee from 0 to 1,000.");
-
-  const finalSaleCollectionIds = [
-    ...new Set(
-      formData
-        .getAll("finalSaleCollectionIds")
-        .filter((value): value is string => typeof value === "string"),
-    ),
-  ];
-  if (finalSaleCollectionIds.length > FINAL_SALE_COLLECTION_LIMIT)
-    return notSaved(
-      `Choose up to ${FINAL_SALE_COLLECTION_LIMIT} final-sale collections or categories.`,
-    );
-  if (finalSaleCollectionIds.some((id) => !WIX_ID.test(id)))
-    return notSaved("Choose final-sale collections from the list.");
-  if (finalSaleCollectionIds.length) {
-    if (!knownCollectionIds)
-      return notSaved(
-        "Gooper.io couldn't read your store's collections just now, so final-sale choices weren't saved. Check that Gooper.io can read your products, then try again.",
-      );
-    if (finalSaleCollectionIds.some((id) => !knownCollectionIds.includes(id)))
-      return notSaved(
-        "One of the final-sale choices is no longer in your store. Reload the page and choose again.",
-      );
-  }
-
-  let returnInstructions: string | null;
-  let returnPolicyUrl: string | null;
-  try {
-    returnInstructions = cleanReturnInstructions(
-      formData.get("returnInstructions"),
-    );
-    returnPolicyUrl = cleanReturnPolicyUrl(
-      formData.get("returnPolicyUrl"),
-      allowedPolicyHosts,
-    );
-  } catch (error) {
-    return notSaved(
-      error instanceof Error
-        ? error.message
-        : "Check the return guidance fields.",
-    );
-  }
-
-  if (!currencyCode)
-    return notSaved(
-      "Gooper.io couldn't find your store's currency yet. Reload the page in a minute and try again.",
-    );
-
+export function wixPolicyChecks(
+  currencyCode: string | null,
+  hosts: () => Promise<string[]>,
+  collectionIds: () => Promise<string[] | null>,
+): PolicyChecks {
   return {
-    ok: true,
-    policy: {
-      automaticRefundsEnabled:
-        formData.get("automaticRefundsEnabled") === "true",
-      returnWindowDays,
-      maxAutoRefundAmount: maxAutoRefundAmount.toFixed(2),
-      currencyCode,
-      returnLocationId: null,
-      returnInstructions,
-      returnPolicyUrl,
-      refundTiming:
-        formData.get("refundTiming") === "ON_RECEIPT"
-          ? "ON_RECEIPT"
-          : "IMMEDIATE",
-      verifiedStoreLinks: formData.get("verifiedStoreLinks") === "true",
-      restockingFeePercent: String(
-        Math.round(restockingFeePercent * 100) / 100,
-      ),
-      returnShippingFee: returnShippingFee.toFixed(2),
-      finalSaleCollectionIds,
-      // Saving is the merchant's confirmation that these rules match their
-      // store's return rules, and clears any earlier mismatch.
-      returnRulesConfirmedAt: now,
-      returnRulesMismatch: null,
+    wix: true,
+    hosts,
+    currency: async () => currencyCode,
+    async collections(ids) {
+      if (ids.some((id) => !WIX_ID.test(id)))
+        throw new PolicyError("Choose final-sale collections from the list.");
+      const known = await collectionIds();
+      if (!known)
+        throw new PolicyError(
+          "Gooper.io couldn't read your store's collections. Try again.",
+        );
+      if (ids.some((id) => !known.includes(id)))
+        throw new PolicyError(
+          "One of the final-sale choices is no longer in your store. Reload and choose again.",
+        );
     },
   };
 }
 
-// Hosts a return policy link may point at: the site's own domains. A free Wix
-// address (owner.wixsite.com/shop) has a host that only that Wix account's
-// sites use, so it counts too; Wix's own domains never do. A primaryDomain
-// that is really the store key (sites with no custom domain) is not a host.
+// A merchant's own Wix subdomain can host their policy, but the shared
+// platform domains and store keys are not merchant-owned policy URLs.
 const WIX_OWN_HOSTS =
   /^(?:(?:.+\.)?wix\.com|wixsite\.com|wixstudio\.io|wixstudio\.com|editorx\.io)$/;
 
@@ -408,7 +281,7 @@ function statusTone(record: { status: string; refundStatus: string | null }) {
   return "info";
 }
 
-export const safeTrackingUrl=carrierUrl;
+export const safeTrackingUrl = carrierUrl;
 
 export async function loadWixDashboard(
   session: WixDashboardSession,
@@ -457,6 +330,7 @@ export async function loadWixDashboard(
           currencyCode: installation.currencyCode ?? storedPolicy.currencyCode,
         }
       : {
+          updatedAt: undefined,
           automaticRefundsEnabled: false,
           returnWindowDays: 30,
           maxAutoRefundAmount: "100.00",
@@ -514,6 +388,15 @@ export async function runWixDashboardAction(
   const agentReturnId = formData.get("agentReturnId");
   const returnId =
     typeof agentReturnId === "string" && agentReturnId ? agentReturnId : null;
+
+  if (intent === "turnRefundsOff") {
+    await turnRefundsOff(shop);
+    return {
+      ok: true,
+      notice: "Automatic refunds are off",
+      detail: "Existing returns and other settings are unchanged.",
+    };
+  }
 
   if (intent === "archiveReturn" || intent === "unarchiveReturn") {
     const archived = intent === "archiveReturn";
@@ -598,46 +481,42 @@ export async function runWixDashboardAction(
     };
   }
 
-  if (intent !== "savePolicy")
-    throw new Response("Unknown action.", { status: 400 });
-
-  const [installation, storedPolicy, directory] = await Promise.all([
-    prisma.wixInstallation.findUnique({
-      where: { shop },
-      select: { currencyCode: true, siteUrl: true },
-    }),
-    prisma.storePolicy.findUnique({
-      where: { shop },
-      select: { currencyCode: true },
-    }),
-    prisma.merchantDirectory.findUnique({
-      where: { shop },
-      select: { primaryDomain: true },
-    }),
-  ]);
+  if (intent !== "patchPolicy")
+    throw new Response("Reload the dashboard before saving your policy.", {
+      status: 400,
+    });
+  const installation = await prisma.wixInstallation.findUnique({
+    where: { shop },
+    select: { currencyCode: true, siteUrl: true },
+  });
   if (!installation)
     return failed(
       "Policy not saved",
-      new Error(
-        "Gooper.io is still finishing setup for your site. Try again in a minute.",
-      ),
+      new Error("Gooper.io is still finishing setup for your site."),
     );
-  const wantsCollections = formData.getAll("finalSaleCollectionIds").length > 0;
-  const collections = wantsCollections ? await siteCollections(shop) : [];
-  const parsed = parseReturnPolicyForm(formData, {
-    currencyCode: installation.currencyCode ?? storedPolicy?.currencyCode,
-    knownCollectionIds: collections?.map((collection) => collection.id) ?? null,
-    allowedPolicyHosts: policyHostsFor(
-      directory?.primaryDomain,
-      installation.siteUrl,
-    ),
-  });
-  if (!parsed.ok) return parsed;
-  await prisma.storePolicy.upsert({
-    where: { shop },
-    create: { shop, ...parsed.policy },
-    update: parsed.policy,
-  });
+  const checks = wixPolicyChecks(
+    installation.currencyCode,
+    async () => {
+      const directory = await prisma.merchantDirectory.findUnique({
+        where: { shop },
+        select: { primaryDomain: true },
+      });
+      return policyHostsFor(directory?.primaryDomain, installation.siteUrl);
+    },
+    async () =>
+      (await siteCollections(shop))?.map((collection) => collection.id) ?? null,
+  );
+  try {
+    if (!(await savePolicyEdits(shop, formData, checks)))
+      return {
+        ok: true,
+        notice: "No changes",
+        detail: "Your policy is unchanged.",
+      };
+  } catch (error) {
+    if (error instanceof PolicyError) return failed("Policy not saved", error);
+    throw error;
+  }
   return {
     ok: true,
     notice: "Automatic return policy saved",

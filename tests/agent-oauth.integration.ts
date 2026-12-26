@@ -43,7 +43,7 @@ process.env.SHOPIFY_API_SECRET ||= "test-secret";
 process.env.SHOPIFY_API_KEY ||= "test-key";
 
 test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", async (t) => {
-  const qaLabel=`OAuth CI ${randomUUID().slice(0,8)}`;
+  const qaLabel=`OAuth CI ${randomUUID().slice(0,8).replace(/[0-9]/g,d=>String.fromCharCode(103+Number(d)))}`;
   const shop = `oauth-ci-${randomUUID().slice(0, 8)}.myshopify.com`;
   const resource = `https://refund.test/mcp/${shop}`;
   const app = express();

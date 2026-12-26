@@ -18,6 +18,7 @@ async function renderDashboard(appStoreShot = false) {
       Component: RefundDashboard,
       loader: () => ({
         appStoreShot,
+        paging:{q:"",page:1}, maxDays:59,
         privacyRequests: [],
         agentReturns: [],
         gooperReturns: [],

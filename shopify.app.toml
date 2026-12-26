@@ -9,7 +9,7 @@ embedded = true
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
 scopes = "read_orders,write_orders,read_customers,read_products,read_locations,read_returns,write_returns,customer_read_customers,customer_read_orders,customer_write_customers,write_app_proxy"
 # A merchant may explicitly add or remove the Gooper paragraph in their refund policy.
-optional_scopes = [ "write_legal_policies" ]
+optional_scopes = [ "write_legal_policies", "read_all_orders" ]
 
 [network_access]
 # Shopify serves the extension assets and same-origin app-proxy requests.

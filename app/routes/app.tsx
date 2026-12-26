@@ -5,12 +5,12 @@ import { AppProvider } from "@shopify/shopify-app-react-router/react";
 
 import { POLARIS_URL } from "../polaris";
 import {
-  authenticatePlanAdmin,
+  authenticateDashboardAdmin,
   planSelectionUrl,
 } from "../services/app-plan.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { session, appHandle, plan } = await authenticatePlanAdmin(request);
+  const { session, appHandle, plan } = await authenticateDashboardAdmin(request);
 
   return {
     // eslint-disable-next-line no-undef

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { checkRefundControls } from "./refund-controls";
 import prisma from "../app/db.server";
 import { searchPublishedMerchants } from "../app/services/merchant-lookup.server";
 import { refreshInstalledMerchants } from "../app/services/merchant-maintenance.server";
@@ -66,6 +67,7 @@ try {
   assert.equal(repeated.returnWindowDays, 7);
   assert.equal(repeated.maxAutoRefundAmount, "17.00");
   assert.equal(repeated.automaticRefundsEnabled, true);
+  await checkRefundControls(shops[0], shops[1]);
   assert.deepEqual(
     (await findPublishedMerchants(name)).map((profile) => profile.shop).sort(),
     [...shops].sort(),

@@ -1,3 +1,4 @@
+import {orderWindowLimit} from "../services/order-window.server";
 import { useEffect, useState, type ReactNode } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import type {
@@ -9,10 +10,14 @@ import {
   useActionData,
   useLoaderData,
   useRouteLoaderData,
+  useRouteError,
+  isRouteErrorResponse,
   useSubmit,
 } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 
+import { TurnRefundsOff } from "../components/TurnRefundsOff";
+import { returnPage, describeRows } from "../services/merchant-returns.server";
 import prisma from "../db.server";
 import { canListShop } from "../services/directory-visibility.server";
 import {
@@ -55,11 +60,9 @@ import {
   FINAL_SALE_COLLECTION_LIMIT,
   RETURN_RULES_SCOPE,
 } from "../services/verified-customer-returns.server";
-import {
-  RETURN_INSTRUCTIONS_MAX_LENGTH,
-  cleanReturnInstructions,
-  cleanReturnPolicyUrl,
-} from "../services/return-guidance.server";
+import { RETURN_INSTRUCTIONS_MAX_LENGTH } from "../services/return-guidance.server";
+import { policyEdits } from "../policy-edits";
+import { PolicyError, savePolicyEdits, shopifyPolicyChecks } from "../services/policy-edits.server";
 
 type Money = {
   amount: string;
@@ -77,8 +80,8 @@ type OrdersQueryResponse = {
 };
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { authenticatePlanAdmin } = await import("../services/app-plan.server");
-  const { admin, session } = await authenticatePlanAdmin(request);
+  const { authenticateDashboardAdmin } = await import("../services/app-plan.server");
+  const { admin, session } = await authenticateDashboardAdmin(request);
   const merchant = await provisionMerchant(session.shop, admin);
   const url = new URL(request.url);
   const showArchived = url.searchParams.get("archived") === "1";
@@ -121,25 +124,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     collections = collectionJson.data?.collections.nodes ?? [];
   }
 
-  const [storedPolicy, agentReturns, privacyRequests, discovery] =
+  const [storedPolicy, results, privacyRequests, discovery] =
     await Promise.all([
       prisma.storePolicy.findUnique({ where: { shop: session.shop } }),
-      prisma.agentReturn.findMany({
-        where: {
-          shop: session.shop,
-          archivedAt: showArchived ? { not: null } : null,
-        },
-        // Keep customer hashes, idempotency keys and line-item snapshots
-        // server-side; the dashboard only needs display and action fields.
-        select: {
-          id: true, orderId: true, orderName: true, createdAt: true, updatedAt: true,
-          status: true, returnId: true, refundId: true, refundStatus: true,
-          amount: true, currencyCode: true, failureReason: true,
-          refundTiming: true, itemReceivedAt: true, archivedAt: true,
-        },
-        orderBy: { createdAt: "desc" },
-        take: 10,
-      }),
+      returnPage(session.shop,showArchived,url),
       prisma.privacyRequest.findMany({
         where: { shop: session.shop, status: "PENDING" },
         // Only the logged, authenticated export may return the report itself.
@@ -163,6 +151,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       url.searchParams.get("app_store_shot") ?? "",
     ),
     policyShot: url.searchParams.get("app_store_shot") === "policy",
+    maxDays:orderWindowLimit(session.scope),
     locations: responseJson.data.locations.nodes,
     collections,
     canReadProducts,
@@ -190,6 +179,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       `https://${session.shop}`,
     ).toString(),
     policy: storedPolicy ?? {
+      updatedAt: undefined,
       automaticRefundsEnabled: false,
       returnWindowDays: 30,
       maxAutoRefundAmount: "100.00",
@@ -216,7 +206,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     archivedCount: await prisma.agentReturn.count({
       where: { shop: session.shop, archivedAt: { not: null } },
     }),
-    agentReturns: agentReturns.map((agentReturn) => ({
+    paging: results.paging,
+    agentReturns: (await describeRows(admin,results.rows)).map((agentReturn) => ({
       ...agentReturn,
       archivable: canArchiveReturn(agentReturn),
       retryable: canRetryReturn(agentReturn),
@@ -395,159 +386,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return redirect("/app?listingSaved=true");
   }
 
-  const returnWindowDays = Number(formData.get("returnWindowDays"));
-  const maxAutoRefundAmount = Number(formData.get("maxAutoRefundAmount"));
-
-  if (
-    !Number.isInteger(returnWindowDays) ||
-    returnWindowDays < 1 ||
-    returnWindowDays > 365 ||
-    !Number.isFinite(maxAutoRefundAmount) ||
-    maxAutoRefundAmount <= 0 ||
-    maxAutoRefundAmount > 100_000
-  ) {
-    throw new Response("Invalid automatic return policy.", { status: 400 });
-  }
-
-  const restockingFeePercent = Number(
-    formData.get("restockingFeePercent") || 0,
-  );
-  const returnShippingFee = Number(formData.get("returnShippingFee") || 0);
-  const finalSaleCollectionIds = [
-    ...new Set(
-      formData
-        .getAll("finalSaleCollectionIds")
-        .filter((value): value is string => typeof value === "string"),
-    ),
-  ];
-  if (
-    !Number.isFinite(restockingFeePercent) ||
-    restockingFeePercent < 0 ||
-    restockingFeePercent > 100 ||
-    !Number.isFinite(returnShippingFee) ||
-    returnShippingFee < 0 ||
-    returnShippingFee > 1_000 ||
-    finalSaleCollectionIds.length > FINAL_SALE_COLLECTION_LIMIT ||
-    finalSaleCollectionIds.some(
-      (id) => !/^gid:\/\/shopify\/Collection\/\d+$/.test(id),
-    )
-  ) {
-    throw new Response("Invalid return rules.", { status: 400 });
-  }
-  if (finalSaleCollectionIds.length) {
-    if (!hasScope(session.scope, RETURN_RULES_SCOPE))
-      throw new Response(
-        "Approve Gooper.io's permission to read products before choosing final-sale collections.",
-        { status: 400 },
-      );
-    const collectionCheck = await admin.graphql(
-      `#graphql
-        query FinalSaleCollectionsCheck($ids: [ID!]!) {
-          nodes(ids: $ids) { ... on Collection { id } }
-        }`,
-      { variables: { ids: finalSaleCollectionIds } },
-    );
-    const found =
-      (
-        (await collectionCheck.json()) as {
-          data?: { nodes: Array<{ id?: string } | null> };
-        }
-      ).data?.nodes ?? [];
-    if (
-      finalSaleCollectionIds.some(
-        (id) => !found.some((node) => node?.id === id),
-      )
-    )
-      throw new Response("Unknown final-sale collection.", { status: 400 });
-  }
-
-  let returnInstructions: string | null;
-  let returnPolicyUrl: string | null;
+  if (formData.get("intent") !== "patchPolicy")
+    throw new Response("Reload the dashboard before saving your policy.", { status: 400 });
   try {
-    returnInstructions = cleanReturnInstructions(
-      formData.get("returnInstructions"),
+    const changed = await savePolicyEdits(
+      session.shop, formData, shopifyPolicyChecks(session.shop, admin, session.scope),
     );
-    const directory = await prisma.merchantDirectory.findUnique({
-      where: { shop: session.shop },
-      select: { primaryDomain: true },
-    });
-    returnPolicyUrl = cleanReturnPolicyUrl(formData.get("returnPolicyUrl"), [
-      session.shop,
-      ...(directory ? [directory.primaryDomain] : []),
-    ]);
+    if (!changed) return redirect("/app");
   } catch (error) {
-    return {
-      heading: "Policy not saved",
-      error:
-        error instanceof Error
-          ? error.message
-          : "Check the return guidance fields.",
-    };
+    if (error instanceof PolicyError)
+      return { heading: "Policy not saved", error: error.message, field:error.field };
+    throw error;
   }
-
-  const shopResponse = await admin.graphql(`#graphql
-    query AutomaticRefundCurrency {
-      shop { currencyCode }
-      locations(first: 50, includeInactive: false) {
-        nodes { id }
-      }
-    }
-  `);
-  const shopResult = (await shopResponse.json()) as {
-    data?: {
-      shop: { currencyCode: string };
-      locations: { nodes: Array<{ id: string }> };
-    };
-  };
-  const currencyCode = shopResult.data?.shop.currencyCode;
-  if (!currencyCode) {
-    throw new Response("Could not determine the store currency.", {
-      status: 502,
-    });
-  }
-
-  // Empty means restock to the location that fulfilled the order. Any other
-  // value must be one of this shop's own active locations, never free text.
-  const submittedLocation = formData.get("returnLocationId");
-  const returnLocationId =
-    typeof submittedLocation === "string" && submittedLocation
-      ? submittedLocation
-      : null;
-  if (
-    returnLocationId &&
-    !shopResult.data?.locations.nodes.some(
-      (location) => location.id === returnLocationId,
-    )
-  ) {
-    throw new Response("Unknown restock location.", { status: 400 });
-  }
-
-  const policy = {
-    automaticRefundsEnabled: formData.get("automaticRefundsEnabled") === "true",
-    returnWindowDays,
-    maxAutoRefundAmount: maxAutoRefundAmount.toFixed(2),
-    currencyCode,
-    returnLocationId,
-    returnInstructions,
-    returnPolicyUrl,
-    refundTiming:
-      formData.get("refundTiming") === "ON_RECEIPT"
-        ? "ON_RECEIPT"
-        : "IMMEDIATE",
-    verifiedStoreLinks: formData.get("verifiedStoreLinks") === "true",
-    restockingFeePercent: String(Math.round(restockingFeePercent * 100) / 100),
-    returnShippingFee: returnShippingFee.toFixed(2),
-    finalSaleCollectionIds,
-    // Saving the policy is the merchant's confirmation that these rules match
-    // their Shopify return rules, and clears any earlier mismatch.
-    returnRulesConfirmedAt: new Date(),
-    returnRulesMismatch: null,
-  };
-  await prisma.storePolicy.upsert({
-    where: { shop: session.shop },
-    create: { shop: session.shop, ...policy },
-    update: policy,
-  });
   return redirect("/app?saved=true");
 };
 
@@ -669,11 +519,17 @@ function ReturnAutomationOverview({
 }
 
 export default function RefundDashboard() {
+  const { policy } = useLoaderData<typeof loader>();
+  return <Dashboard key={policy.updatedAt?.toISOString()} />;
+}
+
+function Dashboard() {
   const {
     fundedSandbox,
     gooperPreview,
     appStoreShot,
     policyShot,
+    maxDays,
     locations,
     collections,
     canReadProducts,
@@ -688,6 +544,7 @@ export default function RefundDashboard() {
     restored,
     showArchived,
     policyOpen,
+    paging,
     archivedCount,
     listingAvailable,
     listed,
@@ -708,6 +565,7 @@ export default function RefundDashboard() {
   } = useLoaderData<typeof loader>();
   const appData = useRouteLoaderData<typeof appLoader>("routes/app");
   const actionData = useActionData<typeof action>();
+  const fieldError=(field:string)=>actionData && "field" in actionData && actionData.field===field ? actionData.error : undefined;
   const submit = useSubmit();
   const bridge = useAppBridge();
   const [storefrontActive, setStorefrontActive] = useState<boolean | null>(
@@ -741,6 +599,7 @@ export default function RefundDashboard() {
       window.removeEventListener("focus", check);
     };
   }, [bridge]);
+  const [confirmRules, setConfirmRules] = useState(false);
   const [automaticRefundsEnabled, setAutomaticRefundsEnabled] = useState(
     policy.automaticRefundsEnabled,
   );
@@ -1080,6 +939,16 @@ export default function RefundDashboard() {
           padding="none"
         >
           <s-box padding="base">
+            <form method="get" action="/app">
+              <s-stack direction="inline" gap="base" alignItems="center">
+                {showArchived && <input type="hidden" name="archived" value="1"/>}
+                <s-text-field key={paging.q} name="q" label="Order, return, refund or status" defaultValue={paging.q} />
+                <s-button type="submit">Search</s-button>
+                {paging.previous && <s-link href={paging.previous}>Previous</s-link>}
+                <s-text>Page {paging.page}</s-text>
+                {paging.next && <s-link href={paging.next}>Next</s-link>}
+              </s-stack>
+            </form>
             {showArchived ? (
               <s-link href="/app">Back to recent returns</s-link>
             ) : (
@@ -1094,7 +963,7 @@ export default function RefundDashboard() {
           {agentReturns.length === 0 && gooperReturns.length === 0 ? (
             <s-box padding="large">
               <s-paragraph color="subdued">
-                {showArchived
+                {paging.q ? "No returns matched your search." : showArchived
                   ? "Nothing archived yet."
                   : "No customer-agent return requests have been received yet."}
               </s-paragraph>
@@ -1173,7 +1042,11 @@ export default function RefundDashboard() {
                   return (
                     <s-table-row key={agentReturn.id}>
                       <s-table-cell>
-                        {agentReturn.orderName ?? agentReturn.orderId}
+                        <s-stack direction="block" gap="small-200">
+                          <s-text type="strong">{agentReturn.orderName ?? agentReturn.orderId}</s-text>
+                          <s-text>{agentReturn.customer}</s-text>
+                          {agentReturn.products.map((product,i)=><s-text key={i}>{product}</s-text>)}
+                        </s-stack>
                       </s-table-cell>
                       <s-table-cell>
                         {formatDate(agentReturn.createdAt.toString())}
@@ -1399,18 +1272,26 @@ export default function RefundDashboard() {
       <s-section heading="Return automation">
         <s-stack direction="block" gap="base">
           <ReturnAutomationOverview
-            automaticRefundsEnabled={automaticRefundsEnabled}
-            refundTiming={refundTiming}
-            verifiedStoreLinks={verifiedStoreLinks}
-            returnWindowDays={returnWindowDays}
+            automaticRefundsEnabled={policy.automaticRefundsEnabled}
+            refundTiming={policy.refundTiming}
+            verifiedStoreLinks={policy.verifiedStoreLinks}
+            returnWindowDays={String(Math.min(maxDays,policy.returnWindowDays))}
           />
-          <details className="gooper-policy-editor" open={policyOpen}>
+          <s-stack direction="inline" gap="base" alignItems="center">
+            <TurnRefundsOff />
+            <s-text color="subdued">Stops new automatic refunds. Existing returns are unchanged.</s-text>
+          </s-stack>
+          {maxDays===59 && <s-banner tone="warning" heading="Order history is limited">
+            Automatic returns are limited to 59 days until Shopify grants older order access.
+          </s-banner>}
+          <details className="gooper-policy-editor" open={policyOpen || actionData?.heading==="Policy not saved"}>
             <summary>
               <s-text type="strong">Edit automation and return policy</s-text>
             </summary>
             <s-box paddingBlockStart="base">
               <form
                 method="post"
+                noValidate
                 onSubmit={(event) => {
                   event.preventDefault();
                   const formData = new FormData();
@@ -1430,9 +1311,8 @@ export default function RefundDashboard() {
                   );
                   formData.set("restockingFeePercent", restockingFeePercent);
                   formData.set("returnShippingFee", returnShippingFee);
-                  for (const id of finalSaleCollectionIds)
-                    formData.append("finalSaleCollectionIds", id);
-                  submit(formData, { method: "post" });
+                  if (confirmRules) formData.set("confirmRules", "true");
+                  submit(policyEdits(policy, formData, finalSaleCollectionIds), { method: "post" });
                 }}
               >
                 <s-stack direction="block" gap="base">
@@ -1466,9 +1346,9 @@ export default function RefundDashboard() {
                         <s-number-field
                           label="Return window (days)"
                           min={1}
-                          max={365}
+                          max={maxDays}
                           step={1}
-                          value={returnWindowDays}
+                          error={fieldError("returnWindowDays")} value={returnWindowDays}
                           onChange={(event) =>
                             setReturnWindowDays(event.currentTarget.value)
                           }
@@ -1478,7 +1358,7 @@ export default function RefundDashboard() {
                           label={`Maximum automatic refund per request (${policy.currencyCode})`}
                           min={0.01}
                           max={100000}
-                          value={maxAutoRefundAmount}
+                          error={fieldError("maxAutoRefundAmount")} value={maxAutoRefundAmount}
                           onChange={(event) =>
                             setMaxAutoRefundAmount(event.currentTarget.value)
                           }
@@ -1486,7 +1366,7 @@ export default function RefundDashboard() {
                         ></s-money-field>
                         <s-select
                           label="When to refund"
-                          value={refundTiming}
+                          error={fieldError("refundTiming")} value={refundTiming}
                           onChange={(event) =>
                             setRefundTiming(event.currentTarget.value)
                           }
@@ -1500,7 +1380,7 @@ export default function RefundDashboard() {
                         </s-select>
                         <s-select
                           label="Restock returned items to"
-                          value={returnLocationId}
+                          error={fieldError("returnLocationId")} value={returnLocationId}
                           onChange={(event) =>
                             setReturnLocationId(event.currentTarget.value)
                           }
@@ -1542,11 +1422,11 @@ export default function RefundDashboard() {
                     <s-stack direction="block" gap="base">
                       {!policy.returnRulesConfirmedAt && (
                         <s-banner
-                          heading="Save to turn on AI-assisted returns"
+                          heading="Confirm rules to turn on AI-assisted returns"
                           tone="info"
                         >
                           Review your fees and final-sale collections, then
-                          save to enable assistant quotes for this store.
+                          check the confirmation box before saving.
                         </s-banner>
                       )}
                       {policy.returnRulesMismatch && (
@@ -1556,7 +1436,7 @@ export default function RefundDashboard() {
                         >
                           {policy.returnRulesMismatch} Check the fees and
                           final-sale collections below against your Shopify
-                          return rules, then save.
+                          return rules, then confirm them below and save.
                         </s-banner>
                       )}
                       <s-switch
@@ -1574,8 +1454,7 @@ export default function RefundDashboard() {
                           can submit after the customer confirms the exact
                           quote. Shopify doesn’t apply your return rules to
                           those returns, so Gooper.io applies the fees and
-                          final-sale collections below. Saving confirms they
-                          match your Shopify return rules. Turn this off to stop
+                          final-sale collections below. Turn this off to stop
                           AI-assisted returns; your return portal keeps working.
                         </s-paragraph>
                       </Explainer>
@@ -1588,7 +1467,7 @@ export default function RefundDashboard() {
                           min={0}
                           max={100}
                           step={0.01}
-                          value={restockingFeePercent}
+                          error={fieldError("restockingFeePercent")} value={restockingFeePercent}
                           onChange={(event) =>
                             setRestockingFeePercent(event.currentTarget.value)
                           }
@@ -1597,12 +1476,13 @@ export default function RefundDashboard() {
                           label={`Return shipping fee (${policy.currencyCode})`}
                           min={0}
                           max={1000}
-                          value={returnShippingFee}
+                          error={fieldError("returnShippingFee")} value={returnShippingFee}
                           onChange={(event) =>
                             setReturnShippingFee(event.currentTarget.value)
                           }
                         ></s-money-field>
                       </s-grid>
+                      {fieldError("finalSaleCollectionIds") && <s-text tone="critical">{fieldError("finalSaleCollectionIds")}</s-text>}
                       {canReadProducts ? (
                         collections.length ? (
                           <s-stack direction="block" gap="small-200">
@@ -1656,7 +1536,7 @@ export default function RefundDashboard() {
                         details={`Shown with every quote, on your public return page, and in your store's Gooper.io agent guide and manifest. Plain text, up to ${instructionsMaxLength} characters.`}
                         maxLength={instructionsMaxLength}
                         rows={4}
-                        value={returnInstructions}
+                        error={fieldError("returnInstructions")} value={returnInstructions}
                         onChange={(event) =>
                           setReturnInstructions(event.currentTarget.value)
                         }
@@ -1664,7 +1544,7 @@ export default function RefundDashboard() {
                       <s-url-field
                         label="Return policy page"
                         details="A page on your own store domain, such as your Shopify refund policy."
-                        value={returnPolicyUrl}
+                        error={fieldError("returnPolicyUrl")} value={returnPolicyUrl}
                         onChange={(event) =>
                           setReturnPolicyUrl(event.currentTarget.value)
                         }
@@ -1672,6 +1552,13 @@ export default function RefundDashboard() {
                     </s-stack>
                   </s-grid>
                   <s-stack direction="inline" gap="base" alignItems="center">
+                    {(!policy.returnRulesConfirmedAt || policy.returnRulesMismatch) && (
+                      <s-checkbox
+                        label="I confirm these fees and final-sale rules match my Shopify return rules"
+                        checked={confirmRules}
+                        onChange={(event) => setConfirmRules(event.currentTarget.checked)}
+                      />
+                    )}
                     <s-button type="submit" variant="primary">
                       Save policy
                     </s-button>
@@ -1870,6 +1757,25 @@ export default function RefundDashboard() {
 
 // Permission for updating the standard Shopify refund policy, not the theme.
 const POLICY_SCOPE = "write_legal_policies";
+
+// Keep the independent stop control reachable if a settings dependency
+// (for example the location or collection lookup) breaks the dashboard.
+export function ErrorBoundary() {
+  const error = useRouteError();
+  if (isRouteErrorResponse(error) && [401, 403].includes(error.status))
+    return boundary.error(error);
+  return (
+    <s-page heading="Gooper.io">
+      <s-section heading="Couldn’t load the dashboard">
+        <s-stack direction="block" gap="base">
+          <s-paragraph>You can still stop new automatic refunds without saving any settings.</s-paragraph>
+          <TurnRefundsOff />
+          <s-button href="/app">Reload dashboard</s-button>
+        </s-stack>
+      </s-section>
+    </s-page>
+  );
+}
 
 export const headers: HeadersFunction = (headersArgs) => {
   return boundary.headers(headersArgs);

@@ -129,6 +129,7 @@ export async function customerAccountGraphql<T>(
         throw new CustomerAccountApiError(
           "Shopify is temporarily busy. Check return status before retrying.",
           429,
+          !read && !result?.data,
         );
       await new Promise((resolve) => setTimeout(resolve, delay));
       continue;

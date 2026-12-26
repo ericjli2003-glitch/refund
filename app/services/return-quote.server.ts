@@ -1,3 +1,4 @@
+import { effectivePolicy } from "./order-window.server";
 import { merchantLabel } from "./merchant-label.server";
 import type { AgentReturn } from "@prisma/client";
 import { assertOriginalPayment } from "./original-payment-eligibility.server";
@@ -284,15 +285,8 @@ export async function createReturnQuote(
   const { customerId, orders } = await getReturnableOrders(shop, customerToken);
   // Resolved against the customer's own orders, so a product name can only
   // ever mean something they actually bought.
-  const policy = await prisma.storePolicy.findUnique({ where: { shop } });
-  const eligible = !policy?.automaticRefundsEnabled
-    ? orders
-    : orders.filter(
-        (order) =>
-          (issuedAt - Date.parse(order.processedAt)) / 86_400_000 <=
-          policy.returnWindowDays,
-      );
-  const selections = basketFromInput(parsed, eligible, shop);
+  const policy = await effectivePolicy(shop,await prisma.storePolicy.findUnique({ where: { shop } }));
+  const selections = basketFromInput(parsed, orders, shop);
   // Installing Gooper.io enables estimates. Automatic payment authorization is
   // separate and is still rechecked by the submission service.
   const submissionAvailable = Boolean(
@@ -680,7 +674,7 @@ export async function submitReturnQuote(
   assertUnexpired(quote.expiresAt);
   const basket = quote.orders.length > 1;
   if (basket) {
-    const policy = await prisma.storePolicy.findUnique({ where: { shop } });
+    const policy = await effectivePolicy(shop,await prisma.storePolicy.findUnique({ where: { shop } }));
     if (
       !policy?.automaticRefundsEnabled ||
       refundTimingOf(policy.refundTiming) !== quote.refundTiming

@@ -119,7 +119,6 @@ export async function listConnectionEmails(connectionId: string) {
     where: { connectionId },
     include: { exclusions: { select: { shop: true } } },
     orderBy: { confirmedAt: "desc" },
-    take: 20,
   });
   const context = connectionEmailContext(connectionId);
   const emails: Array<{

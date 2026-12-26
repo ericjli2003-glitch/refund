@@ -15,6 +15,7 @@ export type CustomerContext = {
   shop: string;
   customerSubjectHash: string;
   draftId?: string | null;
+  historySubjects?:string[];
 };
 type Quote = Awaited<ReturnType<typeof createReturnQuote>>;
 const DRAFT_LIFETIME_MS = 14 * 24 * 60 * 60_000;
@@ -335,14 +336,19 @@ export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
   return { ...current, quote: restored };
 }
 
+export function historyOwner(context:CustomerContext){
+  if(!context.historySubjects?.length)return owner(context);
+  return {shop:context.shop,customerSubjectHash:{in:[...new Set([context.customerSubjectHash,...context.historySubjects])]}};
+}
+
 export async function getReturnSession(context: CustomerContext) {
   const [draft, records] = await Promise.all([
     findCustomerDraft(context),
     // Submission history is independent of draft expiry and replacement.
     prisma.agentReturn.findMany({
-      where: owner(context),
+      where: historyOwner(context),
       orderBy: { createdAt: "desc" },
-      take: 20,
+      take: context.historySubjects?.length ? undefined : 20,
       select: {
         id: true,
         itemReceivedAt: true,

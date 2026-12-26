@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { parsePolicyEdits } from "../policy-edits.server";
 import { RETURN_INSTRUCTIONS_MAX_LENGTH } from "../return-guidance.server";
 import { FINAL_SALE_COLLECTION_LIMIT } from "../verified-customer-returns.server";
 import {
   WIX_FRAME_ANCESTORS,
   isSameOriginPost,
-  parseReturnPolicyForm,
+  wixPolicyChecks,
   policyHostsFor,
   requireWixDashboardSession,
   safeTrackingUrl,
@@ -41,64 +42,85 @@ const validPolicy = (overrides: Record<string, string | string[]> = {}) =>
     verifiedStoreLinks: "true",
     restockingFeePercent: "10.555",
     returnShippingFee: "5",
+    collectionsEdited: "true",
     finalSaleCollectionIds: [COLLECTION, COLLECTION],
     returnInstructions: "  Pack it well.\r\n\r\n\r\nShip it back.  ",
     returnPolicyUrl: "https://shop.example.com/returns#top",
     ...overrides,
   });
 
-const OPTIONS = {
-  currencyCode: "CAD",
-  knownCollectionIds: [COLLECTION, ALL_PRODUCTS],
-  allowedPolicyHosts: ["shop.example.com"],
-  now: NOW,
-};
-
-test("a valid Wix policy form becomes the same StorePolicy shape Shopify saves", () => {
-  const result = parseReturnPolicyForm(validPolicy(), OPTIONS);
-  assert.deepEqual(result, {
-    ok: true,
-    policy: {
-      automaticRefundsEnabled: true,
-      returnWindowDays: 30,
-      maxAutoRefundAmount: "150.00",
+const parse = (
+  data: FormData,
+  {
+    currencyCode = "CAD" as string | null,
+    known = [COLLECTION, ALL_PRODUCTS] as string[] | null,
+    hosts = ["shop.example.com"] as string[],
+  } = {},
+) =>
+  parsePolicyEdits(
+    data,
+    wixPolicyChecks(
+      currencyCode,
+      async () => hosts,
+      async () => known,
+    ),
+    {
       currencyCode: "CAD",
       returnLocationId: null,
-      returnInstructions: "Pack it well.\n\nShip it back.",
-      returnPolicyUrl: "https://shop.example.com/returns",
-      refundTiming: "ON_RECEIPT",
-      verifiedStoreLinks: true,
-      restockingFeePercent: "10.56",
-      returnShippingFee: "5.00",
-      finalSaleCollectionIds: [COLLECTION],
-      returnRulesConfirmedAt: NOW,
-      returnRulesMismatch: null,
+      finalSaleCollectionIds: [],
+      refundTiming: "IMMEDIATE",
+      returnWindowDays: 30,
+      maxAutoRefundAmount: "100.00",
+      restockingFeePercent: "0",
+      returnShippingFee: "0.00",
     },
+  );
+
+test("a Wix policy edit normalizes only submitted fields", async () => {
+  assert.deepEqual(await parse(validPolicy()), {
+    automaticRefundsEnabled: true,
+    returnWindowDays: 30,
+    maxAutoRefundAmount: "150.00",
+    returnInstructions: "Pack it well.\n\nShip it back.",
+    returnPolicyUrl: "https://shop.example.com/returns",
+    refundTiming: "ON_RECEIPT",
+    verifiedStoreLinks: true,
+    restockingFeePercent: "10.56",
+    returnShippingFee: "5.00",
+    finalSaleCollectionIds: [COLLECTION],
   });
+  assert.deepEqual(
+    await parse(
+      form({
+        verifiedStoreLinks: "false",
+        returnInstructions: "",
+        collectionsEdited: "true",
+      }),
+    ),
+    {
+      verifiedStoreLinks: false,
+      returnInstructions: null,
+      finalSaleCollectionIds: [],
+    },
+  );
+  await assert.rejects(
+    parse(validPolicy({ refundTiming: "WHENEVER" })),
+    /when to refund/,
+  );
 });
 
-test("unchecked boxes and unknown timings fall back like the Shopify form", () => {
-  const data = validPolicy({ refundTiming: "WHENEVER" });
-  data.delete("automaticRefundsEnabled");
-  data.delete("verifiedStoreLinks");
-  data.delete("restockingFeePercent");
-  data.delete("returnShippingFee");
-  data.delete("finalSaleCollectionIds");
-  data.delete("returnInstructions");
-  data.delete("returnPolicyUrl");
-  const result = parseReturnPolicyForm(data, OPTIONS);
-  assert.ok(result.ok);
-  assert.equal(result.policy.automaticRefundsEnabled, false);
-  assert.equal(result.policy.verifiedStoreLinks, false);
-  assert.equal(result.policy.refundTiming, "IMMEDIATE");
-  assert.equal(result.policy.restockingFeePercent, "0");
-  assert.equal(result.policy.returnShippingFee, "0.00");
-  assert.deepEqual(result.policy.finalSaleCollectionIds, []);
-  assert.equal(result.policy.returnInstructions, null);
-  assert.equal(result.policy.returnPolicyUrl, null);
+test("an unrelated Wix edit needs no collection, currency or policy host lookup", async () => {
+  assert.deepEqual(
+    await parse(form({ returnInstructions: "Pack carefully" }), {
+      currencyCode: null,
+      known: null,
+      hosts: [],
+    }),
+    { returnInstructions: "Pack carefully" },
+  );
 });
 
-test("the Shopify bounds apply to every number", () => {
+test("the Shopify bounds apply to every number", async () => {
   for (const [field, value] of [
     ["returnWindowDays", "0"],
     ["returnWindowDays", "366"],
@@ -113,13 +135,8 @@ test("the Shopify bounds apply to every number", () => {
     ["restockingFeePercent", "NaN"],
     ["returnShippingFee", "-1"],
     ["returnShippingFee", "1000.01"],
-  ] as const) {
-    const result = parseReturnPolicyForm(
-      validPolicy({ [field]: value }),
-      OPTIONS,
-    );
-    assert.equal(result.ok, false, `${field}=${value} should be refused`);
-  }
+  ] as const)
+    await assert.rejects(parse(validPolicy({ [field]: value })), /Enter/);
   for (const [field, value] of [
     ["returnWindowDays", "1"],
     ["returnWindowDays", "365"],
@@ -127,86 +144,63 @@ test("the Shopify bounds apply to every number", () => {
     ["restockingFeePercent", "100"],
     ["returnShippingFee", "1000"],
   ] as const)
-    assert.equal(
-      parseReturnPolicyForm(validPolicy({ [field]: value }), OPTIONS).ok,
-      true,
-      `${field}=${value} is within bounds`,
-    );
+    await parse(validPolicy({ [field]: value }));
 });
 
-test("final-sale choices must be IDs Wix just listed for this site", () => {
-  const refused = (
-    ids: string[],
-    knownCollectionIds: string[] | null = OPTIONS.knownCollectionIds,
-  ) =>
-    parseReturnPolicyForm(validPolicy({ finalSaleCollectionIds: ids }), {
-      ...OPTIONS,
-      knownCollectionIds,
-    }).ok === false;
-  assert.ok(refused(["gid://shopify/Collection/123"]));
-  assert.ok(refused(["<script>"]));
-  assert.ok(refused(["x".repeat(65)]));
-  // Well-formed, but not one of this site's collections.
-  assert.ok(refused(["2b0e7a5c-2d3f-4a6b-8c9d-0e1f2a3b4c5d"]));
-  // Wix couldn't be read: nothing can be confirmed.
-  assert.ok(refused([COLLECTION], null));
-  // Too many, even if every one exists.
+test("final-sale choices must be IDs Wix just listed for this site", async () => {
+  for (const id of [
+    "gid://shopify/Collection/123",
+    "<script>",
+    "x".repeat(65),
+    OTHER_ID,
+  ])
+    await assert.rejects(
+      parse(validPolicy({ finalSaleCollectionIds: id })),
+      /final-sale/,
+    );
+  await assert.rejects(parse(validPolicy(), { known: null }), /collections/);
   const many = Array.from(
     { length: FINAL_SALE_COLLECTION_LIMIT + 1 },
     (_, index) =>
       `0000000${index.toString(16).padStart(1, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
   );
-  assert.ok(refused(many, many));
-  // Wix's own non-standard "All Products" ID is still accepted.
-  assert.equal(refused([ALL_PRODUCTS]), false);
-  // Choosing none never needs Wix.
-  const none = validPolicy();
-  none.delete("finalSaleCollectionIds");
-  assert.equal(
-    parseReturnPolicyForm(none, { ...OPTIONS, knownCollectionIds: null }).ok,
-    true,
+  await assert.rejects(
+    parse(validPolicy({ finalSaleCollectionIds: many }), { known: many }),
+    /Choose up to/,
   );
+  await parse(validPolicy({ finalSaleCollectionIds: ALL_PRODUCTS }));
+  await parse(validPolicy({ finalSaleCollectionIds: [] }), { known: null });
 });
 
-test("the return policy link must stay on the site's own domain", () => {
+test("the return policy link must stay on the site's own domain", async () => {
   for (const url of [
     "http://shop.example.com/returns",
     "https://evil.test/returns",
     "https://shop.example.com.evil.test/returns",
     "https://user:pass@shop.example.com/returns",
     "javascript:alert(1)",
-  ]) {
-    const result = parseReturnPolicyForm(
-      validPolicy({ returnPolicyUrl: url }),
-      OPTIONS,
+  ])
+    await assert.rejects(
+      parse(validPolicy({ returnPolicyUrl: url })),
+      /own store domain|full https/,
     );
-    assert.equal(result.ok, false, url);
-    if (!result.ok) assert.match(result.error, /own store domain|full https/);
-  }
-  assert.equal(
-    parseReturnPolicyForm(validPolicy(), { ...OPTIONS, allowedPolicyHosts: [] })
-      .ok,
-    false,
-  );
-  assert.equal(
-    parseReturnPolicyForm(
+  await assert.rejects(parse(validPolicy(), { hosts: [] }), /own store domain/);
+  await assert.rejects(
+    parse(
       validPolicy({
         returnInstructions: "x".repeat(RETURN_INSTRUCTIONS_MAX_LENGTH + 1),
       }),
-      OPTIONS,
-    ).ok,
-    false,
+    ),
+    /instructions/,
   );
 });
 
-test("currency comes from the site, never the form", () => {
-  const withCurrency = validPolicy({ currencyCode: "USD" });
-  const result = parseReturnPolicyForm(withCurrency, OPTIONS);
-  assert.ok(result.ok);
-  assert.equal(result.policy.currencyCode, "CAD");
-  assert.equal(
-    parseReturnPolicyForm(validPolicy(), { ...OPTIONS, currencyCode: null }).ok,
-    false,
+test("currency comes from the site, never the form", async () => {
+  const changes = await parse(validPolicy({ currencyCode: "USD" }));
+  assert.ok(!("currencyCode" in changes));
+  await assert.rejects(
+    parse(validPolicy(), { currencyCode: null }),
+    /currency/,
   );
 });
 
