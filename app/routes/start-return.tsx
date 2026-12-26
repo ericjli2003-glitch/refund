@@ -13,7 +13,8 @@ import {
 import { privateHeaders } from "../services/customer-security.server";
 import "../styles/customer-returns.css";
 
-export const headers = () => privateHeaders;
+const pageHeaders = { ...privateHeaders, "Referrer-Policy": "same-origin" };
+export const headers = () => pageHeaders;
 export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   return data(
@@ -22,14 +23,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
       orderName: url.searchParams.get("orderName")?.slice(0, 120) ?? "",
       itemName: url.searchParams.get("itemName")?.slice(0, 120) ?? "",
     },
-    { headers: privateHeaders },
+    { headers: pageHeaders },
   );
 }
 export async function action({ request }: ActionFunctionArgs) {
-  if (request.method !== "POST") throw new Response(null, { status: 405 });
+  if (request.method !== "POST") throw new Response(null, { status: 405, headers: pageHeaders });
   const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin)
-    throw new Response(null, { status: 403 });
+  if (origin !== new URL(request.url).origin)
+    throw new Response(null, { status: 403, headers: pageHeaders });
   const form = await request.formData();
   const parsed = intakeSchema.safeParse({
     merchant: form.get("merchant"),
@@ -42,19 +43,19 @@ export async function action({ request }: ActionFunctionArgs) {
         error:
           "Enter the store name or website. Order and item details must each be 120 characters or fewer.",
       },
-      { status: 400, headers: privateHeaders },
+      { status: 400, headers: pageHeaders },
     );
   try {
     const result = await startReturnIntake(parsed.data);
     if (result.status === "verification_required")
-      return redirect(result.continueUrl, { headers: privateHeaders });
-    return data({ error: result.message }, { headers: privateHeaders });
+      return redirect(result.continueUrl, { headers: pageHeaders });
+    return data({ error: result.message }, { headers: pageHeaders });
   } catch {
     return data(
       {
         error: "We could not identify that store. Nothing has been submitted.",
       },
-      { status: 503, headers: privateHeaders },
+      { status: 503, headers: pageHeaders },
     );
   }
 }

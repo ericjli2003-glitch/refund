@@ -19,7 +19,7 @@ import {
 import { readIntakeBody } from "./public-intake-http.server";
 import { action as publicMcpAction } from "../routes/mcp.public";
 import { action as intakeAction } from "../routes/api.return-intake";
-import { loader as startPage, action as startAction } from "../routes/start-return";
+import { headers as pageHeaders, loader as startPage, action as startAction } from "../routes/start-return";
 import { startCustomerLogin } from "./customer-session.server";
 
 const shop = "testing-bl7vdfur.myshopify.com";
@@ -298,7 +298,7 @@ test("storefront entry carries order and item through OAuth without creating a r
   assert.equal(page.data.merchant,shop);
   assert.equal(page.data.orderName,"#1001");
   const entry = await startAction({
-    request: new Request(entryUrl,{method:"POST",body:entryUrl.searchParams}),
+    request: new Request(entryUrl,{method:"POST",headers:{Origin:entryUrl.origin},body:entryUrl.searchParams}),
     params: {},
     context: {},
     url: entryUrl,
@@ -306,6 +306,7 @@ test("storefront entry carries order and item through OAuth without creating a r
   });
   assert.ok(entry instanceof Response);
   assert.equal(entry.status, 302);
+  assert.equal(entry.headers.get("Referrer-Policy"),"same-origin");
   const next = new URL(entry.headers.get("Location")!);
   let pending: { orderHint?: string; itemHint?: string } = {};
   mockDelegate(t, prisma.customerReturnSession, "deleteMany", async () => ({
@@ -349,4 +350,27 @@ test("storefront entry carries order and item through OAuth without creating a r
   assert.equal(pending.orderHint, "#1001");
   assert.equal(pending.itemHint, "Snowboard");
   assert.ok(!response.headers.get("Location")!.includes("Snowboard"));
+});
+
+test("intake page response contract", async () => {
+  const url = new URL("https://refund.test/start-return");
+  const args = { url, params: {}, context: {}, pattern: url.pathname };
+  const page = await startPage({ ...args, request: new Request(url) });
+  for (const h of [pageHeaders(), page.init?.headers]) {
+    assert.equal(new Headers(h).get("Referrer-Policy"), "same-origin");
+    assert.match(new Headers(h).get("Cache-Control")!, /no-store/);
+  }
+  for (const origin of ["null", "https://other.test", ""]) {
+    const request = new Request(url, {
+      method: "POST", headers: origin ? { Origin: origin } : {}, body: new URLSearchParams(),
+    });
+    await assert.rejects(startAction({ ...args, request }),
+      (e: unknown) => e instanceof Response && e.status === 403);
+  }
+  const form = await startAction({ ...args, request: new Request(url, {
+    method: "POST", headers: {Origin: url.origin}, body: new URLSearchParams(),
+  }) });
+  assert.ok(!(form instanceof Response));
+  assert.equal(form.init?.status, 400);
+  assert.equal(new Headers(form.init?.headers).get("Referrer-Policy"), "same-origin");
 });
