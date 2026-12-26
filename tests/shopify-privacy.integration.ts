@@ -45,7 +45,7 @@ async function deliver(
   const path = uninstall ? "/webhooks/app/uninstalled" : "/webhooks/compliance";
   const body = JSON.stringify({
     [uninstall ? "myshopify_domain" : "shop_domain"]: options.bodyShop ?? shop,
-    ...(options.orders?{orders_to_redact:options.orders}:{}),
+    ...(options.orders?{[topic==="customers/data_request"?"orders_requested":"orders_to_redact"]:options.orders}:{}),
     ...(topic.startsWith("customers/") ? { customer } : {}),
   });
   const request = new Request("https://refund.test" + path, {
@@ -342,6 +342,16 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     assert.equal(closed.customerSubjectHash, null);
     assert.deepEqual(closed.reportData, {});
     await assert.rejects(exportFor(id), (e: unknown) => e instanceof Response && e.status === 404);
+  });
+  await t.test("report order selection",async()=>{
+    const reportId=randomUUID();
+    const hash=randomUUID();
+    await prisma.agentReturn.createMany({data:[1011,1012].map(id=>({shop:a,customerSubjectHash:hash,orderId:"gid://shopify/Order/"+id,idempotencyKey:randomUUID(),requestedLineItems:[]}))});
+    await deliver(a,"customers/data_request",reportId,undefined,{orders:[1012]});
+    const report=await prisma.privacyRequest.findUniqueOrThrow({where:{id:reportId}});
+    assert.deepEqual((report.reportData as {returns:{orderId:string}[]}).returns.map(row=>row.orderId),["gid://shopify/Order/1012"]);
+    await prisma.agentReturn.deleteMany({where:{shop:a,customerSubjectHash:hash}});
+    await prisma.privacyRequest.delete({where:{id:reportId}});
   });
   await t.test(
     "customer redaction spans rotated keys, not the other customer or store",

@@ -374,6 +374,7 @@ export async function verifiedCustomerOrders(
         id: order.id,
         name: order.name,
         processedAt: order.processedAt,
+        lineItems:{nodes:order.lineItems.nodes.map(line=>({id:line.id,presentmentTitle:line.title}))},
         returnInformation: {
           nonReturnableSummary: finalSaleExcluded
             ? { nonReturnableReasons: ["FINAL_SALE"] }

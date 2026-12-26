@@ -138,3 +138,15 @@ test("selection uses whole words and never quotes a typo or a fragment",()=>{
   for(const product of ["x","tea","ring","ligths"])assert.throws(()=>resolveReturning([{product}],orders));
   for(const product of ["my ski wax","wax   ski","mugs, cafe","string light"])assert.equal(resolveReturning([{product,order:"GP-1001"}],orders).length,1);
 });
+
+test("published product names round-trip",()=>{
+  const lines=order("4","#4",[["61","A.Co Set"]]);
+  assert.equal(resolveReturning([{product:"A.Co Set"}],[lines])[0].items[0].lineItemId,"gid://shopify/LineItem/61");
+});
+
+test("purchase selection uses the complete list",()=>{
+  const lines=order("5","#5",[["21","Copper Pan Set"]]);
+  lines.lineItems={nodes:[{id:"other",presentmentTitle:"Copper Pan"}]};
+  assert.throws(()=>resolveReturning([{product:"Copper Pan"}],[lines]),/not returnable/);
+  assert.equal(purchaseFollowUp([{orderName:"#5",processedAt:"today",items:[{title:"Copper Pan Set"}]}],"Copper Pan").selectionRequired,true);
+});

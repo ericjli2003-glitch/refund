@@ -144,7 +144,7 @@ export async function resolveConnectionMerchant(
         name: store.name,
         primaryDomain: store.domain || store.shop,
       };
-    return null;
+    if (/^(https?:\/\/|www\.)/i.test(label))return null;
   }
   const links = await prisma.agentStoreLink.findMany({
     where: { connectionId },

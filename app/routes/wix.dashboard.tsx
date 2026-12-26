@@ -7,8 +7,10 @@ import {
   useLoaderData,
   useNavigation,
   useRouteError,
+  useSubmit,
 } from "react-router";
 
+import { policyEdits } from "../policy-edits";
 import { WIX_INSTANCE_FIELD } from "../wix-dashboard-fields";
 import {
   loadWixDashboard,
@@ -333,6 +335,7 @@ function ReturnsList({ data, busy }: { data: ReadyData; busy: boolean }) {
 
 function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
   const { policy, collections, signedInstance } = data;
+  const submit = useSubmit();
   const currency = policy.currencyCode ?? "";
   return (
     <section className={styles.card} aria-labelledby="policy-heading">
@@ -359,16 +362,24 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
           <dd>{policy.returnWindowDays} days</dd>
         </div>
       </dl>
+      <DashboardForm signedInstance={signedInstance} intent="turnRefundsOff">
+        <button className={styles.button} type="submit">
+          Turn refunds off
+        </button>
+      </DashboardForm>
       {!policy.returnRulesConfirmedAt && (
-        <Banner tone="info" heading="Save to turn on AI-assisted returns">
+        <Banner
+          tone="info"
+          heading="Confirm rules to turn on AI-assisted returns"
+        >
           Customers can&apos;t start returns at your store from ChatGPT or
-          Claude until you review these rules and save.
+          Claude until you confirm these rules below and save.
         </Banner>
       )}
       {policy.returnRulesMismatch && (
         <Banner tone="warning" heading="AI-assisted returns are paused">
           {policy.returnRulesMismatch} Check the fees and final-sale choices
-          below, then save.
+          below, then confirm them and save.
         </Banner>
       )}
       <details
@@ -376,10 +387,32 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
         open={!policy.returnRulesConfirmedAt || undefined}
       >
         <summary>Edit automation and return policy</summary>
-        <DashboardForm
-          signedInstance={signedInstance}
-          intent="savePolicy"
+        <Form
+          method="post"
           className={styles.stack}
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            const fields = new FormData(event.currentTarget);
+            for (const name of [
+              "automaticRefundsEnabled",
+              "verifiedStoreLinks",
+            ])
+              if (!fields.has(name)) fields.set(name, "false");
+            // Keep any choices Wix did not return on this page.
+            for (const id of policy.finalSaleCollectionIds)
+              if (!collections?.some((collection) => collection.id === id))
+                fields.append("finalSaleCollectionIds", id);
+            const changes = policyEdits(
+              policy,
+              fields,
+              collections
+                ? fields.getAll("finalSaleCollectionIds").map(String)
+                : undefined,
+            );
+            changes.set(WIX_INSTANCE_FIELD, signedInstance);
+            submit(changes, { method: "post" });
+          }}
         >
           <label className={styles.check}>
             <input
@@ -461,8 +494,7 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
           </label>
           <p className={styles.hint}>
             Wix doesn&apos;t apply return rules to these returns, so Gooper.io
-            applies the fees and final-sale choices below. Saving confirms they
-            match your store&apos;s return policy.
+            applies the fees and final-sale choices below.
           </p>
 
           <div className={styles.grid2}>
@@ -558,12 +590,19 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
             </p>
           </div>
 
+          {(!policy.returnRulesConfirmedAt || policy.returnRulesMismatch) && (
+            <label className={styles.check}>
+              <input type="checkbox" name="confirmRules" value="true" />I
+              confirm these fees and final-sale rules match my store&apos;s
+              policy
+            </label>
+          )}
           <div className={styles.inline}>
             <button className={styles.primary} type="submit" disabled={busy}>
               Save policy
             </button>
           </div>
-        </DashboardForm>
+        </Form>
       </details>
     </section>
   );
@@ -618,6 +657,19 @@ export default function WixDashboard() {
 
         {!data.ready ? (
           <>
+            {result?.ok && (
+              <Banner tone="success" heading={result.notice}>
+                {result.detail}
+              </Banner>
+            )}
+            <DashboardForm
+              signedInstance={data.signedInstance}
+              intent="turnRefundsOff"
+            >
+              <button className={styles.button} type="submit">
+                Turn refunds off
+              </button>
+            </DashboardForm>
             <Banner tone="info" heading="Finishing setup">
               Gooper.io is still connecting to your site. This usually takes a
               minute. Reload this page shortly.
@@ -641,7 +693,11 @@ export default function WixDashboard() {
               ))}
             <div className={styles.layout}>
               <div className={styles.column}>
-                <PolicyForm data={data} busy={busy} />
+                <PolicyForm
+                  key={data.policy.updatedAt?.toISOString()}
+                  data={data}
+                  busy={busy}
+                />
                 <ReturnsList data={data} busy={busy} />
               </div>
               <div className={styles.column}>

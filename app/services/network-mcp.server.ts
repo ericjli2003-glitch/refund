@@ -1,3 +1,4 @@
+import { emailSubject } from "./verified-customer-returns.server";
 import { createCustomerReturnsMcpServer } from "../mcp.server";
 import {
   authorizeConnection,
@@ -11,10 +12,14 @@ import {
   listConnectionEmails,
   removeConnectionEmail,
 } from "./connection-email.server";
-import { appOrigin } from "./customer-security.server";
+import { appOrigin, customerIdentityHashes } from "./customer-security.server";
 import { maskEmail } from "./email-address.server";
 import { linkStore } from "./email-verification.server";
-import { findConnectionStore, resolveConnectionMerchant, manualReviewHandoff } from "./merchant-lookup.server";
+import {
+  findConnectionStore,
+  resolveConnectionMerchant,
+  manualReviewHandoff,
+} from "./merchant-lookup.server";
 
 const scopesByTool: Record<string, AgentScope> = {
   ...returnToolScopes,
@@ -28,7 +33,10 @@ const scopesByTool: Record<string, AgentScope> = {
 // The one connection to every Gooper.io store, served at /mcp, /mcp/stores and every
 // store's /mcp/<shop> address. Each address advertises its own resource
 // metadata, because hosts check that it matches the URL they connected to.
-export const handleNetworkMcp = (request: Request, resourceMetadataPath: string) =>
+export const handleNetworkMcp = (
+  request: Request,
+  resourceMetadataPath: string,
+) =>
   handleAgentMcp(request, () => {
     const resourceMetadataUrl = new URL(resourceMetadataPath, appOrigin()).href;
     return {
@@ -36,40 +44,68 @@ export const handleNetworkMcp = (request: Request, resourceMetadataPath: string)
       continueUrl: new URL("/connect", appOrigin()).href,
       note: "Connect Gooper.io in your assistant to look up purchases and check return options at participating stores.",
       scopesByTool,
-      authorize: (authorization, scope) => authorizeConnection(authorization, scope),
+      authorize: (authorization, scope) =>
+        authorizeConnection(authorization, scope),
       createServer: async (authorization) => {
-        const connection = () => authorizeConnection(authorization, "returns:read");
+        const connection = () =>
+          authorizeConnection(authorization, "returns:read");
         const { clientId } = await authorizeConnection(authorization);
-        const canSubmit = await registeredClientAllowsReturnSubmission(clientId);
+        const canSubmit =
+          await registeredClientAllowsReturnSubmission(clientId);
         return createCustomerReturnsMcpServer({
           resourceMetadataUrl,
           canSubmit,
           // Each call re-checks the connection, then that store's access.
-          authorize: async (scope, shop) =>
-            connectionStore(
-              (await authorizeConnection(authorization, scope)).connectionId,
-              shop ?? "",
-            ),
+          authorize: async (scope, shop) => {
+            const { connectionId } = await authorizeConnection(
+              authorization,
+              scope,
+            );
+            const access = await connectionStore(connectionId, shop ?? "");
+            return {
+              ...access,
+              historySubjects: async () => {
+                const emails = await listConnectionEmails(connectionId);
+                return emails
+                  .filter((entry) => !entry.excludedShops.includes(access.shop))
+                  .flatMap((entry) =>
+                    customerIdentityHashes(emailSubject(entry.email)),
+                  );
+              },
+            };
+          },
           stores: {
             find: async (merchant, manualReview) => {
-              const {connectionId}=await connection();
-              return manualReview ? manualReviewHandoff(merchant) : findConnectionStore(connectionId,merchant);
+              const { connectionId } = await connection();
+              return manualReview
+                ? manualReviewHandoff(merchant)
+                : findConnectionStore(connectionId, merchant);
             },
-            resolve: async merchant=>(await resolveConnectionMerchant((await connection()).connectionId,merchant))?.shop,
-            list: async () => listConnectionStores((await connection()).connectionId),
+            resolve: async (merchant) =>
+              (
+                await resolveConnectionMerchant(
+                  (await connection()).connectionId,
+                  merchant,
+                )
+              )?.shop,
+            list: async () =>
+              listConnectionStores((await connection()).connectionId),
             link: async (merchant, email) =>
               linkStore((await connection()).connectionId, merchant, email),
             emails: {
               list: async () =>
-                (await listConnectionEmails((await connection()).connectionId)).map(
-                  (entry) => ({
-                    id: entry.id,
-                    email: maskEmail(entry.email),
-                    confirmedAt: entry.confirmedAt.toISOString(),
-                  }),
-                ),
+                (
+                  await listConnectionEmails((await connection()).connectionId)
+                ).map((entry) => ({
+                  id: entry.id,
+                  email: maskEmail(entry.email),
+                  confirmedAt: entry.confirmedAt.toISOString(),
+                })),
               remove: async (emailId) =>
-                removeConnectionEmail((await connection()).connectionId, emailId),
+                removeConnectionEmail(
+                  (await connection()).connectionId,
+                  emailId,
+                ),
             },
           },
         });

@@ -1,3 +1,4 @@
+import { effectivePolicy } from "./order-window.server";
 import prisma from "../db.server";
 import { isWixStore } from "./store-platform.server";
 
@@ -61,7 +62,7 @@ export type ReturnGuidance = {
 export async function publicReturnGuidance(
   shop: string,
 ): Promise<ReturnGuidance> {
-  const policy = await prisma.storePolicy.findUnique({
+  const policy = await effectivePolicy(shop,await prisma.storePolicy.findUnique({
     where: { shop },
     select: {
       automaticRefundsEnabled: true,
@@ -70,7 +71,7 @@ export async function publicReturnGuidance(
       returnInstructions: true,
       returnPolicyUrl: true,
     },
-  });
+  }));
   return {
     automaticReturnWindowDays: policy?.automaticRefundsEnabled
       ? policy.returnWindowDays

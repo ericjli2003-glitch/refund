@@ -195,7 +195,9 @@ test("lists only the customer's paid Wix orders with what's left to return", asy
     ["order-1", "order-canceled", "order-unpaid", "order-archived", "order-partial", "order-unshipped"],
   );
   const [first, canceled, unpaid, archived, partial, unshipped] = result.orders;
+  assert.equal(first.lineItems?.nodes.length,4);
   assert.deepEqual(first, {
+    lineItems:{nodes:orders[0].lineItems?.map(l=>({id:l.id,presentmentTitle:l.productName?.translated||l.productName?.original}))},
     id: "order-1",
     name: "#1001",
     processedAt: "2026-09-10T12:00:00.000Z",

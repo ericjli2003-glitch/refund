@@ -400,6 +400,7 @@ async function returnableOrders(
         id: order.id,
         name: `#${order.number ?? ""}`,
         processedAt: order.createdDate ?? "",
+        lineItems:{nodes:(order.lineItems??[]).map(line=>({id:line.id,presentmentTitle:line.productName?.translated?.trim()||line.productName?.original?.trim()||"Item"}))},
         returnInformation: {
           nonReturnableSummary: finalSaleExcluded
             ? { nonReturnableReasons: ["FINAL_SALE"] }

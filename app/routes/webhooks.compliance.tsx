@@ -24,13 +24,15 @@ function customerIdFromPayload(payload: Record<string, unknown>) {
 // Only accept exact Shopify order identifiers from the authenticated body.
 // A checkout address can differ from the profile address. A basket may also
 // contain the requested order somewhere other than its first position.
-async function orderSubjects(shop: string, ids: unknown) {
+function orderIds(ids: unknown) {
   if (!Array.isArray(ids)) return [];
-  const orders = ids.flatMap((value) => {
+  return ids.flatMap((value) => {
     if (typeof value !== "string" && !Number.isSafeInteger(value)) return [];
     const id = /^(?:gid:\/\/shopify\/Order\/)?([1-9]\d*)$/.exec(String(value))?.[1];
     return id ? [`gid://shopify/Order/${id}`] : [];
   });
+}
+async function orderSubjects(shop:string,orders:string[]) {
   if (!orders.length) return [];
   const rows = await prisma.$queryRaw<Array<{ hash: string }>>`
     SELECT "customerSubjectHash" AS hash FROM "AgentReturn"
@@ -84,7 +86,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // A malformed email matches nothing.
   }
   const orders = topic === "CUSTOMERS_REDACT" ? payload.orders_to_redact : payload.orders_requested;
-  const checkoutHashes = await orderSubjects(shop, orders);
+  const requestedIds = orderIds(orders);
+  const checkoutHashes = topic==="CUSTOMERS_REDACT" ? await orderSubjects(shop, requestedIds) : [];
+  const limited = Array.isArray(orders);
+  const inScope = limited ? {orderId:{in:requestedIds}} : {};
   const subjectHashes = [...new Set([...customerIdHashes, ...emailHashes, ...checkoutHashes])];
   const customerSubjectHash = { in: subjectHashes };
 
@@ -118,7 +123,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { shop, customerSubjectHash },
       }),
       prisma.returnDraft.deleteMany({ where: { shop, customerSubjectHash } }),
-      prisma.agentReturn.deleteMany({ where: { shop, customerSubjectHash } }),
+      prisma.agentReturn.deleteMany({ where: { shop, customerSubjectHash, ...inScope } }),
       prisma.privacyRequest.deleteMany({
         where: { shop, customerSubjectHash },
       }),
@@ -133,11 +138,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (topic === "CUSTOMERS_DATA_REQUEST") {
-    if (!subjectHashes.length) {
+    if (!subjectHashes.length && !requestedIds.length) {
       throw new Error("Customer data request is missing a usable identity.");
     }
     const records = await prisma.agentReturn.findMany({
-      where: { shop, customerSubjectHash },
+      where: limited ? { shop, ...inScope } : { shop, customerSubjectHash },
       select: {
         orderId: true,
         orderName: true,
@@ -154,7 +159,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       },
     });
     const drafts = await prisma.returnDraft.findMany({
-      where: { shop, customerSubjectHash },
+      where: { shop, customerSubjectHash, ...inScope },
       select: {
         id: true,
         stage: true,
@@ -211,7 +216,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     });
     const reportData = {
       returns,
-      returnDrafts: drafts.map((value) => ({
+      returnDrafts: drafts.filter(value=>{
+        if(!limited) return true;
+        const snapshot=value.quoteSnapshot as {orders?:{orderId?:string}[]}|null;
+        return !snapshot || (Array.isArray(snapshot.orders) &&
+          snapshot.orders.every(o=>o?.orderId && requestedIds.includes(o.orderId)));
+      }).map((value) => ({
         ...value,
         quoteExpiresAt: value.quoteExpiresAt?.toISOString() ?? null,
         createdAt: value.createdAt.toISOString(),

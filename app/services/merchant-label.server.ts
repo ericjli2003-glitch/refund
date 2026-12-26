@@ -5,7 +5,7 @@ export function merchantLabel(value: string) {
     .replace(/(?!\u200d)\p{Cf}/gu, "")
     .replace(/[\p{Cc}\s]+/gu, " ")
     .replace(
-      /(?:\b(?:https?|ftp):|www\.|[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}{2,}\b)\S*/giu,
+      /(?:\bhttps?:\/\/|www\.)\S*/giu,
       "[link removed]",
     )
     .replace(/[<>\x60]/g, "")

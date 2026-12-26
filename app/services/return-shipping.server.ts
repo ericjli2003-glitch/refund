@@ -1,3 +1,4 @@
+import {historyOwner} from "./return-draft.server";
 import { carrierUrl } from "./carrier-url.server";
 import * as z from "zod/v4";
 import prisma from "../db.server";
@@ -179,8 +180,7 @@ export async function returnShippingFor(
 ) {
   const records = await prisma.agentReturn.findMany({
     where: {
-      shop: context.shop,
-      customerSubjectHash: context.customerSubjectHash,
+      ...historyOwner(context),
       returnId: { not: null },
       itemReceivedAt: null,
       status: { in: SHIPPABLE },

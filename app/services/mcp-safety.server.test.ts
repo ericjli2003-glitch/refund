@@ -1,3 +1,4 @@
+import { customerAccountGraphql, CustomerAccountApiError } from "./customer-account.server";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { adminData, ShopifyThrottleError } from "./shopify-admin.server";
@@ -109,4 +110,22 @@ test("manual payment is refused before requesting a return", async () => {
     ),
     /original payment/,
   );
+});
+
+test("label punctuation",()=>{assert.equal(merchantLabel("A.Co and B.Ltd"),"A.Co and B.Ltd");assert.doesNotMatch(merchantLabel("www.example.com"),/example/)});
+
+test("customer request reports a retryable response once", async (t) => {
+  let writes = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      writes++;
+      return new Response(null, { status: 429 });
+    }
+    return Response.json({graphql_api:"https://shopify.com/customer/api/2026-07/graphql"});
+  });
+  await assert.rejects(
+    customerAccountGraphql("sample-queue.myshopify.com", "test", "mutation ReturnRequest { test }"),
+    (e: unknown) => e instanceof CustomerAccountApiError && e.status === 429 && e.rejected,
+  );
+  assert.equal(writes, 1);
 });

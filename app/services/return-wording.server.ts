@@ -106,7 +106,7 @@ export function matchingItems<T extends { title: string }>(
   query: string,
   suggest = false,
 ): T[] {
-  const exact = items.filter((item) => plain(item.title) === plain(query));
+  const exact = items.filter((item) => plain(item.title) === plain(query) || plain(merchantLabel(item.title)) === plain(query));
   if (exact.length) return exact;
   const wanted = words(query);
   if (!wanted.length || wanted.every((w) => w.length < 2)) return [];
@@ -129,16 +129,17 @@ export function matchingItems<T extends { title: string }>(
     : found;
 }
 
-function candidates(orders: ReturnableOrder[], product: string): Candidate[] {
-  const all = orders.flatMap((order) =>
-    order.returnInformation.returnableLineItems.nodes.map((entry) => ({
-      orderId: order.id,
-      orderName: order.name,
-      lineItemId: entry.lineItem.id,
-      title: entry.lineItem.presentmentTitle,
-    })),
-  );
-  return matchingItems(all, product);
+export function purchasedItems(orders: ReturnableOrder[]) {
+  return orders.flatMap(order => {
+    const lines = order.returnInformation.returnableLineItems.nodes;
+    const titles = new Map((order.lineItems?.nodes??[]).map(line=>[line.id,line.presentmentTitle]));
+    for(const {lineItem} of lines) titles.set(lineItem.id,lineItem.presentmentTitle);
+    return [...titles].map(([id,title])=>({id,title,orderId:order.id,orderName:order.name,lineItemId:id}));
+  });
+}
+
+function candidates(orders: ReturnableOrder[], product:string): Candidate[] {
+  return matchingItems(purchasedItems(orders),product);
 }
 
 // Two line items can carry the same title on the same order, so say how many
@@ -199,6 +200,9 @@ export async function resolveStore(value: string) {
   const store = await resolveMerchant(named);
   if (store && exactConversationMerchant(named, store.name)) return store.shop;
   const candidates = await findStore(named, { recordFailure: false });
+  if (candidates.status==="matched" && candidates.merchants.length===1 &&
+    candidates.merchants[0].matchedBy==="name" &&
+    plain(candidates.merchants[0].name)===plain(named)) return candidates.merchants[0].shop;
   if (candidates.merchants.length) {
     const question =
       "question" in candidates
@@ -259,6 +263,8 @@ export function resolveReturning(
         `More than one returnable item matches "${merchantLabel(product)}": ${describe(matches)}. Ask the customer which one they mean; if their words can't tell the items apart, take the one they pick from find_returnable_items and pass it as orders with items.`,
       );
     const [match] = matches;
+    if(!searched.some(o=>o.id===match.orderId && o.returnInformation.returnableLineItems.nodes.some(n=>n.quantity>0 && n.lineItem.id===match.lineItemId)))
+      throw new Error("That item is not returnable. Check return status or ask the store. Never substitute another product.");
     const items = chosen.get(match.orderId) ?? new Map<string, number>();
     if (items.has(match.lineItemId))
       throw new Error(
@@ -296,9 +302,7 @@ export function purchaseFollowUp(
   const exact =
     Boolean(normalized) &&
     items.length === 1 &&
-    (plain(items[0].title) === plain(normalized) ||
-      (words(normalized).length >= 2 &&
-        matchingItems(items, normalized).length === 1));
+    plain(items[0].title) === plain(query ?? "");
   if (!items.length)
     return {
       selectionRequired: false,

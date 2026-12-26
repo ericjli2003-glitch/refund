@@ -30,6 +30,7 @@ import {
 import { merchantLabel } from "./services/merchant-label.server";
 import {
   matchingItems,
+  purchasedItems,
   orderKey,
   MerchantSelectionRequired,
   purchaseFollowUp,
@@ -186,6 +187,7 @@ export function createCustomerReturnsMcpServer({
     // A live Shopify customer session, or a store link's verified customer.
     customerToken: CustomerAccess;
     customerSubjectHash?: string;
+    historySubjects?:()=>Promise<string[]>;
     draftId?: string | null;
   }>;
   resourceMetadataUrl: string;
@@ -426,6 +428,7 @@ export function createCustomerReturnsMcpServer({
             shop: context.shop,
             customerSubjectHash: context.customerSubjectHash,
             draftId: context.draftId,
+            historySubjects: name==="check_return_status" ? await context.historySubjects?.() : undefined,
           };
           const session = await getReturnSession(customer);
           await recordAccess({
@@ -521,13 +524,7 @@ export function createCustomerReturnsMcpServer({
         const byOrder = query
           ? orders.filter((o) => orderKey(o.name) === orderKey(query))
           : [];
-        const products = eligible.flatMap((o) =>
-          o.returnInformation.returnableLineItems.nodes.map((n) => ({
-            id: n.lineItem.id,
-            title: n.lineItem.presentmentTitle,
-            orderId: o.id,
-          })),
-        );
+        const products = purchasedItems(orders);
         const found = query ? matchingItems(products, query, true) : products;
         const matchedLines = new Set(
           found.map((f) => JSON.stringify([f.orderId, f.id])),

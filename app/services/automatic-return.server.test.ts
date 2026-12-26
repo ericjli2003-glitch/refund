@@ -329,7 +329,7 @@ test("a retry stops on a closed return or a later refund made outside the return
       /shows this return as closed/,
     ],
     [
-      { OrderRefundsForReturn: () => ({ order: { refunds: [refund(null)] } }) },
+      { RefundItemsForReceipt:()=>({node:null}),OrderRefundsForReturn: () => ({ order: { refunds: [refund(null)] } }) },
       /refunded in Shopify after the customer's request/,
     ],
   ] as const) {
@@ -887,10 +887,11 @@ test("an archived return is not offered for archiving again", () => {
 test("retry refuses a later refund on a different return, including the same second", async (t) => {
   mockRecords(t);
   const shopify = fakeShopify({
+    RefundItemsForReceipt:()=>({node:{refundLineItems:{nodes:[{lineItem:{id:LINE_ITEM}}],pageInfo:{hasNextPage:false}}}}),
     OrderRefundsForReturn: () => ({ order: { refunds: [refund("gid://shopify/Return/999")] } }),
   });
   await assert.rejects(retryApprovedReturn(SHOP, "agent-return-1", shopify.admin), /refunded in Shopify/);
-  assert.deepEqual(shopify.names(), ["OrderRefundsForReturn"]);
+  assert.deepEqual(shopify.names(), ["OrderRefundsForReturn","RefundItemsForReceipt"]);
 });
 
 test("retry finds its own refund, and flags partial payment instead of claiming the full quote", async (t) => {
@@ -997,4 +998,23 @@ test("signed-in customers can return an order beyond the first page", async (t) 
   const result = await getReturnableOrders("pages.myshopify.com", "test-token");
   assert.deepEqual(cursors, [null, "cursor"]);
   assert.deepEqual(result.orders.map((order) => order.id), ["recent", ORDER]);
+});
+
+test("retry checks allocations by line", async t=>{
+  mockRecords(t,{refundTiming:"ON_RECEIPT"});
+  const api=fakeShopify({
+    OrderRefundsForReturn:()=>({order:{refunds:[refund(null)]}}),
+    RefundItemsForReceipt:()=>({node:{refundLineItems:{nodes:[{lineItem:{id:"another-line"}}],pageInfo:{hasNextPage:false}}}}),
+    ReturnStatusForRetry:status("OPEN")
+  });
+  assert.equal((await retryApprovedReturn(SHOP,"agent-return-1",api.admin)).status,"AWAITING_ITEM");
+});
+
+test("processing handles a busy response once", async t=>{
+  const writes=mockRecords(t);
+  const api=fakeShopify({ReturnDetailsForProcessing:details,SuggestedReturnOutcome:outcome("12.60"),
+    ProcessAutomaticReturn:()=>{throw new Error("Throttled");}});
+  await assert.rejects(approvedReturn(api.admin,false),/temporarily busy/);
+  assert.equal(api.names().filter(n=>n==="ProcessAutomaticReturn").length,1);
+  assert.equal(writes.at(-1)?.refundAttemptedAt,null);
 });

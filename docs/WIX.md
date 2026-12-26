@@ -58,7 +58,9 @@ A self-hosted page inside the Wix dashboard, `/wix/dashboard`
   refunds, refund timing, return window, maximum automatic refund, restocking
   fee, return shipping fee, final-sale collections (Catalog V1) or categories
   (Catalog V3), return instructions and policy page, assistant returns on or
-  off. Saving confirms the rules, exactly as on Shopify.
+  off. Saving changes only edited fields. Check the confirmation box and
+  save to confirm new or mismatched rules. **Turn refunds off** is separate
+  and never submits the policy form.
 - The store directory listing toggle.
 - Recent and archived returns with mark received (with or without restock),
   retry, archive and remove.
