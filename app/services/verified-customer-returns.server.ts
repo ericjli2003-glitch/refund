@@ -137,6 +137,7 @@ type FulfillmentLine = { id: string; quantity: number };
 async function returnableFulfillmentLines(
   admin: AdminGraphql,
   orderIds: string[],
+  incomplete?: Set<string>,
 ): Promise<Map<string, Map<string, FulfillmentLine[]>>> {
   const lines = new Map<string, Map<string, FulfillmentLine[]>>();
   if (!orderIds.length) return lines;
@@ -146,6 +147,7 @@ async function returnableFulfillmentLines(
       const batch = await returnableFulfillmentLines(
         admin,
         orderIds.slice(i, i + 5),
+        incomplete,
       );
       for (const [key, value] of batch) lines.set(key, value);
     }
@@ -202,10 +204,17 @@ async function returnableFulfillmentLines(
       page?.nodes.some(
         (node) => node.returnableFulfillmentLineItems.pageInfo?.hasNextPage,
       )
-    )
+    ) {
+      // Discovery can still show other orders. Allocation and submission must
+      // always have complete information about the selected shipment.
+      if (incomplete) {
+        incomplete.add(orderId);
+        return;
+      }
       throw new ShopperError(
         "This shipment is too large to verify in chat. Contact the store to review the complete return.",
       );
+    }
     const byLine = new Map<string, FulfillmentLine[]>();
     for (const fulfillment of data[`o${index}`]?.nodes ?? [])
       for (const entry of fulfillment.returnableFulfillmentLineItems.nodes) {
@@ -314,13 +323,7 @@ export async function verifiedCustomerOrders(
       },
       "Shopify could not list this customer's orders.",
     );
-    for (const order of orders.nodes.filter(owns)) {
-      if (order.lineItems.pageInfo?.hasNextPage)
-        throw new ShopperError(
-          "This order has too many items to verify in chat. Contact the store to review it.",
-        );
-      owned.push(order);
-    }
+    owned.push(...orders.nodes.filter(owns));
     if (!orders.pageInfo?.hasNextPage) break;
     after = orders.pageInfo.endCursor;
     if (!after || seen.has(after) || seen.size >= 49)
@@ -329,10 +332,12 @@ export async function verifiedCustomerOrders(
       );
     seen.add(after);
   } while (after);
+  const incomplete = new Set<string>();
   const [returnable, excluded] = await Promise.all([
     returnableFulfillmentLines(
       client,
       owned.map((order) => order.id),
+      incomplete,
     ),
     finalSaleProducts(
       client,
@@ -380,7 +385,13 @@ export async function verifiedCustomerOrders(
         id: order.id,
         name: order.name,
         processedAt: order.processedAt,
-        lineItems:{nodes:order.lineItems.nodes.map(line=>({id:line.id,presentmentTitle:title(line)}))},
+        lineItems: {
+          nodes: order.lineItems.nodes.map(line => ({
+            id: line.id, presentmentTitle: title(line),
+          })),
+          ...(order.lineItems.pageInfo?.hasNextPage || incomplete.has(order.id)
+            ? { pageInfo: { hasNextPage: true } } : {}),
+        },
         returnInformation: {
           nonReturnableSummary: finalSaleExcluded
             ? { nonReturnableReasons: ["FINAL_SALE"] }

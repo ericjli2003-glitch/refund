@@ -161,3 +161,24 @@ test("a shopper can correct only tracking recorded for this reverse delivery",as
   const other=fakeShopify({ReturnShipping:shipping({tracking:{number:"NEWLABEL"}})});
   await assert.rejects(addReturnTracking(CUSTOMER,TRACKING,other.admin),/already has tracking/);
 });
+
+test("tracking uses the verified address that owns the return", async (t) => {
+  const context = { ...CUSTOMER, historySubjects: ["customer-b"] };
+  const owner = { id: TRACKING.agentReturnId, customerSubjectHash: "customer-b",
+    returnId: RETURN, status: "REFUND_SUBMITTED", itemReceivedAt: null };
+  mockDelegate(t, prisma.agentReturn, "findFirst", async ({ where }: {where: unknown}) => {
+    assert.deepEqual(where, { shop: context.shop, id: owner.id,
+      customerSubjectHash: { in: ["customer-a", "customer-b"] } });
+    return owner;
+  });
+  mockDelegate(t, prisma.agentReturn, "updateMany", async ({where}: {where: {customerSubjectHash: string}}) => {
+    assert.equal(where.customerSubjectHash, owner.customerSubjectHash);
+    return {count: 0};
+  });
+  const api = fakeShopify({});
+  await assert.rejects(
+    addReturnTracking(context, TRACKING, api.admin),
+    /Tracking changed or is being updated/,
+  );
+  assert.equal(api.calls.length, 0);
+});

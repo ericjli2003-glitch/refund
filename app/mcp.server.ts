@@ -628,6 +628,9 @@ export function createCustomerReturnsMcpServer({
             };
           })
           .filter((order) => order.items.length > 0);
+        const partial = (byOrder.length ? byOrder : eligible).filter(
+          (order) => order.lineItems?.pageInfo?.hasNextPage,
+        );
         const result = {
           orders: matches,
           ...purchaseFollowUp(
@@ -652,11 +655,21 @@ export function createCustomerReturnsMcpServer({
                 automaticReturnWindowDays: days,
               }
             : {}),
-          ...(!matches.length && byOrder.length
+          ...(!matches.length && byOrder.length && !partial.length
             ? {
                 question: null,
                 nextStep:
                   "No eligible items remain on this order. Check return status before trying again. Never substitute another order.",
+              }
+            : {}),
+          ...(partial.length
+            ? {
+                incompleteOrders: partial.map(order => merchantLabel(order.name)),
+                selectionRequired: true,
+                question: matches.length
+                  ? "Some large orders are incomplete. Which listed order and item do you mean?"
+                  : "Some large orders are incomplete. Can you specify a different order or ask the store to check the full order?",
+                nextStep: "Wait for the shopper. Only quote a listed item they select using its exact order and line identifiers. Never substitute another purchase.",
               }
             : {}),
         };
