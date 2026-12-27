@@ -1,6 +1,7 @@
 import { refundLimits } from "../refund-limits";
 import { customerAccountGraphql, CustomerAccountApiError } from "./customer-account.server";
 import test from "node:test";
+import { returnsChatStyle } from "./chat-style.server";
 import assert from "node:assert/strict";
 import { adminData, ShopifyThrottleError } from "./shopify-admin.server";
 import { merchantLabel } from "./merchant-label.server";
@@ -136,4 +137,16 @@ test("refund settings use shop currency amounts",()=>{
   assert.equal(refundLimits("KRW").initial,"100000.00");
   assert.ok(refundLimits("KRW").maximum>100000);
   assert.equal(refundLimits("USD").initial,"100.00");
+  assert.equal(refundLimits("VND").initial, "2000000.00");
+  assert.equal(refundLimits("idr").initial, "1000000.00");
+  for (const code of ["VND", "IDR", "LAK", "UZS", "COP", "PYG"]) {
+    const { initial, maximum } = refundLimits(code);
+    assert.ok(Number(initial) >= 100000 && maximum > Number(initial));
+  }
+  assert.equal(refundLimits(null).initial, "100.00");
+});
+
+test("host instructions fit the client budget", () => {
+  assert.ok(returnsChatStyle.length <= 4096);
+  assert.match(returnsChatStyle.slice(0, 300), /Never ask for passwords/);
 });

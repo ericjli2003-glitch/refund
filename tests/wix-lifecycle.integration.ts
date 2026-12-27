@@ -1,3 +1,4 @@
+import { runWixDashboardAction } from "../app/services/wix/wix-dashboard.server";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import test from "node:test";
@@ -205,6 +206,34 @@ test("a Wix site installs, is found, links a customer, and is removed without to
       customerSubjectHash: "integration",
     },
   });
+  const issue = await prisma.agentReturn.create({
+    data: {
+      shop: wixShop,
+      orderId: "manual-" + instanceId,
+      status: "NEEDS_ATTENTION",
+      idempotencyKey: randomUUID(),
+      requestedLineItems: [],
+      customerSubjectHash: "integration",
+    },
+  });
+  const form = new FormData();
+  form.set("intent", "resolveReturn");
+  form.set("agentReturnId", issue.id);
+  const session = {
+    signedInstance: "test",
+    identity: { instanceId, shop: wixShop, permissions: "OWNER" },
+  };
+  await assert.rejects(
+    runWixDashboardAction(session, form),
+    (e: unknown) => e instanceof Response && e.status === 400,
+  );
+  form.set("verified", "yes");
+  assert.ok((await runWixDashboardAction(session, form)).ok);
+  const resolved = await prisma.agentReturn.findUniqueOrThrow({
+    where: { id: issue.id },
+  });
+  assert.equal(resolved.status, "RESOLVED");
+  assert.equal(resolved.refundId, null);
   const refundEvent = {
     id: `refund-event-${instanceId}`,
     entityId: agentReturn.orderId,

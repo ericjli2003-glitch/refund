@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import { Prisma } from "@prisma/client";
 import type { Money } from "./automatic-return.server";
 import { adminData, adminFor, type AdminGraphql } from "./shopify-admin.server";
@@ -46,7 +47,8 @@ export async function assertOriginalPayment(
     unavailable,
   );
   const payments = order?.transactions;
-  if (!payments?.length || payments.length >= 100) throw new Error(unavailable);
+  if (!payments?.length || payments.length >= 100)
+    throw new ShopperError(unavailable);
   let available = new Prisma.Decimal(0);
   for (const payment of payments) {
     const refund = payment.kind === "REFUND";
@@ -67,10 +69,10 @@ export async function assertOriginalPayment(
           !payment.gateway?.trim() ||
           payment.gateway.trim().toLowerCase() === "manual"))
     )
-      throw new Error(unavailable);
+      throw new ShopperError(unavailable);
     available = refund
       ? available.minus(money.amount)
       : available.plus(money.amount);
   }
-  if (available.lt(expectedRefund.amount)) throw new Error(unavailable);
+  if (available.lt(expectedRefund.amount)) throw new ShopperError(unavailable);
 }

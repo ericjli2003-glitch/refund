@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import { ShopperError } from "./shopper-error.server";
 import prisma from "../db.server";
 import { lockFunding } from "./funded-entitlements.server";
 
@@ -59,7 +60,7 @@ export async function assertNoUnresolvedReturn(
       )
     )
       continue;
-    throw new Error(
+    throw new ShopperError(
       settled
         ? "Another return for this item changed since the quote. Check its status before requesting a new quote."
         : "A return for this item is already in progress or needs review. Check its status or contact the store before starting another return.",

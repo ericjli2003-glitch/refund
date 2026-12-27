@@ -344,6 +344,19 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     await assert.rejects(exportFor(id), (e: unknown) => e instanceof Response && e.status === 404);
   });
   await t.test("report order selection",async()=>{
+    const emptyId = randomUUID();
+    await deliver(a, "customers/data_request", emptyId, undefined, {
+      orders: [],
+    });
+    const empty = await prisma.privacyRequest.findUniqueOrThrow({
+      where: { id: emptyId },
+    });
+    assert.deepEqual((empty.reportData as { returns: unknown[] }).returns, []);
+    await prisma.privacyRequest.delete({ where: { id: emptyId } });
+    await deliver(a, "customers/redact", randomUUID(), undefined, {
+      orders: [Number.MAX_SAFE_INTEGER + 1],
+      status: 400,
+    });
     const reportId=randomUUID();
     const hash=randomUUID();
     await prisma.agentReturn.createMany({data:[1011,1012].map(id=>({shop:a,customerSubjectHash:hash,orderId:"gid://shopify/Order/"+id,idempotencyKey:randomUUID(),requestedLineItems:[]}))});

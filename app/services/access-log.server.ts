@@ -1,4 +1,5 @@
 import prisma from "../db.server";
+import { errorForLog } from "./shopper-error.server";
 import { customerIdentityHash } from "./customer-security.server";
 
 // A log of who reached a customer's personal data, kept so an incident can be
@@ -75,10 +76,7 @@ export async function recordAccess(record: AccessRecord) {
       },
     });
   } catch (error) {
-    console.error(
-      "Personal data access was not logged:",
-      error instanceof Error ? error.message : "unknown error",
-    );
+    console.error("Personal data access was not logged:", errorForLog(error));
   }
 }
 

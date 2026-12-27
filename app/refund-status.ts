@@ -33,7 +33,7 @@ export function describeRefundProgress(record: {
   if (record.status === "NOT_SUBMITTED") {
     return {
       title: "Not submitted",
-      message: `${platform} didn't accept this return request, so nothing was submitted and no refund was issued. It's safe to try again, or contact the store.`,
+      message: `${platform} didn't accept this return request, so nothing was submitted and no refund was issued. Get a fresh quote and confirm it before trying again, or contact the store.`,
     };
   }
   if (record.status === "NEEDS_ATTENTION" || record.refundStatus === "FAILED") {

@@ -197,6 +197,12 @@ export async function removeWixSite(shop: string) {
     prisma.agentStoreLinkRequest.deleteMany({ where: { shop } }),
     prisma.connectionEmail.updateMany({where:{sourceShop:shop,storeLinks:{some:{shop:{not:shop}}}},data:{sourceShop:null}}),
     prisma.connectionEmail.deleteMany({ where: { sourceShop: shop } }),
+    prisma.connectionEmail.deleteMany({
+      where: { source: "CHAT", sourceShop: null, AND: [
+        { storeLinks: { some: { shop } } },
+        { storeLinks: { none: { shop: { not: shop } } } },
+      ] },
+    }),
     prisma.agentStoreLink.deleteMany({ where: { shop } }),
     prisma.emailStoreExclusion.deleteMany({where:{shop}}),
     prisma.emailVerification.deleteMany({ where: { shop } }),

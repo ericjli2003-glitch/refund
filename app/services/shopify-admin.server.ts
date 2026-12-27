@@ -1,3 +1,5 @@
+import { ShopperError } from "./shopper-error.server";
+
 export type AdminGraphql = {
   graphql: (
     query: string,
@@ -5,7 +7,7 @@ export type AdminGraphql = {
   ) => Promise<Response>;
 };
 
-export class ShopifyThrottleError extends Error {
+export class ShopifyThrottleError extends ShopperError {
   constructor() {
     super(
       "Shopify is temporarily busy. Check the return status before retrying in a minute.",
@@ -67,6 +69,8 @@ export async function adminData<T>(
         );
       return result.data;
     }
+    // Data beside a throttle means the operation ran (as customer-account does).
+    if (!read && result.data) throw new Error(failure);
     const cost = result.extensions?.cost;
     const bucket = cost?.throttleStatus;
     const delay = Math.max(

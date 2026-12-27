@@ -1,3 +1,4 @@
+import { errorForLog } from "./shopper-error.server";
 import prisma from "../db.server";
 import { type AdminGraphql, adminData } from "./shopify-admin.server";
 import { orderRefunds, recordRefund } from "./shopify-refund-recovery.server";
@@ -8,18 +9,30 @@ export async function returnPage(shop: string, archived: boolean, url: URL) {
     1000000,
     Math.max(1, Math.floor(Number(url.searchParams.get("page")) || 1)),
   );
-  const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
-  const ids = await prisma.$queryRaw<{ id: string }[]>`
-    SELECT id FROM "AgentReturn" WHERE shop=${shop} AND ("archivedAt" IS NOT NULL)=${archived}
-      AND strpos(lower(concat_ws(' ', "orderName","orderId","returnId","refundId",status)),lower(${q}))>0
-    ORDER BY CASE
+  const q = (url.searchParams.get("q") || "")
+    .replace(/\0/g, "")
+    .trim()
+    .slice(0, 100);
+  // Next continues after the last row shown, so rows that finish meanwhile skip nothing.
+  const [, rank = "", ms = "0", last = ""] =
+    /^([0-3])_(\d{1,13})_([\w-]+)$/.exec(url.searchParams.get("after") || "") ??
+    [];
+  const ids = await prisma.$queryRaw<
+    { id: string; rank: number; createdAt: Date }[]
+  >`
+    SELECT id, rank, "createdAt" FROM (SELECT id, "createdAt", CASE
       WHEN status='RESOLVED' THEN 3
       WHEN status IN ('NEEDS_ATTENTION','NOT_SUBMITTED') THEN 0
       WHEN status='AWAITING_ITEM' OR "refundStatus"='PENDING'
         OR (status IN ('REFUND_SUBMITTED','REFUND_RECORDED') AND "itemReceivedAt" IS NULL AND "refundTiming"='IMMEDIATE')
         OR (status IN ('IN_PROGRESS','RETURN_OPEN','RETURN_REQUESTED','RECEIVING','RETRYING') AND "updatedAt" < NOW()-interval '5 minutes') THEN 1
-      ELSE 2 END, "createdAt" DESC,id DESC
-    LIMIT ${pageSize + 1} OFFSET ${(page - 1) * pageSize}`;
+      ELSE 2 END AS rank FROM "AgentReturn" WHERE shop=${shop} AND ("archivedAt" IS NOT NULL)=${archived}
+      AND strpos(lower(concat_ws(' ', "orderName","orderId","returnId","refundId",status)),lower(${q}))>0) listed
+    WHERE ${rank}='' OR rank::text > ${rank}
+      OR (rank::text = ${rank} AND ("createdAt",id) < (${new Date(+ms).toISOString()}::timestamp,${last}))
+    ORDER BY rank, "createdAt" DESC,id DESC
+    LIMIT ${pageSize + 1} OFFSET ${rank ? 0 : (page - 1) * pageSize}`;
+  const end = ids.slice(0, pageSize).at(-1);
   const pageIds = ids.slice(0, pageSize).map((row) => row.id);
   const rows = await prisma.agentReturn.findMany({
     where: {
@@ -49,16 +62,24 @@ export async function returnPage(shop: string, archived: boolean, url: URL) {
     },
   });
   rows.sort((a, b) => pageIds.indexOf(a.id) - pageIds.indexOf(b.id));
-  const link = (n: number) =>
+  const link = (n: number, after = "") =>
     "/app?" +
-    new URLSearchParams({ page: String(n), q, archived: archived ? "1" : "0" });
+    new URLSearchParams({
+      page: String(n),
+      q,
+      archived: archived ? "1" : "0",
+      ...(after && { after }),
+    });
   return {
     rows,
     paging: {
       q,
       page,
       previous: page > 1 ? link(page - 1) : null,
-      next: ids.length > pageSize ? link(page + 1) : null,
+      next:
+        ids.length > pageSize && end
+          ? link(page + 1, `${end.rank}_${end.createdAt.getTime()}_${end.id}`)
+          : null,
     },
   };
 }
@@ -66,7 +87,7 @@ export async function returnPage(shop: string, archived: boolean, url: URL) {
 type Row = Awaited<ReturnType<typeof returnPage>>["rows"][number];
 type Order = {
   id: string;
-  customer: { displayName: string } | null;
+  createdAt?: string;
   lineItems: { nodes: { id: string; name: string }[] };
 };
 export async function describeRows(admin: AdminGraphql, rows: Row[]) {
@@ -76,13 +97,16 @@ export async function describeRows(admin: AdminGraphql, rows: Row[]) {
         admin,
         `#graphql
     query DashboardOrders($ids:[ID!]!) {
-      nodes(ids:$ids) { ... on Order { id customer { displayName } lineItems(first:50) { nodes { id name } } } }
+      nodes(ids:$ids) { ... on Order { id createdAt lineItems(first:50) { nodes { id name } } } }
     }`,
         { ids },
         "Order details unavailable",
       )
         .then((d) => d.nodes ?? [])
-        .catch(() => [])
+        .catch((error) => {
+          console.warn("dashboard_items_unavailable", errorForLog(error));
+          return [];
+        })
     : [];
   return Promise.all(
     rows.map(async (row) => {
@@ -107,7 +131,7 @@ export async function describeRows(admin: AdminGraphql, rows: Row[]) {
         : [];
       if (
         row.refundId &&
-        row.refundStatus === "PENDING" &&
+        ["PENDING", "UNKNOWN"].includes(row.refundStatus ?? "") &&
         ["REFUND_SUBMITTED", "REFUND_RECORDED"].includes(row.status)
       ) {
         try {
@@ -131,8 +155,14 @@ export async function describeRows(admin: AdminGraphql, rows: Row[]) {
       }
       return {
         ...summary,
+        // Without read_all_orders Shopify hides the order 60 days after it was placed.
+        receiveBy:
+          row.status === "AWAITING_ITEM" && order?.createdAt
+            ? new Date(
+                Date.parse(order.createdAt) + 60 * 86_400_000,
+              ).toISOString()
+            : null,
         products,
-        customer: order?.customer?.displayName || "Customer unavailable",
       };
     }),
   );

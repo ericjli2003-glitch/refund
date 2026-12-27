@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import {historyOwner} from "./return-draft.server";
 import { carrierUrl } from "./carrier-url.server";
 import * as z from "zod/v4";
@@ -115,13 +116,15 @@ async function readShipping(admin: AdminGraphql, returnId: string) {
     { returnId },
     "Shopify could not read this return's shipping.",
   );
-  if (!found) throw new Error("Shopify could not find this return.");
+  if (!found) throw new ShopperError("Shopify could not find this return.");
   const orders = found.reverseFulfillmentOrders.nodes;
   if (
     orders.length > 1 ||
     orders.some((o) => o.reverseDeliveries.nodes.length > 1)
   )
-    throw new Error("Multiple shipments require the store to update tracking.");
+    throw new ShopperError(
+      "Multiple shipments require the store to update tracking.",
+    );
   return {
     reverseFulfillmentOrderId: orders[0]?.id ?? null,
     delivery:
@@ -265,27 +268,28 @@ export async function addReturnTracking(
   input: unknown,
   admin?: AdminGraphql,
 ) {
-  const { agentReturnId, trackingNumber, trackingUrl } =
-    trackingInputSchema.parse(input);
+  const parsed = trackingInputSchema.safeParse(input);
+  if (!parsed.success)
+    throw new ShopperError(
+      "Check the tracking number. For the link, use the carrier's official HTTPS tracking page or leave it out.",
+    );
+  const { agentReturnId, trackingNumber, trackingUrl } = parsed.data;
   const record = await prisma.agentReturn.findFirst({
-    where: {
-      id: agentReturnId,
-      shop: context.shop,
-      customerSubjectHash: context.customerSubjectHash,
-    },
+    // The same returns check_return_status shows for this connection.
+    where: { ...historyOwner(context), id: agentReturnId },
   });
   if (
     !record?.returnId ||
     record.itemReceivedAt ||
     !SHIPPABLE.includes(record.status)
   )
-    throw new Error(
+    throw new ShopperError(
       "Tracking can only be added to your own approved return before the store receives it.",
     );
   const scope = {
     id: record.id,
     shop: context.shop,
-    customerSubjectHash: context.customerSubjectHash,
+    customerSubjectHash: record.customerSubjectHash,
     itemReceivedAt: null,
     status: { in: SHIPPABLE },
     returnId: record.returnId,
@@ -318,14 +322,14 @@ export async function addReturnTracking(
     data: { trackingPendingAt: pendingAt },
   });
   if (!claimed.count)
-    throw new Error(
+    throw new ShopperError(
       "Tracking changed or is being updated. Check the return status before retrying.",
     );
   try {
     const shipping = await readShipping(client, record.returnId);
     const current = describeShipping(record.id, shipping, record);
     if (!current.canAddTracking)
-      throw new Error(
+      throw new ShopperError(
         "This return already has tracking or a label from the store, or is not ready for shipping.",
       );
     if (
@@ -377,16 +381,16 @@ export async function addReturnTracking(
         "Shopify could not save the tracking number.",
       ));
     } else {
-      throw new Error(
+      throw new ShopperError(
         "The store hasn't prepared this return for shipping yet. Try again later or contact the store.",
       );
     }
     if (errors.length)
-      throw new Error(
-        `Shopify could not save the tracking number: ${errors.map((error) => error.message).join("; ")}`,
+      throw new ShopperError(
+        "The store's system didn't accept that tracking number. Check it with the shopper, or suggest contacting the store.",
       );
     if (!delivery?.id)
-      throw new Error(
+      throw new ShopperError(
         "Tracking status is uncertain. Check return status before retrying.",
       );
     const saved = await prisma.agentReturn.updateMany({
@@ -398,7 +402,7 @@ export async function addReturnTracking(
       },
     });
     if (!saved.count)
-      throw new Error(
+      throw new ShopperError(
         "Tracking changed. Check with the store before retrying.",
       );
     return describeShipping(
@@ -411,7 +415,7 @@ export async function addReturnTracking(
       where: {
         id: record.id,
         shop: context.shop,
-        customerSubjectHash: context.customerSubjectHash,
+        customerSubjectHash: record.customerSubjectHash,
         trackingPendingAt: pendingAt,
       },
       data: { trackingPendingAt: null },

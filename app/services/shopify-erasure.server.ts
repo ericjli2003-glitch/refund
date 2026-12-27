@@ -42,12 +42,22 @@ export async function eraseShop(shop: string, triggeredAt?: string) {
     await db.merchantOpportunity.deleteMany({ where: { knownShop: shop } });
     await db.merchantDirectory.deleteMany({ where: { shop } });
     await db.agentStoreLinkRequest.deleteMany({ where: { shop } });
-    await db.$queryRaw`SELECT "id" FROM "ConnectionEmail" WHERE "sourceShop" = ${shop} ORDER BY "id" FOR UPDATE`;
+    await db.$queryRaw`SELECT "id" FROM "ConnectionEmail" WHERE "sourceShop" = ${shop} OR "id" IN (SELECT "connectionEmailId" FROM "AgentStoreLink" WHERE "shop" = ${shop}) ORDER BY "id" FOR UPDATE`;
     await db.connectionEmail.updateMany({
       where: { sourceShop:shop, storeLinks:{some:{shop:{not:shop}}} },
       data: { sourceShop:null },
     });
     await db.connectionEmail.deleteMany({where:{sourceShop:shop}});
+    await db.connectionEmail.deleteMany({
+      where: {
+        source: "CHAT",
+        sourceShop: null,
+        AND: [
+          { storeLinks: { some: { shop } } },
+          { storeLinks: { none: { shop: { not: shop } } } },
+        ],
+      },
+    });
     await db.agentStoreLink.deleteMany({ where: { shop } });
     await db.emailStoreExclusion.deleteMany({ where: { shop } });
     await db.emailVerification.deleteMany({ where: { shop } });

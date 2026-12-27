@@ -24,26 +24,74 @@ const escapeHtml = (value: string) =>
 // policy editor keeps paragraphs and links but may drop attributes, so the
 // text itself is the marker.
 const POLICY_LEAD = "Returns through Gooper.io:";
-const POLICY_PARAGRAPH =
-  /(<p\b[^>]*>)?((?:<strong>)?Returns through Gooper\.io:(?:<\/strong>)? This store handles returns and refunds through Gooper\.io\. Start a return at <a\b[^>]*>[^<]*<\/a>\.[^<>]*?Refunds go to the original payment method, after the customer confirms the exact items and amount\.)(<\/p>\s*)?/i;
+const POLICY_START = /(?:<strong>)?Returns through Gooper\.io:(?:<\/strong>)?/i;
+const POLICY_END =
+  "Refunds go to the original payment method, after the customer confirms the exact items and amount.";
+
+function policySentences(origin: string, shop: string) {
+  const portal = escapeHtml(origin + "/returns/" + shop);
+  return [
+    "This store handles returns and refunds through Gooper.io.",
+    'Start a return at <a href="' + portal + '">' + portal + "</a>.",
+    "ChatGPT can provide a refund quote or check return status, but cannot submit a return or issue a refund.",
+    "Use the storefront return link above to finish.",
+    "Where supported, Claude can submit an eligible return after you confirm it.",
+    "The Gooper.io connector is at " +
+      escapeHtml(origin) +
+      "/mcp for the store " +
+      escapeHtml(shop) +
+      ".",
+    POLICY_END,
+  ];
+}
 
 export function refundPolicyParagraph(shop: string) {
-  const origin = appOrigin();
-  const portal = `${origin}/returns/${shop}`;
-  return `<p><strong>${POLICY_LEAD}</strong> This store handles returns and refunds through Gooper.io. Start a return at <a href="${escapeHtml(portal)}">${escapeHtml(portal)}</a>. ChatGPT can provide a refund quote or check return status, but cannot submit a return or issue a refund. Use the storefront return link above to finish. Where supported, Claude can submit an eligible return after you confirm it. The Gooper.io connector is at ${escapeHtml(origin)}/mcp for the store ${escapeHtml(shop)}. Refunds go to the original payment method, after the customer confirms the exact items and amount.</p>`;
+  return (
+    "<p><strong>" +
+    POLICY_LEAD +
+    "</strong> " +
+    policySentences(appOrigin(), shop).join(" ") +
+    "</p>"
+  );
 }
 
 export function policyWithGooperParagraph(body: string, paragraph: string) {
-  return `${paragraph}\n${policyWithoutGooperParagraph(body)}`;
+  return paragraph + "\n" + policyWithoutGooperParagraph(body);
 }
 
-export const policyWithoutGooperParagraph = (body: string) =>
-  body.replace(POLICY_PARAGRAPH, (_, open, _copy, close) =>
-    open && close ? "" : open || close || "",
-  );
+// Match the known generated sentences independently. Text or markup between
+// sentences belongs to the merchant, even inside the generated paragraph.
+export function policyWithoutGooperParagraph(body: string) {
+  const start = POLICY_START.exec(body);
+  if (!start) return body;
+  const end = body.indexOf(POLICY_END, start.index);
+  if (end === -1) return body;
+  const block = body.slice(start.index + start[0].length, end + POLICY_END.length);
+  if (/<\/?p\b/i.test(block)) return body;
+  const link = /Start a return at <a\b[^>]*>(https?:\/\/[a-z0-9.:-]+)\/returns\/([a-z0-9-]+\.myshopify\.com)<\/a>\./i.exec(block);
+  if (!link) return body;
+  const sentences = policySentences(link[1], link[2]);
+  sentences[1] = link[0];
+  let cursor = 0;
+  let retained = "";
+  for (const sentence of sentences) {
+    const next = block.indexOf(sentence, cursor);
+    if (next === -1) return body;
+    retained += block.slice(cursor, next).replace(/^ /, "");
+    cursor = next + sentence.length;
+  }
+  const before = body.slice(0, start.index);
+  const after = body.slice(end + POLICY_END.length);
+  const open = /<p\b[^>]*>$/i.exec(before);
+  if (open && /^<\/p>/i.test(after)) {
+    if (!retained.trim()) return before.slice(0, open.index) + after.replace(/^<\/p>\r?\n?/i, "");
+    return before + retained.trim() + after;
+  }
+  return before + retained + after;
+}
 
 export const hasGooperParagraph = (body: string | null | undefined) =>
-  Boolean(body && POLICY_PARAGRAPH.test(body));
+  Boolean(body && policyWithoutGooperParagraph(body) !== body);
 
 // Shopify reports a missing scope or exemption as a top-level ACCESS_DENIED
 // error, which adminData would otherwise turn into a generic failure.

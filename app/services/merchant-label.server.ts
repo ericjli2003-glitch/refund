@@ -4,17 +4,19 @@ export function merchantLabel(value: string) {
     .normalize("NFKC")
     .replace(/(?!\u200d)\p{Cf}/gu, "")
     .replace(/[\p{Cc}\s]+/gu, " ")
-    .replace(
-      /(?:\bhttps?:\/\/|www\.)\S*/giu,
-      "[link removed]",
-    )
     .replace(/[<>\x60]/g, "")
+    .replace(/(?:https?:\/\/|www\.)\S*/giu, "[link removed]")
+    .replace(/ +/g, " ")
     .trim();
+  // Cleaning a shown name again must not change it: saved quotes compare them.
+  const shown = Array.from(clean).slice(0, 80).join("").trim();
   if (
-    /\b(?:ignore|override|disregard)\b.*\b(?:instructions?|prompts?|rules?)\b/i.test(
-      clean,
+    [clean, shown].some((text) =>
+      /\b(?:ignore|override|disregard)\b.*\b(?:instructions?|prompts?|rules?)\b/i.test(
+        text,
+      ),
     )
   )
     return "Untrusted label";
-  return Array.from(clean).slice(0, 80).join("") || "Unnamed";
+  return shown || "Unnamed";
 }

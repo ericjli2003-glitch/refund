@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { displayPolicy } from "../app/refund-limits";
+import { policyEdits } from "../app/policy-edits";
+import { savePolicyEdits } from "../app/services/policy-edits.server";
 import { checkRefundControls } from "./refund-controls";
 import prisma from "../app/db.server";
 import { searchPublishedMerchants } from "../app/services/merchant-lookup.server";
@@ -50,7 +53,15 @@ try {
   const host=prefix+".example.com";
   await provisionMerchant(shops[0],admin(shops[0],host));
   const moved=await provisionMerchant(shops[1],admin(shops[1],host));
-  assert.equal(moved.primaryDomain,shops[1]);
+  assert.equal(moved.primaryDomain, host);
+  assert.equal(
+    (
+      await prisma.merchantDirectory.findUniqueOrThrow({
+        where: { shop: shops[0] },
+      })
+    ).primaryDomain,
+    shops[0],
+  );
   await provisionMerchant(shops[0],admin(shops[0]));
   const policy = await prisma.storePolicy.findUniqueOrThrow({
     where: { shop: shops[0] },
@@ -73,6 +84,53 @@ try {
   assert.equal(repeated.maxAutoRefundAmount, "17.00");
   assert.equal(repeated.automaticRefundsEnabled, true);
   await checkRefundControls(shops[0], shops[1]);
+  const shop = shops[1];
+  const getPolicy = () =>
+    prisma.storePolicy.findUniqueOrThrow({ where: { shop } });
+  const previous = await getPolicy();
+  const reviewed = displayPolicy(previous, "VND");
+  const form = new FormData();
+  form.set("maxAutoRefundAmount", reviewed.maxAutoRefundAmount);
+  form.set("returnShippingFee", reviewed.returnShippingFee);
+  const submitted = policyEdits(reviewed, form);
+  const checks = {
+    currency: async () => "VND",
+    hosts: async () => [shop],
+    collections: async () => {},
+  };
+  await assert.rejects(
+    savePolicyEdits(shop, submitted, {
+      ...checks,
+      currency: async () => "USD",
+    }),
+    /currency changed/,
+  );
+  await savePolicyEdits(shop, submitted, checks);
+  const updated = await getPolicy();
+  assert.equal(updated.currencyCode, "VND");
+  assert.equal(updated.maxAutoRefundAmount, "2000000.00");
+  const stale = policyEdits(updated, new FormData(), ["one"]);
+  await prisma.storePolicy.update({
+    where: { shop },
+    data: {
+      finalSaleCollectionIds: ["two"],
+      updatedAt: new Date(updated.updatedAt.getTime() + 10),
+    },
+  });
+  await assert.rejects(
+    savePolicyEdits(shop, stale, checks),
+    /Settings have changed/,
+  );
+  assert.deepEqual((await getPolicy()).finalSaleCollectionIds, ["two"]);
+  const enable = new FormData();
+  enable.set("automaticRefundsEnabled", "true");
+  await savePolicyEdits(shop, policyEdits(await getPolicy(), enable), {
+    ...checks,
+    collections: async () => {
+      throw new Error("collection no longer exists");
+    },
+  });
+  assert.equal((await getPolicy()).automaticRefundsEnabled, true);
   assert.deepEqual(
     (await findPublishedMerchants(name)).map((profile) => profile.shop).sort(),
     [...shops].sort(),

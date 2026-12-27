@@ -244,6 +244,13 @@ function ReturnActions({
           "Retry refund",
           "Retrying checks Wix first. It refunds the amount the customer confirmed only if no refund exists for it yet. A return set to refund on receipt goes back to waiting for its item.",
         )}
+      {row.resolvable &&
+        action(
+          "resolveReturn",
+          "Resolved in Wix",
+          "Use only after checking the order's refunds in Wix. Gooper.io will not send a refund for this return, and the customer can return remaining units.",
+          { verified: "yes" },
+        )}
       {row.removable &&
         action(
           "removeReturn",
@@ -415,6 +422,12 @@ function PolicyForm({ data, busy }: { data: ReadyData; busy: boolean }) {
             submit(changes, { method: "post" });
           }}
         >
+          {policy.currencyChanged && (
+            <p role="alert">
+              Your currency changed to {policy.currencyCode}. Review the
+              suggested refund limit and reset shipping fee before saving.
+            </p>
+          )}
           <label className={styles.check}>
             <input
               type="checkbox"

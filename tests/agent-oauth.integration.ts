@@ -1,3 +1,5 @@
+import { addConnectionEmail } from "../app/services/connection-email.server";
+import { reserveEmail } from "../app/services/email-send-window.server";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
@@ -797,6 +799,29 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         await consent(other, "deny", { noCustomer: true });
       });
 
+      await ctx.test(
+        "definite refusals release the address and retain the connection budget",
+        async () => {
+          const source = { connectionId: randomUUID(), shop };
+          const now = Date.now();
+          const address = randomUUID() + "@example.test";
+          for (let i = 0; i < 10; i++) {
+            const release = await reserveEmail(address, source, now + i);
+            assert.ok(typeof release === "function");
+            await release();
+          }
+          assert.equal(await reserveEmail(address, source, now + 10), "limit");
+          assert.equal(
+            typeof (await reserveEmail(
+              address,
+              { shop, connectionId: randomUUID() },
+              now + 11,
+            )),
+            "function",
+          );
+        },
+      );
+
       await ctx.test("parallel sends share a mailbox budget and only five guesses reach comparison",async()=>{
         const parallel=await start("returns:read",{resource:allStores});
         const inbox=`race-${randomUUID()}`;
@@ -1027,6 +1052,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
 
         // No live upstream. Permit only the four read-only Shopify operations
         // needed for ownership, item availability and the estimate.
+        const second = "second-" + email;
         const product = "QA Return Test Item";
         const order = { id: "gid://shopify/Order/1", name: "#1001", email };
         const line = { id: "gid://shopify/LineItem/1" };
@@ -1042,6 +1068,8 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           assert.doesNotMatch(query, /\bmutation\b/);
           const data = (payload: unknown) => Response.json({ data: payload });
           if (operation === "OrdersForEmailCheck" || operation === "VerifiedCustomerOrders") {
+            if (variables.query === 'email:"' + second + '"')
+              return data({ orders: { nodes: [] } });
             assert.equal(variables.query, `email:"${email}"`);
             return data({ orders: { nodes: [
               { ...order, processedAt: new Date().toISOString(), customer: null,
@@ -1089,6 +1117,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         assert.equal(await prisma.returnDraft.count({ where: { shop } }), 0);
 
         // A separate affirmative automated request selects the exact store.
+        await addConnectionEmail(prisma, qaId, second, "CHAT", shop);
         const found = await body("find_returnable_items", { store: shop, query: product });
         assert.equal(found.selectionRequired, false);
         assert.deepEqual(found.orders.map((entry: { orderName: string }) => entry.orderName), [order.name]);
@@ -1186,7 +1215,12 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
       );
       assert.ok(listed);
       const emailCount=await prisma.connectionEmail.count({where:{connectionId}});
-      assert.equal((await revokeAgentGrant(listed.id, linkSessionId)).count, 1);
+      // A concurrent insert referencing the connection holds KEY SHARE until commit.
+      // Disconnect must still be able to serialize changes to its non-key fields.
+      await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SELECT "id" FROM "AgentConnection" WHERE "id"=${connectionId} FOR KEY SHARE`;
+        assert.equal((await revokeAgentGrant(listed.id, linkSessionId)).count, 1);
+      });
       assert.equal(await prisma.emailStoreExclusion.count({where:{shop,connectionEmail:{connectionId}}}),emailCount);
       await assert.rejects(
         connectionStore(connectionId, shop),

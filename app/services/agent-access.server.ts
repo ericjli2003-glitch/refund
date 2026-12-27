@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import * as z from "zod/v4";
 import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
@@ -53,7 +54,7 @@ export class AgentAccessError extends Error {
   }
 }
 
-export class AgentSubmitUnavailableError extends Error {
+export class AgentSubmitUnavailableError extends ShopperError {
   constructor() {
     super(
       "This connection can check return options but cannot submit a return. Use the store’s returns page or contact the store. Nothing was submitted.",
@@ -345,7 +346,8 @@ export async function connectionStore(
     storeInstallation(shop),
     prisma.storePolicy.findUnique({ where: { shop } }),
   ]);
-  if (!installed) throw new Error("This store is unavailable through Gooper.io.");
+  if (!installed)
+    throw new ShopperError("This store is unavailable through Gooper.io.");
   let link = existing;
   let access = link ? storeLinkAccess(link, policy, installed.scope, now) : null;
   if (!access) {
@@ -472,6 +474,12 @@ export function pruneUnusedClients(now = Date.now(), atCapacity=false) {
 // needed: ended connections (with their grants, store links and link
 // requests), store links unused for a year, and expired sign-ins, grants and
 // authorization requests. Runs with background maintenance.
+// Nothing left to pay, receive or decide.
+export const FINISHED_RETURN = { OR: [
+  { status: "NOT_SUBMITTED" }, { status: "RESOLVED" },
+  { refundStatus: "SUCCESS", itemReceivedAt: { not: null }, status: { in: ["REFUND_RECORDED", "REFUND_SUBMITTED"] } },
+] };
+
 export async function pruneExpiredCustomerAccess(now = Date.now()) {
   const current = new Date(now);
   await prisma.$transaction([
@@ -493,6 +501,8 @@ export async function pruneExpiredCustomerAccess(now = Date.now()) {
     prisma.emailVerification.deleteMany({ where: { expiresAt: { lt: current } } }),
     prisma.emailSendWindow.deleteMany({ where: { expiresAt: { lt: current } } }),
     prisma.returnDraft.deleteMany({ where: { expiresAt: { lt: current } } }),
+    // Kept through a redaction only until the money was settled.
+    prisma.agentReturn.deleteMany({ where: { customerSubjectHash: { startsWith: "redacted-" }, ...FINISHED_RETURN } }),
     prisma.agentAccessGrant.deleteMany({
       where: {
         expiresAt: { lt: current },
@@ -578,7 +588,7 @@ export async function revokeAgentGrant(publicId: string, sessionId: string) {
         const where={id:publicId,...owned};
         const link=await tx.agentStoreLink.findFirst({where});
         if(!link)return {count:0};
-        await tx.$executeRaw`SELECT "id" FROM "AgentConnection" WHERE "id"=${link.connectionId} FOR UPDATE`;
+        await tx.$executeRaw`SELECT "id" FROM "AgentConnection" WHERE "id"=${link.connectionId} FOR NO KEY UPDATE`;
         await tx.$executeRaw`INSERT INTO "EmailStoreExclusion" ("connectionEmailId", "shop")
           SELECT "id", ${owned.shop} FROM "ConnectionEmail"
           WHERE "connectionId" = ${link.connectionId} ORDER BY "id" FOR UPDATE

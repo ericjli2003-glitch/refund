@@ -152,7 +152,12 @@ export async function checkRefundControls(shop: string, other: string) {
       updatedAt: stopped.updatedAt,
     });
     await stop(page(off));
-    assert.deepEqual(await policy(), stopped);
+    const stoppedAgain = await policy();
+    assert.deepEqual(stoppedAgain, {
+      ...stopped,
+      updatedAt: stoppedAgain.updatedAt,
+    });
+    assert.ok(stoppedAgain.updatedAt > stopped.updatedAt);
     assert.equal((await status(page())).enabled, false);
     assert.equal(calls, priorCalls);
     assert.deepEqual(await otherPolicy(), untouched);
@@ -288,6 +293,19 @@ export async function checkRefundControls(shop: string, other: string) {
       ).rows.length,
       2,
     );
+    await prisma.agentReturn.update({
+      where: { id: recent.rows[0].id },
+      data: { archivedAt: new Date() },
+    });
+    const remaining = await returnPage(
+      shop,
+      false,
+      new URL(recent.paging.next!, "https://refund.test"),
+    );
+    assert.equal(remaining.rows.length, 2);
+    assert.ok(
+      remaining.rows.every((row) => !recent.rows.some((r) => r.id === row.id)),
+    );
     const query = await returnPage(
       shop,
       false,
@@ -304,7 +322,7 @@ export async function checkRefundControls(shop: string, other: string) {
                   nodes: [
                     {
                       id: testData[1].orderId,
-                      customer: { displayName: "Example" },
+                      createdAt: new Date().toISOString(),
                       lineItems: { nodes: [{ id: "l", name: "Shirt" }] },
                     },
                   ],
@@ -334,7 +352,26 @@ export async function checkRefundControls(shop: string, other: string) {
       query.rows,
     );
     assert.deepEqual(detail.products, ["2 × Shirt"]);
-    assert.equal(detail.customer, "Example");
+    const placed = new Date("2026-01-01T12:00:00Z");
+    const [waiting] = await describeRows(
+      {
+        graphql: async () =>
+          Response.json({
+            data: {
+              nodes: [
+                {
+                  id: query.rows[0].orderId,
+                  createdAt: placed.toISOString(),
+                  lineItems: { nodes: [] },
+                },
+              ],
+            },
+          }),
+      },
+      [{ ...query.rows[0], refundId: null, status: "AWAITING_ITEM" }],
+    );
+    assert.equal(waiting.receiveBy, "2026-03-02T12:00:00.000Z");
+    assert.equal("customer" in detail, false);
     assert.equal(detail.refundStatus, "SUCCESS");
     const subject = { shop, customerSubjectHash: "newer" };
     assert.equal((await getReturnSession(subject)).submissions.length, 11);

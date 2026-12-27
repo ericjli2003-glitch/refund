@@ -5,6 +5,7 @@ import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { customerIdentityHashes } from "../services/customer-security.server";
 import { normalizeEmail } from "../services/email-verification.server";
+import { FINISHED_RETURN } from "../services/agent-access.server";
 import { emailSubject } from "../services/verified-customer-returns.server";
 
 function customerIdFromPayload(payload: Record<string, unknown>) {
@@ -32,22 +33,24 @@ function orderIds(ids: unknown) {
     return id ? [`gid://shopify/Order/${id}`] : [];
   });
 }
-async function orderSubjects(shop:string,orders:string[]) {
+async function orderSubjects(shop: string, orders: string[]) {
   if (!orders.length) return [];
-  const rows = await prisma.$queryRaw<Array<{ hash: string }>>`
-    SELECT "customerSubjectHash" AS hash FROM "AgentReturn"
-      WHERE "shop" = ${shop} AND "orderId" = ANY(${orders}::text[])
-    UNION
-    SELECT "customerSubjectHash" AS hash FROM "ReturnDraft"
-      WHERE "shop" = ${shop} AND "customerSubjectHash" IS NOT NULL AND (
-        "orderId" = ANY(${orders}::text[]) OR EXISTS (
+  // "shared": the address was also seen on an order the request doesn't list.
+  return prisma.$queryRaw<Array<{ hash: string; shared: boolean }>>`
+    SELECT hash, bool_or(NOT listed) AS shared FROM (
+      SELECT "customerSubjectHash" AS hash, "orderId" = ANY(${orders}::text[]) AS listed
+        FROM "AgentReturn" WHERE "shop" = ${shop}
+      UNION ALL
+      SELECT "customerSubjectHash", "orderId" = ANY(${orders}::text[]) OR EXISTS (
           SELECT 1 FROM jsonb_array_elements(
             CASE WHEN jsonb_typeof("quoteSnapshot"->'orders') = 'array'
               THEN "quoteSnapshot"->'orders' ELSE '[]'::jsonb END
-          ) item WHERE item->>'orderId' = ANY(${orders}::text[])
-        )
-      )`;
-  return rows.map((row) => row.hash);
+          ) item WHERE item->>'orderId' = ANY(${orders}::text[]))
+        FROM "ReturnDraft" WHERE "shop" = ${shop}
+      UNION ALL
+      SELECT "customerSubjectHash", "resource" = ANY(${orders}::text[])
+        FROM "PersonalDataAccess" WHERE "shop" = ${shop} AND "resource" LIKE 'gid://shopify/Order/%'
+    ) seen WHERE hash IS NOT NULL GROUP BY hash HAVING bool_or(listed)`;
 }
 
 export const action = async ({ request }: ActionFunctionArgs) => {
@@ -87,7 +90,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
   const orders = topic === "CUSTOMERS_REDACT" ? payload.orders_to_redact : payload.orders_requested;
   const requestedIds = orderIds(orders);
-  const checkoutHashes = topic==="CUSTOMERS_REDACT" ? await orderSubjects(shop, requestedIds) : [];
+  if (
+    orders !== undefined &&
+    (!Array.isArray(orders) || requestedIds.length !== orders.length)
+  )
+    return new Response(null, { status: 400 });
+  const checkout =
+    topic === "CUSTOMERS_REDACT" ? await orderSubjects(shop, requestedIds) : [];
+  const ownHashes = [...customerIdHashes, ...emailHashes];
+  const checkoutHashes = checkout
+    .filter((row) => !row.shared)
+    .map((row) => row.hash);
+  const sharedHashes = checkout
+    .filter((row) => row.shared && !ownHashes.includes(row.hash))
+    .map((row) => row.hash);
   const limited = Array.isArray(orders);
   const inScope = limited ? {orderId:{in:requestedIds}} : {};
   const subjectHashes = [...new Set([...customerIdHashes, ...emailHashes, ...checkoutHashes])];
@@ -99,6 +115,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         "Customer redaction payload is missing a usable identity.",
       );
     }
+    // Someone else also uses these addresses: erase only what names a listed order.
+    const sharedDrafts = sharedHashes.length ? (await prisma.returnDraft.findMany({
+      where:{shop,customerSubjectHash:{in:sharedHashes}},select:{id:true,orderId:true,quoteSnapshot:true},
+    })).filter(draft=>[{orderId:draft.orderId},...((draft.quoteSnapshot as {orders?:{orderId?:string}[]}|null)?.orders ?? [])]
+      .some(order=>order.orderId && requestedIds.includes(order.orderId))).map(draft=>draft.id) : [];
+    const returnScope = {OR:[{customerSubjectHash:{in:customerIdHashes}},limited ? inScope : {customerSubjectHash}]};
     // Deleting the customer's sessions also removes their assistant grants.
     // Store links outlive sessions, so they are deleted directly.
     await prisma.$transaction([
@@ -122,18 +144,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       prisma.connectionEmail.deleteMany({
         where: { sourceShop: shop, emailHash: customerSubjectHash },
       }),
+      // A chat address whose own store was erased earlier and that no store uses now.
+      prisma.connectionEmail.deleteMany({
+        where: { source:"CHAT", sourceShop:null, emailHash: customerSubjectHash, storeLinks:{none:{}} },
+      }),
       prisma.customerReturnSession.deleteMany({
         where: { shop, customerSubjectHash },
       }),
-      prisma.returnDraft.deleteMany({ where: { shop, customerSubjectHash } }),
+      prisma.returnDraft.deleteMany({ where: { shop, OR:[{customerSubjectHash},{id:{in:sharedDrafts}}] } }),
       prisma.agentReturn.deleteMany({
-        where:{shop,customerSubjectHash,...inScope, OR:[
-          {status:"NOT_SUBMITTED"},{status:"RESOLVED"},
-          {refundStatus:"SUCCESS",itemReceivedAt:{not:null},status:{in:["REFUND_RECORDED","REFUND_SUBMITTED"]}}
-        ]},
+        where:{shop,AND:[returnScope,FINISHED_RETURN]},
       }),
       prisma.agentReturn.updateMany({
-        where:{shop,customerSubjectHash,...inScope},
+        where:{shop,...returnScope},
         data:{customerSubjectHash:"redacted-"+crypto.randomUUID(),orderName:null,
           trackingNumber:null,trackingDeliveryId:null,trackingUrl:null,trackingPendingAt:null,failureReason:null},
       }),
@@ -144,7 +167,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // customer's data survives, with the identifier removed so the rows no
       // longer point at a person.
       prisma.personalDataAccess.updateMany({
-        where: { shop, customerSubjectHash },
+        where: { shop, OR: [{customerSubjectHash}, {resource: {in: requestedIds}}] },
         data: { customerSubjectHash: null, resource: null },
       }),
     ]);

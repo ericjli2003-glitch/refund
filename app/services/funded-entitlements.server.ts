@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../db.server";
+import { ShopperError } from "./shopper-error.server";
 import { sandboxStateSchema } from "../funded-return-sandbox";
 import { assertNoUnresolvedReturn } from "./return-order-guard.server";
 import { requireFundedSandbox } from "./funded-return-sandbox.server";
@@ -24,7 +25,7 @@ export type FundedUnits = {
   shopifyReturnId: string | null;
 };
 
-export class FundedConflictError extends Error {}
+export class FundedConflictError extends ShopperError {}
 
 const orderGid = z.string().regex(/^gid:\/\/shopify\/Order\/\d+$/);
 const lineItemGid = z.string().regex(/^gid:\/\/shopify\/LineItem\/\d+$/);

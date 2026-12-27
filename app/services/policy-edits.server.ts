@@ -12,9 +12,7 @@ import {
 } from "./verified-customer-returns.server";
 import { hasScope, type AdminGraphql } from "./shopify-admin.server";
 
-type Changes = Partial<
-  Omit<StorePolicy, "shop" | "createdAt" | "updatedAt" | "currencyCode">
->;
+type Changes = Partial<Omit<StorePolicy, "shop" | "createdAt" | "updatedAt">>;
 
 export type PolicyChecks = {
   hosts: () => Promise<string[]>;
@@ -98,6 +96,9 @@ export async function parsePolicyEdits(
       throw new PolicyError("Choose when to refund.", "refundTiming");
     if (form.has("refundTiming")) changes.refundTiming = timing;
   }
+  const reviewed = form.get("reviewedCurrency");
+  const currencyForLimits =
+    typeof reviewed === "string" ? reviewed : current.currencyCode;
   for (const name of Object.keys(numericRules) as NumericRule[]) {
     const edited = form.has(name);
     if (!edited && !enabling && !confirm) continue;
@@ -105,7 +106,11 @@ export async function parsePolicyEdits(
     const value = policyNumber(
       edited ? field(form, name) : String(current[name]),
       min,
-      name === "returnWindowDays" ? (checks.maxDays ?? max) : name==="maxAutoRefundAmount" ? refundLimits(current.currencyCode).maximum : max,
+      name === "returnWindowDays"
+        ? (checks.maxDays ?? max)
+        : name === "maxAutoRefundAmount"
+          ? refundLimits(currencyForLimits).maximum
+          : max,
       label,
       name,
     );
@@ -143,8 +148,12 @@ export async function parsePolicyEdits(
         `Choose up to ${FINAL_SALE_COLLECTION_LIMIT} final-sale collections.`,
         "finalSaleCollectionIds",
       );
-    if (ids.length)
-      await checks.collections(ids).catch((error) => {
+    // A stored choice may since have been deleted. Only new ones need checking.
+    const added = ids.filter(
+      (id) => !current.finalSaleCollectionIds.includes(id),
+    );
+    if (added.length)
+      await checks.collections(added).catch((error) => {
         throw new PolicyError(
           error instanceof PolicyError
             ? error.message
@@ -154,6 +163,7 @@ export async function parsePolicyEdits(
       });
   }
   if (
+    reviewed ||
     changes.maxAutoRefundAmount ||
     changes.returnShippingFee ||
     changes.returnLocationId ||
@@ -174,11 +184,24 @@ export async function parsePolicyEdits(
                 : "maxAutoRefundAmount",
             );
       });
-    if (!currency || currency !== current.currencyCode)
+    if (!currency)
       throw new PolicyError(
-        "The store currency is unavailable or has changed. Check the store currency before saving.",
+        "The store currency is unavailable. Try again.",
         changes.returnShippingFee ? "returnShippingFee" : "maxAutoRefundAmount",
       );
+    if (
+      (reviewed !== null && reviewed !== currency) ||
+      (currency !== current.currencyCode &&
+        (reviewed !== currency ||
+          !changes.maxAutoRefundAmount ||
+          !changes.returnShippingFee))
+    ) {
+      throw new PolicyError(
+        "Your store currency changed. Reload and review both amounts before saving.",
+        "maxAutoRefundAmount",
+      );
+    }
+    if (currency !== current.currencyCode) changes.currencyCode = currency;
   }
   const hosts = form.has("returnPolicyUrl") ? await checks.hosts() : [];
   try {
@@ -230,9 +253,11 @@ export async function savePolicyEdits(
   const guard =
     data.automaticRefundsEnabled ||
     data.verifiedStoreLinks ||
-    data.returnRulesConfirmedAt;
+    data.returnRulesConfirmedAt ||
+    data.finalSaleCollectionIds ||
+    data.currencyCode;
   const stale =
-    "Settings have changed. Reload and review them before enabling refunds or confirming rules.";
+    "Settings have changed. Reload and review them before saving these changes.";
   if (guard && form.get("version") !== current.updatedAt.toISOString())
     throw new PolicyError(stale);
   const result = await prisma.storePolicy.updateMany({

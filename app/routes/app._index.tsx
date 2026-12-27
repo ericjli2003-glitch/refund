@@ -1,4 +1,4 @@
-import { refundLimits } from "../refund-limits";
+import { displayPolicy, refundLimits } from "../refund-limits";
 import {orderWindowLimit} from "../services/order-window.server";
 import { useEffect, useState, type ReactNode } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -124,7 +124,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const collectionJson = (await collectionResponse.json()) as {
       data?: { collections: { nodes: Array<{ id: string; title: string }> } };
     };
-    collections = collectionJson.data?.collections.nodes ?? [];
+    collections = collectionJson.data?.collections?.nodes ?? [];
   }
 
   const [storedPolicy, results, privacyRequests, discovery] =
@@ -182,8 +182,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       )}/refund-site-tools`,
       `https://${session.shop}`,
     ).toString(),
-    policy: storedPolicy ?? {
-      updatedAt: undefined,
+    policy: storedPolicy
+      ? displayPolicy(storedPolicy, responseJson.data.shop.currencyCode)
+      : {
+      updatedAt: undefined, currencyChanged: false,
       automaticRefundsEnabled: false,
       returnWindowDays: 30,
       maxAutoRefundAmount: refundLimits(responseJson.data.shop.currencyCode).initial,
@@ -229,6 +231,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { authenticatePlanAdmin } = await import("../services/app-plan.server");
   const { admin, session, redirect } = await authenticatePlanAdmin(request);
   const formData = await request.formData();
+  const back = (flag?: string) => {
+    const at = new URL(request.url).searchParams,
+      to = new URLSearchParams();
+    for (const key of ["q", "page", "after", "archived"])
+      if (at.get(key)) to.set(key, at.get(key)!);
+    if (flag) to.set(flag, "true");
+    return redirect(to.size ? `/app?${to}` : "/app");
+  };
   if (
     formData.get("intent") === "fundedReceive" ||
     formData.get("intent") === "fundedComplete"
@@ -292,9 +302,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         message: error instanceof Error ? error.message : "Please try again.",
       };
     }
-    return redirect(
-      archived ? "/app?archived_one=true" : "/app?archived=1&restored=true",
-    );
+    return back(archived ? "archived_one" : "restored");
   }
 
   if (
@@ -324,7 +332,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           error instanceof Error ? error.message : "The action did not finish.",
       };
     }
-    return redirect(retry ? "/app?retried=true" : "/app?received=true");
+    return back(retry ? "retried" : "received");
   }
 
   if (formData.get("intent") === "reopenReturn") {
@@ -332,7 +340,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (typeof id !== "string" || !id) return { heading: "Select a return", error: "Reload and try again." };
     try {
       await reopenReturn(session.shop, id);
-      return redirect("/app");
+      return back();
     } catch {
       return { heading: "Return not reopened", error: "Check the current status and try again." };
     }
@@ -344,7 +352,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       throw new Response("Confirm you checked this return in Shopify.", { status: 400 });
     try {
       await resolveInShopify(session.shop, id);
-      return redirect("/app");
+      return back();
     } catch (error) {
       return { heading: "Return not resolved", error: error instanceof Error ? error.message : "Check the order." };
     }
@@ -364,7 +372,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           error instanceof Error ? error.message : "The action did not finish.",
       };
     }
-    return redirect("/app?removed=true");
+    return back("removed");
   }
 
   // Stale tabs may still submit these retired actions. Never fall through to
@@ -535,7 +543,9 @@ function ReturnAutomationOverview({
 
 export default function RefundDashboard() {
   const { policy } = useLoaderData<typeof loader>();
-  return <Dashboard key={policy.updatedAt?.toISOString()} />;
+  return (
+    <Dashboard key={policy.updatedAt?.toISOString() + policy.currencyCode} />
+  );
 }
 
 function Dashboard() {
@@ -834,7 +844,14 @@ function Dashboard() {
         </s-section>
       )}
 
-      {saved && (
+      {saved && policy.verifiedStoreLinks && !policy.returnRulesConfirmedAt && (
+        <s-banner heading="Saved, but AI-assisted returns are still paused" tone="warning">
+          Open &quot;Edit automation and return policy&quot;, review your fees and
+          final-sale collections, tick the confirmation box and save.
+        </s-banner>
+      )}
+
+      {saved && !(policy.verifiedStoreLinks && !policy.returnRulesConfirmedAt) && (
         <s-banner heading="Automatic return policy saved" tone="success">
           The policy applies to the next return a customer confirms.
         </s-banner>
@@ -956,7 +973,7 @@ function Dashboard() {
           padding="none"
         >
           <s-box padding="base">
-            <form method="get" action="/app">
+            <form method="get" action="/app" onSubmit={(event) => { event.preventDefault(); submit(event.currentTarget); }}>
               <s-stack direction="inline" gap="base" alignItems="center">
                 {showArchived && <input type="hidden" name="archived" value="1"/>}
                 <s-text-field key={paging.q} name="q" label="Order, return, refund or status" defaultValue={paging.q} />
@@ -1061,7 +1078,6 @@ function Dashboard() {
                       <s-table-cell>
                         <s-stack direction="block" gap="small-200">
                           <s-text type="strong">{agentReturn.orderName ?? agentReturn.orderId}</s-text>
-                          <s-text>{agentReturn.customer}</s-text>
                           {agentReturn.products.map((product,i)=><s-text key={i}>{product}</s-text>)}
                         </s-stack>
                       </s-table-cell>
@@ -1170,6 +1186,11 @@ function Dashboard() {
                                   )}
                                 </s-paragraph>
                               )}
+                              {maxDays===59 && agentReturn.receiveBy && (
+                                <s-paragraph>
+                                  Mark received before {formatDate(agentReturn.receiveBy)}. After that, Shopify hides this order from Gooper.io and you must refund it in Shopify.
+                                </s-paragraph>
+                              )}
                               {agentReturn.failureReason && (
                                 <s-paragraph>
                                   {agentReturn.failureReason}
@@ -1188,7 +1209,7 @@ function Dashboard() {
                                 returnAction(
                                   "retryReturn",
                                   agentReturn.id,
-                                  "Retrying checks Shopify first. It refunds the amount the customer confirmed only if the return is still requested or open and no refund exists for it or for the order since the request. A return set to refund on receipt goes back to waiting for its item.",
+                                  "Retry can issue a real refund. Check payments in Shopify first. If a refund might already be processing, wait and check again. Gooper checks the return and existing refunds before paying. Returns due on receipt wait for the item.",
                                   "Retry refund",
                                 )}
                               {agentReturn.receivable &&
@@ -1306,7 +1327,7 @@ function Dashboard() {
           {maxDays===59 && <s-banner tone="warning" heading="Order history is limited">
             Automatic returns are limited to 59 days until Shopify grants older order access.
           </s-banner>}
-          <details className="gooper-policy-editor" open={policyOpen || actionData?.heading==="Policy not saved"}>
+          <details className="gooper-policy-editor" open={policy.currencyChanged || policyOpen || actionData?.heading==="Policy not saved"}>
             <summary>
               <s-text type="strong">Edit automation and return policy</s-text>
             </summary>
@@ -1338,6 +1359,9 @@ function Dashboard() {
                 }}
               >
                 <s-stack direction="block" gap="base">
+                  {policy.currencyChanged && <s-banner tone="warning">
+                    Your currency changed to {policy.currencyCode}. Review the suggested refund limit and reset shipping fee before saving.
+                  </s-banner>}
                   {/* Two groups of settings side by side, so the form is as tall
                 as its longer half rather than both halves stacked. */}
                   <s-grid
@@ -1505,6 +1529,19 @@ function Dashboard() {
                         ></s-money-field>
                       </s-grid>
                       {fieldError("finalSaleCollectionIds") && <s-text tone="critical">{fieldError("finalSaleCollectionIds")}</s-text>}
+                      {canReadProducts && policy.finalSaleCollectionIds
+                        .filter(id => !collections.some(collection => collection.id === id))
+                        .map(id => (
+                          <s-checkbox key={id}
+                            label={`Saved collection ${id.split("/").pop()} is outside this list or was deleted. Uncheck to remove it.`}
+                            checked={finalSaleCollectionIds.includes(id)}
+                            onChange={event => {
+                              const checked = event.currentTarget.checked;
+                              setFinalSaleCollectionIds(current => checked
+                                ? [...current, id] : current.filter(value => value !== id));
+                            }}
+                          />
+                        ))}
                       {canReadProducts ? (
                         collections.length ? (
                           <s-stack direction="block" gap="small-200">
@@ -1543,7 +1580,7 @@ function Dashboard() {
                           </s-stack>
                         ) : (
                           <s-paragraph color="subdued">
-                            Your store has no collections to mark as final sale.
+                            No current collections were shown. Saved choices stay in effect unless you remove them.
                           </s-paragraph>
                         )
                       ) : (

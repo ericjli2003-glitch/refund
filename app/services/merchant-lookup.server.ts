@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import { randomUUID } from "node:crypto";
 import { merchantLabel } from "./merchant-label.server";
 import prisma from "../db.server";
@@ -5,6 +6,7 @@ import { publishedDirectory } from "./directory-visibility.server";
 import {
   findPublishedMerchants,
   lookupHost,
+  looksLikeWebsite,
   websiteHosts,
   resolveMerchant,
   merchantProfilePath,
@@ -144,7 +146,7 @@ export async function resolveConnectionMerchant(
         name: store.name,
         primaryDomain: store.domain || store.shop,
       };
-    if (/^(https?:\/\/|www\.)/i.test(label))return null;
+    if (looksLikeWebsite(label)) return null;
   }
   const links = await prisma.agentStoreLink.findMany({
     where: { connectionId },
@@ -162,7 +164,7 @@ export async function resolveConnectionMerchant(
   const active = await installedStores(matches.map((m) => m.shop));
   const eligible = matches.filter((m) => active.has(m.shop));
   if (eligible.length > 1)
-    throw new Error(
+    throw new ShopperError(
       "Several linked stores have that name. Ask for the exact website on the receipt.",
     );
   return eligible[0] ?? null;
@@ -252,7 +254,10 @@ export async function searchPublishedMerchants(query: string, limit = 20) {
   }));
   // A website names exactly one store, so it wins over any name that happens
   // to contain the same words.
-  if (profiles.some((profile) => profile.matchedBy === "website"))
+  if (
+    looksLikeWebsite(text) ||
+    profiles.some((profile) => profile.matchedBy === "website")
+  )
     profiles = profiles.filter((profile) => profile.matchedBy === "website");
   if (!profiles.length && !host && text.length >= 3) {
     let cursor: string | undefined;

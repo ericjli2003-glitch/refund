@@ -38,6 +38,18 @@ test("the refund policy paragraph goes first, refreshes in place and comes out c
   const shared=paragraph.replace("<p>", "<p>Keep this. ").replace("</p>"," And this.</p>");
   assert.equal(policyWithoutGooperParagraph(shared),"<p>Keep this.  And this.</p>");
   assert.equal(policyWithGooperParagraph(shared,paragraph),paragraph+"\n<p>Keep this.  And this.</p>");
+  const insert = "Bring <em>your receipt</em>. Opened boxes are final sale.";
+  const annotated = paragraph.replace(
+    "Where supported,",
+    insert + " Where supported,",
+  );
+  const remaining = "<p>" + insert + "</p>";
+  assert.equal(policyWithoutGooperParagraph(annotated), remaining);
+  assert.equal(
+    policyWithGooperParagraph(annotated, paragraph),
+    paragraph + "\n" + remaining,
+  );
+  assert.equal(policyWithoutGooperParagraph(remaining), remaining);
   assert.ok(!hasGooperParagraph(original));
 });
 

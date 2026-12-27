@@ -7,6 +7,7 @@ import {
   agentScopes,
   type AgentScope,
 } from "./agent-access.server";
+import { errorForLog } from "./shopper-error.server";
 import { privateHeaders } from "./customer-security.server";
 import { readIntakeBody } from "./public-intake-http.server";
 
@@ -164,6 +165,8 @@ export async function handleAgentMcp(
     }
     return privateResponse(response);
   } catch (error) {
+    if (!(error instanceof Response))
+      console.error("assistant_access_failed", errorForLog(error));
     return privateResponse(
       error instanceof Response
         ? error

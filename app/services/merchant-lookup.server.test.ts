@@ -211,7 +211,10 @@ test("MCP find, link and item lookup all pause on a close name before private ac
   t.after(async () => { await client.close(); await server.close(); });
   await server.connect(serverTransport);
   await client.connect(clientTransport);
-  assert.match(client.getInstructions() ?? "", /ask its store question and wait/);
+  assert.match(
+    client.getInstructions() ?? "",
+    /selectionRequired, ask its question and wait/,
+  );
   for (const [name, args] of [
     ["find_store", { merchant: "Pied Piper Tech" }],
     ["link_store", { merchant: "Pied Piper Tech" }],
