@@ -464,7 +464,7 @@ const REVOKED_CONNECTION_RETENTION_MS = 86_400_000;
 export function pruneUnusedClients(now = Date.now(), atCapacity=false) {
   const cutoff = new Date(now - (atCapacity? 3_600_000 : 30 * 86_400_000));
   return prisma.$executeRaw`DELETE FROM "AgentOAuthClient" AS client
-    WHERE client."createdAt" < ${cutoff}
+    WHERE client."createdAt" < ${cutoff.toISOString()}::timestamp
       AND NOT EXISTS (SELECT 1 FROM "AgentConnection" WHERE "clientId" = client.id)
       AND NOT EXISTS (SELECT 1 FROM "AgentOAuthRequest" WHERE "clientId" = client.id)
       AND NOT EXISTS (SELECT 1 FROM "AgentAccessGrant" WHERE "clientId" = client.id)`;

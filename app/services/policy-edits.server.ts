@@ -249,20 +249,31 @@ export async function savePolicyEdits(
   const data = await parsePolicyEdits(form, checks, current);
   if (!Object.keys(data).length) return false;
   // Turning on automation or confirming rules requires the exact snapshot
-  // reviewed. Other changes can safely merge across tabs at column level.
+  // reviewed. Other changes can safely merge across tabs at column level, and
+  // amounts can too while the currency they were typed in is still the saved one.
+  const amounts = data.maxAutoRefundAmount || data.returnShippingFee;
+  const shownCurrency = form.get("shownCurrency");
   const guard =
     data.automaticRefundsEnabled ||
     data.verifiedStoreLinks ||
     data.returnRulesConfirmedAt ||
     data.finalSaleCollectionIds ||
     data.currencyCode ||
+    // A page opened before this field existed.
+    (amounts && shownCurrency === null) ||
     form.has("reviewedCurrency");
   const stale =
     "Settings have changed. Reload and review them before saving these changes.";
   if (guard && form.get("version") !== current.updatedAt.toISOString())
     throw new PolicyError(stale);
+  if (amounts && !guard && shownCurrency !== current.currencyCode)
+    throw new PolicyError(stale);
   const result = await prisma.storePolicy.updateMany({
-    where: { shop, ...(guard ? { updatedAt: current.updatedAt } : {}) },
+    where: {
+      shop,
+      ...(guard ? { updatedAt: current.updatedAt } : {}),
+      ...(amounts ? { currencyCode: current.currencyCode } : {}),
+    },
     // Two guarded saves within a millisecond must still consume distinct versions.
     data: guard
       ? {

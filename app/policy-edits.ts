@@ -53,6 +53,12 @@ export function policyEdits(
       const value = form.get(field);
       if (typeof value === "string") edits.set(field, value);
     }
+  } else if (
+    original.currencyCode &&
+    (edits.has("maxAutoRefundAmount") || edits.has("returnShippingFee"))
+  ) {
+    // An amount means nothing without the currency it was typed in.
+    edits.set("shownCurrency", original.currencyCode);
   }
   if (form.get("confirmRules") === "true") edits.set("confirmRules", "true");
   if (original.updatedAt)

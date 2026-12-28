@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { ShopperError } from "./shopper-error.server";
 import prisma from "../db.server";
+import { merchantLabel } from "./merchant-label.server";
 import { lockFunding } from "./funded-entitlements.server";
 
 // Funding and ordinary returns reserve the same units. Only hold the lock for
@@ -66,4 +67,45 @@ export async function assertNoUnresolvedReturn(
         : "A return for this item is already in progress or needs review. Check its status or contact the store before starting another return.",
     );
   }
+}
+
+// Several units on one line look the same, so a repeated request after a lost
+// reply would quietly quote the next unit. Say what was just refunded.
+export async function earlierRefundNote(
+  shop: string,
+  orders: Array<{
+    orderId: string;
+    orderName: string;
+    items: Array<{ lineItemId: string; title: string }>;
+  }>,
+) {
+  const rows = await prisma.agentReturn.findMany({
+    where: {
+      shop,
+      orderId: { in: orders.map(({ orderId }) => orderId) },
+      status: { in: ["REFUND_SUBMITTED", "REFUND_RECORDED"] },
+      refundId: { not: null },
+      refundStatus: "SUCCESS",
+      updatedAt: { gt: new Date(Date.now() - 86_400_000) },
+    },
+    select: { orderId: true, requestedLineItems: true },
+  });
+  const again = orders.flatMap((order) =>
+    order.items
+      .filter(({ lineItemId }) =>
+        rows.some(
+          (row) =>
+            row.orderId === order.orderId &&
+            Array.isArray(row.requestedLineItems) &&
+            row.requestedLineItems.some(
+              (item) => item && typeof item === "object" && !Array.isArray(item) &&
+                item.lineItemId === lineItemId,
+            ),
+        ),
+      )
+      .map(({ title }) => `${merchantLabel(title)} on order ${merchantLabel(order.orderName)}`),
+  );
+  return again.length
+    ? `A refund was already issued for ${again.join(", ")}. This quote is for another one. Say so and ask whether they want to return one more. `
+    : "";
 }

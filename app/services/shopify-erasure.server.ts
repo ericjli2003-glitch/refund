@@ -78,5 +78,6 @@ export async function eraseShop(shop: string, triggeredAt?: string) {
     });
 
     return new Response();
-  });
+    // A store with years of returns needs longer than Prisma's five seconds.
+  }, { timeout: 120_000, maxWait: 30_000 });
 }

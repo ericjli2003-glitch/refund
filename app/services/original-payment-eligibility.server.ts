@@ -7,6 +7,8 @@ import { isWixStore } from "./store-platform.server";
 const ORIGINAL_PAYMENT = `#graphql
   query OriginalPaymentEligibility($id: ID!) {
     order(id: $id) {
+      totalOutstandingSet { presentmentMoney { amount currencyCode } }
+      refundDiscrepancySet { presentmentMoney { amount currencyCode } }
       transactions(first: 100) {
         kind status gateway manualPaymentGateway
         amountSet { presentmentMoney { amount currencyCode } }
@@ -39,7 +41,11 @@ export async function assertOriginalPayment(
   const unavailable =
     "This order's original payment can't be verified for an automatic refund. Contact the store. Nothing was submitted.";
   const { order } = await adminData<{
-    order: { transactions: Payment[] } | null;
+    order: {
+      totalOutstandingSet: { presentmentMoney: Money };
+      refundDiscrepancySet: { presentmentMoney: Money };
+      transactions: Payment[];
+    } | null;
   }>(
     admin ?? (await adminFor(shop)),
     ORIGINAL_PAYMENT,
@@ -75,4 +81,31 @@ export async function assertOriginalPayment(
       : available.plus(money.amount);
   }
   if (available.lt(expectedRefund.amount)) throw new ShopperError(unavailable);
+  const balance = (set?: { presentmentMoney: Money }) => {
+    const money = set?.presentmentMoney;
+    if (
+      money?.currencyCode !== expectedRefund.currencyCode ||
+      !/^-?\d+(\.\d+)?$/.test(money.amount)
+    )
+      throw new ShopperError(unavailable);
+    return new Prisma.Decimal(money.amount);
+  };
+  const owed = balance(order?.totalOutstandingSet);
+  // Shopify counts money refunded beyond the chosen items or shipping as a
+  // negative discrepancy. It may also show up as owed, though it isn't a debt.
+  const discrepancy = balance(order?.refundDiscrepancySet);
+  const debt = discrepancy.lt(0) ? owed.plus(discrepancy) : owed;
+  if (debt.gt(0))
+    throw new ShopperError(
+      "This order isn't fully paid, so the store has to work out its refund. Contact the store. Nothing was submitted.",
+    );
+  // A small goodwill refund is fine. One worth half this return or more may
+  // already have paid for it.
+  if (
+    discrepancy.lt(0) &&
+    discrepancy.plus(discrepancy).plus(expectedRefund.amount).lte(0)
+  )
+    throw new ShopperError(
+      "The store already sent a refund on this order without saying which item it was for. Contact the store to finish this return. Nothing was submitted.",
+    );
 }

@@ -44,6 +44,20 @@ export function hasDuplicateLineItems(items: RequestedItem[]) {
   return new Set(items.map((item) => item.lineItemId)).size !== items.length;
 }
 
+// Whether a line's subtotal already holds its tax. Shopify says prices do when
+// an order has taxes included, but not that this subtotal does, so the line's
+// own price decides. Undefined when neither reading fits.
+export function subtotalHoldsTax(subtotal: string, tax: string, linePrice: number) {
+  const net = Math.abs(Number(subtotal));
+  const added = Math.abs(Number(tax));
+  if (added === 0) return true;
+  const without = Math.abs(net - linePrice);
+  const withTax = Math.abs(net + added - linePrice);
+  // Unit prices are rounded, so allow far less than the tax itself.
+  if (!(Math.min(without, withTax) < added / 4)) return undefined;
+  return without < withTax;
+}
+
 export function moneyIsAbove(amount: string, maximum: string) {
   const value = Number(amount);
   const limit = Number(maximum);

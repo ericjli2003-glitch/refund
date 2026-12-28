@@ -119,6 +119,17 @@ try {
   const updated = await getPolicy();
   assert.equal(updated.currencyCode, "VND");
   assert.equal(updated.maxAutoRefundAmount, "2000000.00");
+  // A tab that still shows the original currency cannot change either amount.
+  for (const [field, value] of [
+    ["maxAutoRefundAmount", "300.00"], ["returnShippingFee", "4.00"],
+  ]) {
+    const oldForm = new FormData();
+    oldForm.set(field, value);
+    const edits = policyEdits(previous, oldForm);
+    assert.equal(edits.get("shownCurrency"), previous.currencyCode);
+    await assert.rejects(savePolicyEdits(shop, edits, checks), /Settings have changed/);
+    assert.deepEqual(await getPolicy(), updated);
+  }
   // A second tab also reviewed the change to VND, before the first save.
   const oldLimit = new FormData();
   oldLimit.set("maxAutoRefundAmount", "1000000.00");

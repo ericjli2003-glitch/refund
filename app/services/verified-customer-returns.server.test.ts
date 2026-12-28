@@ -180,6 +180,28 @@ test("a verified customer's orders come only from their own account, without fin
   );
 });
 
+test("gift cards and unidentifiable products cannot bypass final-sale checks", async (t) => {
+  confirmedRules(t);
+  const { admin } = adminMock(({ query }) => {
+    if (query.includes("VerifiedCustomerOrders")) return {
+      orders: { nodes: [{
+        ...order, customer: { id: customerId },
+        lineItems: { nodes: [
+          { id: "gid://shopify/LineItem/1", title: "Voucher", isGiftCard: true, product: null, discountedTotalSet: bag("30") },
+          { id: "gid://shopify/LineItem/3", title: "Removed", product: null, discountedTotalSet: bag("10") },
+        ] },
+      }] },
+    };
+    if (query.includes("VerifiedReturnableFulfillments")) return returnable;
+    throw new Error("Unexpected query");
+  });
+  const result = await verifiedCustomerOrders(shop, { customerId }, admin);
+  assert.deepEqual(result.orders[0].returnInformation, {
+    returnableLineItems: { nodes: [] },
+    nonReturnableSummary: { nonReturnableReasons: ["GIFT_CARD", "ASK_THE_STORE"] },
+  });
+});
+
 test("an email-confirmed link sees only orders placed with that email, including guest checkouts", async (t) => {
   confirmedRules(t);
   const { admin, calls } = adminMock(({ query }) => {
@@ -317,6 +339,47 @@ test("verified quotes and return requests apply the merchant's confirmed fees ac
     ),
     /not currently returnable/,
   );
+});
+
+test("tax inside the price is counted once, whichever way Shopify reports the subtotal", async (t) => {
+  confirmedRules(t);
+  const quote = async (subtotal: string, tax: string, price: string, taxesIncluded = true) => {
+    const { admin } = adminMock(({ query }) =>
+      query.includes("VerifiedReturnableFulfillments")
+        ? returnable
+        : {
+            returnCalculate: {
+              returnLineItems: [
+                {
+                  quantity: 1,
+                  fulfillmentLineItem: {
+                    lineItem: {
+                      id: "gid://shopify/LineItem/1",
+                      discountedUnitPriceAfterAllDiscountsSet: bag(price),
+                    },
+                  },
+                  subtotalSet: bag(subtotal),
+                  totalTaxSet: bag(tax),
+                  restockingFee: null,
+                },
+              ],
+              returnShippingFee: null,
+            },
+          },
+    );
+    const result = await calculateVerifiedReturn(
+      shop,
+      { ...order, ...(taxesIncluded ? { taxesIncluded } : {}) },
+      [{ lineItemId: "gid://shopify/LineItem/1", quantity: 1 }],
+      admin,
+    );
+    return result.financialSummary.returnTotalSet.presentmentMoney.amount;
+  };
+  assert.equal(await quote("-120.00", "-20.00", "120.00"), "-120.00");
+  assert.equal(await quote("-100.00", "-20.00", "120.00"), "-120.00");
+  assert.equal(await quote("-120.00", "0.00", "120.00"), "-120.00");
+  assert.equal(await quote("-100.00", "-20.00", "100.00", false), "-120.00");
+  await assert.rejects(quote("-110.00", "-20.00", "120.00"), /couldn't confirm the tax/);
 });
 
 test("Shopify's negative line credits quote as money back to the customer", async (t) => {

@@ -22,7 +22,7 @@ export async function returnPage(shop: string, archived: boolean, url: URL) {
   >`
     SELECT id, rank, "createdAt" FROM (SELECT id, "createdAt", CASE
       WHEN status='RESOLVED' THEN 3
-      WHEN status IN ('NEEDS_ATTENTION','NOT_SUBMITTED')
+      WHEN status='NEEDS_ATTENTION' OR (status IN ('REFUND_SUBMITTED','REFUND_RECORDED') AND "failureReason" IS NOT NULL AND "refundStatus" IS NOT NULL)
         OR (status IN ('IN_PROGRESS','RETURN_OPEN','RETURN_REQUESTED','RECEIVING','RETRYING') AND "updatedAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '5 minutes') THEN 0
       WHEN status='AWAITING_ITEM' OR "refundStatus"='PENDING'
         OR (status IN ('REFUND_SUBMITTED','REFUND_RECORDED') AND "itemReceivedAt" IS NULL AND "refundTiming"='IMMEDIATE') THEN 1
