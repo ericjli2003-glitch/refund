@@ -376,6 +376,23 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
         idempotencyKey:randomUUID(),requestedLineItems:[],status:"NEEDS_ATTENTION"}});
       await prisma.returnDraft.create({data:{shop:a,customerSubjectHash:otherCheckout,expiresAt}});
       await deliver(a,"customers/redact",randomUUID(),undefined,{orders:[992]});
+      const complete = await prisma.agentReturn.create({
+        data: {
+          shop: a,
+          customerSubjectHash: emailHash,
+          status: "RESOLVED",
+          orderId: "gid://shopify/Order/993",
+          requestedLineItems: [],
+          idempotencyKey: randomUUID(),
+        },
+      });
+      await deliver(a, "customers/redact", randomUUID(), undefined, {
+        orders: [],
+      });
+      assert.equal(
+        await prisma.agentReturn.findUnique({ where: { id: complete.id } }),
+        null,
+      );
       await deliver(a, "customers/redact");
       assert.equal(await prisma.returnDraft.count({where:{shop:a,customerSubjectHash:otherCheckout}}),0);
       assert.equal(await prisma.emailStoreExclusion.count({where:{shop:a,connectionEmail:{emailHash}}}),3);

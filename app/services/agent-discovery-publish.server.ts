@@ -68,7 +68,10 @@ export function policyWithoutGooperParagraph(body: string) {
   if (end === -1) return body;
   const block = body.slice(start.index + start[0].length, end + POLICY_END.length);
   if (/<\/?p\b/i.test(block)) return body;
-  const link = /Start a return at <a\b[^>]*>(https?:\/\/[a-z0-9.:-]+)\/returns\/([a-z0-9-]+\.myshopify\.com)<\/a>\./i.exec(block);
+  const link =
+    /Start a return at <a\b(?=[^>]*>[^<]*<\/a>\.)[^<]*?(https?:\/\/[a-z0-9.:-]+)\/returns\/([a-z0-9-]+\.myshopify\.com)[^<]*<\/a>\./i.exec(
+      block,
+    );
   if (!link) return body;
   const sentences = policySentences(link[1], link[2]);
   sentences[1] = link[0];
@@ -76,7 +79,8 @@ export function policyWithoutGooperParagraph(body: string) {
   let retained = "";
   for (const sentence of sentences) {
     const next = block.indexOf(sentence, cursor);
-    if (next === -1) return body;
+    // A sentence the merchant deleted or reworded is no longer Gooper.io's to remove.
+    if (next === -1) continue;
     retained += block.slice(cursor, next).replace(/^ /, "");
     cursor = next + sentence.length;
   }

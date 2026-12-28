@@ -17,6 +17,7 @@ import {
   type AdminGraphql,
   wantsRestock,
 } from "./automatic-return.server";
+import { conflictsWithReceipt } from "./shopify-refund-recovery.server";
 import { customerIdentityHash } from "./customer-security.server";
 
 const SHOP = "retry.myshopify.com";
@@ -343,10 +344,24 @@ test("a retry stops on a closed return or a later refund made outside the return
   }
 });
 
-test("a retry checks historical intent before approving a requested return", async (t) => {
+test("a historical payment inside the clock allowance stops a retry", async t => {
+  const createdAt = new Date("2026-11-02T10:00:00Z");
+  const writes = mockRecords(t, {createdAt,refundAttemptedAt:createdAt});
+  const api = fakeShopify({
+    OrderRefundsForReturn: () => ({order:{refunds:[refund(null,new Date(createdAt.getTime()-299000).toISOString())]}}),
+  });
+  await assert.rejects(retryApprovedReturn(SHOP,"agent-return-1",api.admin),/payment may already/);
+  assert.deepEqual(api.names(),["OrderRefundsForReturn"]);
+  assert.ok(!writes.some(write=>write.refundAttemptedAt===null));
+});
+
+for (const historical of [true,false]) test(
+  historical ? "retry checks historical intent before approval" : "retry approves and pays a requested return without a payment mark",
+  async (t) => {
   const writes = mockRecords(t, {
     createdAt: new Date("2026-11-01"),
-    refundAttemptedAt: new Date("2026-11-02"),
+    returnStatus: "REQUESTED",
+    refundAttemptedAt: historical ? new Date("2026-11-02") : null,
   });
   const shopify = fakeShopify({
     OrderRefundsForReturn: refundsAfterProcessing(),
@@ -362,7 +377,10 @@ test("a retry checks historical intent before approving a requested return", asy
     ProcessAutomaticReturn: processed,
   });
   await retryApprovedReturn(SHOP, "agent-return-1", shopify.admin);
-  assert.ok(writes.some((write) => write.refundAttemptedAt === null));
+  assert.equal(
+    writes.some((write) => write.refundAttemptedAt === null),
+    historical,
+  );
   assert.deepEqual(shopify.names(), [
     "OrderRefundsForReturn",
     "ReturnStatusForRetry",
@@ -1160,3 +1178,25 @@ for (const [currencyCode, amount, expected] of [
     const saved = await retryApprovedReturn(SHOP, "agent-return-1", api.admin);
     assert.equal(saved.refundStatus, expected);
   });
+
+test("receipt checks allow one cent across the entire refund", async () => {
+  for (const total of ["12.61", "12.62"]) {
+    const api = fakeShopify({
+      RefundItemsForReceipt: () => ({
+        node: {
+          totalRefundedSet: amountSet(total),
+          refundLineItems: {
+            nodes: [{ ...otherItem, lineItem: { id: "other" } }],
+            pageInfo: { hasNextPage: false },
+          },
+        },
+      }),
+    });
+    assert.equal(
+      await conflictsWithReceipt(api.admin, REFUND, [
+        { lineItemId: LINE_ITEM, quantity: 1 },
+      ]),
+      total === "12.62",
+    );
+  }
+});

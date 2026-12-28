@@ -138,6 +138,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           status: paymentStatus === "FAILED" ? "NEEDS_ATTENTION" : "REFUND_RECORDED",
           refundStatus: paymentStatus,
           ...(paymentStatus === "FAILED" ? {
+            archivedAt: null,
             failureReason: "Shopify reported a failed refund transaction. Check all payments before retrying; part of the refund may have succeeded.",
           } : {}),
         },

@@ -37,6 +37,7 @@ import {
   canReceiveReturn,
   canRemoveReturn,
   canRetryReturn,
+  idle,
   reopenReturn,
   canResolveReturn,
   resolveInShopify,
@@ -217,6 +218,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ...agentReturn,
       archivable: canArchiveReturn(agentReturn),
       retryable: canRetryReturn(agentReturn),
+      stuck: idle(agentReturn),
       resolvable: canResolveReturn(agentReturn),
       receivable: canReceiveReturn(agentReturn),
       removable: canRemoveReturn(agentReturn),
@@ -340,7 +342,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (typeof id !== "string" || !id) return { heading: "Select a return", error: "Reload and try again." };
     try {
       await reopenReturn(session.shop, id);
-      return back();
+      // Undo moves the return out of the archive, so show where it went.
+      return redirect("/app");
     } catch {
       return { heading: "Return not reopened", error: "Check the current status and try again." };
     }
@@ -997,7 +1000,9 @@ function Dashboard() {
           {agentReturns.length === 0 && gooperReturns.length === 0 ? (
             <s-box padding="large">
               <s-paragraph color="subdued">
-                {paging.q ? "No returns matched your search." : showArchived
+                {paging.previous
+                  ? "Nothing left on this page. Use Previous to go back."
+                  : paging.q ? "No returns matched your search." : showArchived
                   ? "Nothing archived yet."
                   : "No customer-agent return requests have been received yet."}
               </s-paragraph>
@@ -1101,14 +1106,14 @@ function Dashboard() {
                                   agentReturn.status !== "NEEDS_ATTENTION" &&
                                   agentReturn.refundStatus === "SUCCESS"
                                     ? "success"
-                                    : agentReturn.status === "NEEDS_ATTENTION"
+                                    : agentReturn.stuck || agentReturn.status === "NEEDS_ATTENTION"
                                       ? "critical"
                                       : agentReturn.status === "NOT_SUBMITTED"
                                         ? "warning"
                                         : "info"
                                 }
                               >
-                                {describeRefundProgress(agentReturn).title}
+                                {describeRefundProgress(agentReturn.stuck ? { status: "NEEDS_ATTENTION" } : agentReturn).title}
                               </s-badge>
                             )}
                             {!preview &&

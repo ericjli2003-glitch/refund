@@ -188,22 +188,59 @@ async function ordersByEmail(
     email: string;
     orders: ReturnableOrder[];
     other?: OtherEmail;
-  }> = [
-    {
-      email: emailLabel(customerToken),
-      orders: (await getReturnableOrders(shop, customerToken)).orders,
-    },
-  ];
+  }> = [];
   const notChecked: string[] = [];
-  for (const other of (await otherEmails?.()) ?? [])
+  const seen = new Set<string>();
+  const sources = [undefined, ...((await otherEmails?.()) ?? [])];
+  for (const [index, other] of sources.entries()) {
+    const token = other?.customerToken ?? customerToken;
     try {
-      const { orders } = await getReturnableOrders(shop, other.customerToken);
-      groups.push({ email: emailLabel(other.customerToken), orders, other });
+      const found = await getReturnableOrders(shop, token);
+      // Older sign-in links and confirmed emails can reach the same order.
+      const orders = found.orders.filter(({ id }) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      groups.push({ email: emailLabel(token), orders, other });
     } catch (error) {
-      console.error("other_email_lookup_failed", errorForLog(error));
-      notChecked.push(emailLabel(other.customerToken));
+      if (!groups.length && index === sources.length - 1) throw error;
+      console.error("email_lookup_failed", errorForLog(error));
+      notChecked.push(emailLabel(token));
     }
+  }
   return { groups, notChecked };
+}
+
+const inOrder = (name: string | undefined, orders: ReturnableOrder[]) =>
+  name?.trim()
+    ? orders.filter((o) => orderKey(o.name) === orderKey(name))
+    : orders;
+
+function buyerQuestion(
+  groups: Awaited<ReturnType<typeof ordersByEmail>>["groups"],
+  product: string,
+  order?: string,
+) {
+  if (groups.length < 2) return null;
+  const buyers = groups.flatMap((group) => {
+    const [item] = matchingItems(
+      purchasedItems(inOrder(order, group.orders)),
+      product,
+    );
+    return item
+      ? [
+          merchantLabel(item.title) +
+            " on order " +
+            merchantLabel(item.orderName) +
+            ", bought with " +
+            group.email,
+        ]
+      : [];
+  });
+  return buyers.length > 1
+    ? "Whose purchase do you mean? " + buyers.join("; ") + "."
+    : null;
 }
 
 export type StoreDirectoryTools = {
@@ -511,7 +548,7 @@ export function createCustomerReturnsMcpServer({
               nextStep: session.hasSubmissionHistory
                 ? "Report each recorded outcome separately. Check unresolved returns with the store before retrying."
                 : session.submissions.length
-                  ? "The store's system turned down the listed request. Nothing was submitted and no refund was issued. Submit again only if the shopper says yes again."
+                  ? "The store's system turned down the listed request. Nothing was submitted and no refund was issued. To try again, get a new quote and submit it only if the shopper says yes again."
                   : "No previous submission was found. Use get_return_session to resume a draft.",
             });
           return json(result);
@@ -589,6 +626,14 @@ export function createCustomerReturnsMcpServer({
         const byOrder = query
           ? orders.filter((o) => orderKey(o.name) === orderKey(query))
           : [];
+        // Clarify before filtering by eligibility or a shopper could be
+        // offered only the other person's purchase.
+        const question = query && !byOrder.length && buyerQuestion(groups,query);
+        if (question)
+          return json({
+            orders: [], selectionRequired: true, question,
+            nextStep: "Ask the shopper which order they mean and wait for their answer before quoting.",
+          });
         const products = purchasedItems(orders);
         const found = query ? matchingItems(products, query, true) : products;
         const matchedLines = new Set(
@@ -753,6 +798,7 @@ export function createCustomerReturnsMcpServer({
           orders: input.orders,
         };
         let emails = {};
+        let boughtWith = "";
         const otherEmails = await access.otherEmails?.();
         if (otherEmails?.length) {
           const { groups, notChecked } = await ordersByEmail(
@@ -760,10 +806,27 @@ export function createCustomerReturnsMcpServer({
             customerToken,
             async () => otherEmails,
           );
-          if (notChecked.length && input.returning)
+          if (
+            notChecked.length &&
+            input.returning?.some(
+              ({ order }) =>
+                !order?.trim() ||
+                !groups.some((group) => inOrder(order, group.orders).length),
+            )
+          )
             throw new ShopperError(
               "Some confirmed emails could not be checked. Ask the shopper to pick a specific order and item before quoting.",
             );
+          // Emails can belong to different people. A name two of them bought is a
+          // question, even when only one of those items can still go back.
+          for (const { product, order } of input.returning ?? []) {
+            const question = buyerQuestion(groups, product, order);
+            if (question)
+              throw new ShopperError(
+                question +
+                  " Ask the shopper before quoting, then use their chosen order number. Never choose for them.",
+              );
+          }
           const { automaticReturnWindowDays: days } =
             await publicReturnGuidance(shop);
           const orders = basketFromInput(
@@ -802,6 +865,7 @@ export function createCustomerReturnsMcpServer({
             draftId = null;
           }
           selection = { orders };
+          boughtWith = `Say this purchase is under ${owner.email}. `;
           emails = {
             purchasedWith: owner.email,
             ...(notChecked.length ? { emailsNotChecked: notChecked } : {}),
@@ -825,7 +889,9 @@ export function createCustomerReturnsMcpServer({
           correlationId: draft?.id,
           ...next,
           nextStep:
-            differentNameNote(input.returning, view.items) + next.nextStep,
+            differentNameNote(input.returning, view.items) +
+            boughtWith +
+            next.nextStep,
         });
       } catch (error) {
         return toolError(error, resourceMetadataUrl);
@@ -856,7 +922,7 @@ export function createCustomerReturnsMcpServer({
           .max(64)
           .optional()
           .describe(
-            "The quoteId from quote_return. Reuse it after an interruption; after a refusal, only if the shopper says yes again",
+            "The quoteId from quote_return. Reuse it only after an interruption. After a refusal, get a new quote and a new yes",
           ),
         quoteToken: z
           .string()

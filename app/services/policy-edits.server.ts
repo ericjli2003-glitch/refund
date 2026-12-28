@@ -255,14 +255,23 @@ export async function savePolicyEdits(
     data.verifiedStoreLinks ||
     data.returnRulesConfirmedAt ||
     data.finalSaleCollectionIds ||
-    data.currencyCode;
+    data.currencyCode ||
+    form.has("reviewedCurrency");
   const stale =
     "Settings have changed. Reload and review them before saving these changes.";
   if (guard && form.get("version") !== current.updatedAt.toISOString())
     throw new PolicyError(stale);
   const result = await prisma.storePolicy.updateMany({
     where: { shop, ...(guard ? { updatedAt: current.updatedAt } : {}) },
-    data,
+    // Two guarded saves within a millisecond must still consume distinct versions.
+    data: guard
+      ? {
+          ...data,
+          updatedAt: new Date(
+            Math.max(Date.now(), current.updatedAt.getTime() + 1),
+          ),
+        }
+      : data,
   });
   if (!result.count) throw new PolicyError(stale);
   return true;

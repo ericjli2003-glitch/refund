@@ -137,9 +137,17 @@ export function matchingItems<T extends { title: string }>(
 }
 
 // Plain letters only: words() drops marks that change the meaning in some scripts.
+// Leaving out Latin accents is fine; using different ones is not.
+const latin = (value: string) =>
+  value
+    .normalize("NFKD")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/([a-z])[\u0300-\u036f]+/gi, "$1");
 const sameWords = (a: string, b: string) =>
-  !/[^ -~]/.test(a + b) &&
-  words(a).length > 0 && words(a).join(" ") === words(b).join(" ");
+  (latin(a) === a || latin(b) === b) &&
+  !/[^ -~]/.test(latin(a) + latin(b)) &&
+  words(a).length > 0 &&
+  words(a).join(" ") === words(b).join(" ");
 
 // Said with a quote whose item isn't called what the shopper called it.
 export function differentNameNote(
@@ -150,7 +158,9 @@ export function differentNameNote(
     ({ product }) =>
       !items.some(
         ({ title }) =>
-          plain(title) === plain(product) || sameWords(title, product),
+          plain(title) === plain(product) ||
+          plain(merchantLabel(title)) === plain(product) ||
+          sameWords(title, product),
       ),
   );
   return asked.length

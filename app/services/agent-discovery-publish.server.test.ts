@@ -35,6 +35,16 @@ test("the refund policy paragraph goes first, refreshes in place and comes out c
   const edited = body.replace(/<\/?strong>/g, "");
   assert.equal(policyWithGooperParagraph(edited, paragraph).match(/Returns through Gooper\.io:/g)?.length, 1);
   assert.equal(policyWithoutGooperParagraph(body), original);
+  const replaced = "Keep your original shipping receipt.";
+  const revised = body
+    .replace("Use the storefront return link above to finish.", replaced)
+    .replace(/>https:[^<]+<\/a>/, ">our returns page</a>");
+  const refreshed = policyWithGooperParagraph(revised, paragraph);
+  assert.equal(refreshed.split("Returns through Gooper.io:").length, 2);
+  assert.equal(
+    policyWithoutGooperParagraph(refreshed),
+    "<p>" + replaced + "</p>\n" + original,
+  );
   const shared=paragraph.replace("<p>", "<p>Keep this. ").replace("</p>"," And this.</p>");
   assert.equal(policyWithoutGooperParagraph(shared),"<p>Keep this.  And this.</p>");
   assert.equal(policyWithGooperParagraph(shared,paragraph),paragraph+"\n<p>Keep this.  And this.</p>");

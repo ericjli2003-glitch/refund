@@ -157,7 +157,7 @@ export async function conflictsWithReceipt(
           sum
             .plus(amountOf(line.subtotalSet, currency))
             .plus(amountOf(line.totalTaxSet, currency)),
-        new Prisma.Decimal(0),
+        new Prisma.Decimal("0.01"), // rounding
       ),
     )
   );

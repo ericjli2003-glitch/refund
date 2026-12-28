@@ -1052,6 +1052,8 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
 
         // No live upstream. Permit only the four read-only Shopify operations
         // needed for ownership, item availability and the estimate.
+        let scenario = "empty";
+        const secondOrder = "gid://shopify/Order/20";
         const second = "second-" + email;
         const product = "QA Return Test Item";
         const order = { id: "gid://shopify/Order/1", name: "#1001", email };
@@ -1068,8 +1070,39 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           assert.doesNotMatch(query, /\bmutation\b/);
           const data = (payload: unknown) => Response.json({ data: payload });
           if (operation === "OrdersForEmailCheck" || operation === "VerifiedCustomerOrders") {
-            if (variables.query === 'email:"' + second + '"')
-              return data({ orders: { nodes: [] } });
+            if (variables.query === 'email:"' + second + '"') {
+              if (scenario === "empty") return data({ orders: { nodes: [] } });
+              if (scenario === "unavailable")
+                return new Response(null, { status: 503 });
+              return data({
+                orders: {
+                  nodes: [
+                    {
+                      id: scenario === "duplicate" ? order.id : secondOrder,
+                      name: "#1020",
+                      email: second,
+                      processedAt: new Date(
+                        Date.now() -
+                          (scenario === "expired" ? 45 : 1) * 86_400_000,
+                      ).toISOString(),
+                      customer: null,
+                      lineItems: {
+                        nodes: [
+                          {
+                            id: "gid://shopify/LineItem/20",
+                            title:
+                              scenario === "longer"
+                                ? product + " Blue"
+                                : product,
+                            discountedTotalSet: bag("32.00"),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              });
+            }
             assert.equal(variables.query, `email:"${email}"`);
             return data({ orders: { nodes: [
               { ...order, processedAt: new Date().toISOString(), customer: null,
@@ -1078,6 +1111,31 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
             ] } });
           }
           if (operation === "VerifiedReturnableFulfillments") {
+            if (variables.o0 === secondOrder)
+              return data({
+                o0: {
+                  nodes:
+                    scenario === "returned"
+                      ? []
+                      : [
+                          {
+                            returnableFulfillmentLineItems: {
+                              nodes: [
+                                {
+                                  quantity: 1,
+                                  fulfillmentLineItem: {
+                                    id: "gid://shopify/FulfillmentLineItem/20",
+                                    lineItem: {
+                                      id: "gid://shopify/LineItem/20",
+                                    },
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                },
+              });
             assert.deepEqual(variables, { o0: order.id });
             return data({ o0: { nodes: [{ returnableFulfillmentLineItems: { nodes: [{
               quantity: 1, fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/1", lineItem: line },
@@ -1116,6 +1174,29 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         assert.equal(await prisma.agentStoreLink.count({ where: { connectionId: qaId } }), 0);
         assert.equal(await prisma.returnDraft.count({ where: { shop } }), 0);
 
+        await prisma.merchantDirectory.update({
+          where: { shop },
+          data: { name: "Studio.co" },
+        });
+        for (const [tool, args] of [
+          ["find_store", { merchant: "Studio.co" }],
+          ["link_store", { merchant: "Studio.co" }],
+          ["quote_return", { store: "Studio.co", returning: [{ product }] }],
+        ] as const) {
+          const choice = await body(tool, args);
+          assert.equal(choice.selectionRequired, true, tool);
+          assert.equal(choice.status, "confirm_merchant");
+        }
+        assert.equal(
+          await prisma.agentStoreLink.count({ where: { connectionId: qaId } }),
+          0,
+        );
+        assert.deepEqual(operations, []);
+        await prisma.merchantDirectory.update({
+          where: { shop },
+          data: { name: qaLabel + " Store" },
+        });
+
         // A separate affirmative automated request selects the exact store.
         await addConnectionEmail(prisma, qaId, second, "CHAT", shop);
         const found = await body("find_returnable_items", { store: shop, query: product });
@@ -1136,6 +1217,52 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         assert.ok(quote.quoteId);
         assert.equal(quote.quoteToken, undefined);
         assert.equal(operations.filter((op) => op === "VerifiedReturnCalculation").length, 1);
+        for (const mode of ["returned", "expired", "longer"]) {
+          scenario = mode;
+          const search = await body("find_returnable_items", {
+            store: shop,
+            query: product,
+          });
+          assert.equal(search.selectionRequired, true, mode);
+          assert.match(search.question, /Whose purchase/);
+          const paused = await body(
+            "quote_return",
+            { store: shop, returning: [{ product }] },
+            true,
+          );
+          assert.match(paused.content[0].text, /Whose purchase/);
+          assert.doesNotMatch(paused.content[0].text, /buyer-|second-/);
+        }
+        assert.equal(
+          operations.filter((op) => op === "VerifiedReturnCalculation").length,
+          1,
+        );
+        const chosen = await body("quote_return", {
+          store: shop,
+          returning: [{ product, order: "#1001" }],
+        });
+        assert.equal(chosen.orderName, order.name);
+        assert.ok(chosen.nextStep.includes(chosen.purchasedWith));
+        scenario = "duplicate";
+        const same = await body("find_returnable_items", {
+          store: shop,
+          query: product,
+        });
+        assert.equal(same.orders.length, 1);
+        assert.equal(same.selectionRequired, false);
+        scenario = "unavailable";
+        const unresolved = await body(
+          "quote_return",
+          { store: shop, returning: [{ product }] },
+          true,
+        );
+        assert.match(unresolved.content[0].text, /could not be checked/);
+        const explicit = await body("quote_return", {
+          store: shop,
+          returning: [{ product, order: "#1001" }],
+        });
+        assert.equal(explicit.orderName, order.name);
+        assert.equal(explicit.emailsNotChecked.length, 1);
         assert.equal(await prisma.agentReturn.count({ where: { shop } }), 0);
       });
 

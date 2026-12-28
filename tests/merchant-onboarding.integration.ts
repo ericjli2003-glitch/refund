@@ -5,7 +5,16 @@ import { policyEdits } from "../app/policy-edits";
 import { savePolicyEdits } from "../app/services/policy-edits.server";
 import { checkRefundControls } from "./refund-controls";
 import prisma from "../app/db.server";
-import { searchPublishedMerchants } from "../app/services/merchant-lookup.server";
+import {
+  MerchantSelectionRequired,
+  resolveStore,
+} from "../app/services/return-wording.server";
+import {
+  findStore,
+  lookupMerchant,
+  resolveConnectionMerchant,
+  searchPublishedMerchants,
+} from "../app/services/merchant-lookup.server";
 import { refreshInstalledMerchants } from "../app/services/merchant-maintenance.server";
 import { loader as profile } from "../app/routes/stores.$shop";
 import {
@@ -20,6 +29,7 @@ assert.ok(
     database.pathname === "/refund_ci",
   "Requires isolated refund_ci PostgreSQL database",
 );
+process.env.SHOPIFY_APP_URL = "https://refund.test";
 const prefix = `onboarding-${randomUUID()}`;
 const shops = [`${prefix}.myshopify.com`, `${prefix}-duplicate.myshopify.com`];
 const name = `Demo ${randomUUID()}`;
@@ -109,6 +119,15 @@ try {
   const updated = await getPolicy();
   assert.equal(updated.currencyCode, "VND");
   assert.equal(updated.maxAutoRefundAmount, "2000000.00");
+  // A second tab also reviewed the change to VND, before the first save.
+  const oldLimit = new FormData();
+  oldLimit.set("maxAutoRefundAmount", "1000000.00");
+  oldLimit.set("returnShippingFee", "500.00");
+  await assert.rejects(
+    savePolicyEdits(shop, policyEdits(reviewed, oldLimit), checks),
+    /Settings have changed/,
+  );
+  assert.deepEqual(await getPolicy(),updated);
   const stale = policyEdits(updated, new FormData(), ["one"]);
   await prisma.storePolicy.update({
     where: { shop },
@@ -177,6 +196,23 @@ try {
     shops[0],
     "Uninstalled merchants are excluded",
   );
+  // A domain-shaped brand can be offered, but only its actual domain is authoritative.
+  const active = await prisma.merchantDirectory.findUniqueOrThrow({where:{shop:shops[0]}});
+  for (const label of ["Studio.co","Kaffee.de","famousbrand.com"]) {
+    await prisma.merchantDirectory.update({where:{shop:shops[0]},data:{name:label, primaryDomain:"studio-store.com"}});
+    const offer = await findStore(label,{recordFailure:false});
+    assert.equal(offer.status,"confirm_merchant");
+    assert.ok("question" in offer && offer.question.includes("studio-store.com"));
+    assert.equal((await lookupMerchant(label)).status,"confirm_merchant");
+    assert.equal(await resolveConnectionMerchant("test",label),null);
+    await assert.rejects(resolveStore(label),MerchantSelectionRequired);
+  }
+  await prisma.merchantDirectory.update({where:{shop:shops[1]},data:{primaryDomain:"famousbrand.com"}});
+  assert.equal((await findStore("famousbrand.com",{recordFailure:false})).status,"not_found");
+  assert.equal(await resolveMerchant("famousbrand.com"),null);
+  assert.equal(await resolveConnectionMerchant("test","famousbrand.com"),null);
+  await assert.rejects(resolveStore("famousbrand.com"));
+  await prisma.merchantDirectory.update({where:{shop:shops[0]},data:{name:active.name,primaryDomain:active.primaryDomain}});
   await prisma.session.deleteMany({ where: { shop: shops[0] } });
   assert.deepEqual(await findPublishedMerchants(name), []);
   // A reserved fixture and an ordinary store with "test" in its domain.

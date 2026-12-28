@@ -562,8 +562,11 @@ async function settledOrBlocked(
   const linked = refunds.filter((refund) => refund.return?.id === record.returnId);
   if (linked.length === 1) return recordRefund(record.id, linked[0], record);
   const guessed = !!record.refundAttemptedAt && record.refundAttemptedAt.getTime() < MARKS_FROM_PAYMENTS &&
-    !refunds.some((refund) => !(Date.parse(refund.createdAt) < record.createdAt.getTime() - 1000));
-  if (linked.length || refunds.length >= 250 || (record.refundAttemptedAt && !guessed) || record.returnStatus === "PROCESSED")
+    // Allow for clock differences: an old payment must never look like an earlier refund.
+    refunds.every(refund =>
+      Date.parse(refund.createdAt) < record.createdAt.getTime() - REFUND_CLOCK_SKEW_MS
+    );
+  if (linked.length || refunds.length >= 250 || (record.refundAttemptedAt && !guessed) || ["PROCESSED", "CLOSED", "CANCELLED", "DECLINED"].includes(record.returnStatus ?? ""))
     throw new Error("A payment may already have been sent. Check the payments in Shopify. Gooper.io will not send another refund.");
   for (const refund of refunds) {
     // Shopify timestamps can be rounded to a whole second.
@@ -602,11 +605,12 @@ async function settledOrBlocked(
 }
 
 const IDLE_MS = 5 * 60_000;
+const REFUND_CLOCK_SKEW_MS = 5 * 60_000;
 const RECEIPT_READ_FAILED =
   "Could not read the returned items. Try marking them received again.";
 // Before this release, timestamps were backfilled from row updates.
 const MARKS_FROM_PAYMENTS = Date.parse("2026-12-26T18:22:24Z");
-function idle(record: { status: string; updatedAt?: Date; shop?: string }) {
+export function idle(record: { status: string; updatedAt?: Date; shop?: string }) {
   return ["IN_PROGRESS", "RETURN_REQUESTED", "RETURN_OPEN", "RETRYING", "RECEIVING"].includes(record.status) &&
     !!record.updatedAt && record.updatedAt.getTime() <= Date.now() - IDLE_MS;
 }
@@ -838,15 +842,32 @@ export async function retryApprovedReturn(
     }
     const settled = await settledOrBlocked(client, { ...record, returnId }, true);
     if (settled) return settled;
-    if (record.refundTiming === "ON_RECEIPT" && !record.itemReceivedAt)
-      return await prisma.agentReturn.update({
-        where: { id: record.id, status: "RETRYING", refundId: null },
-        data: { status: "AWAITING_ITEM", returnStatus: "OPEN", failureReason: null },
-      });
-    await prisma.agentReturn.update({
-      where: { id: record.id, status: "RETRYING", refundId: null },
-      data: { returnStatus: "OPEN" },
+    const waiting =
+      record.refundTiming === "ON_RECEIPT" && !record.itemReceivedAt;
+    // A webhook may have reported a payment since the row was read. Keep it.
+    const reopened = await prisma.agentReturn.updateMany({
+      where: {
+        id: record.id,
+        status: "RETRYING",
+        refundId: null,
+        OR: [
+          { returnStatus: null },
+          { returnStatus: { in: ["REQUESTED", "OPEN"] } },
+        ],
+      },
+      data: {
+        returnStatus: "OPEN",
+        ...(waiting ? { status: "AWAITING_ITEM", failureReason: null } : {}),
+      },
     });
+    if (reopened.count !== 1)
+      throw new Error(
+        "The return changed during the retry. Gooper.io sent no further refund. Check the payments in Shopify.",
+      );
+    if (waiting)
+      return await prisma.agentReturn.findUniqueOrThrow({
+        where: { id: record.id },
+      });
     return await processApprovedReturn({
       admin: client,
       shop,

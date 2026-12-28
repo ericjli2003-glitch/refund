@@ -104,7 +104,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const sharedHashes = checkout
     .filter((row) => row.shared && !ownHashes.includes(row.hash))
     .map((row) => row.hash);
-  const limited = Array.isArray(orders);
+  // Erasing with no orders listed goes by who the customer is, not by order.
+  const limited =
+    Array.isArray(orders) &&
+    (topic !== "CUSTOMERS_REDACT" || requestedIds.length > 0);
   const inScope = limited ? {orderId:{in:requestedIds}} : {};
   const subjectHashes = [...new Set([...customerIdHashes, ...emailHashes, ...checkoutHashes])];
   const customerSubjectHash = { in: subjectHashes };

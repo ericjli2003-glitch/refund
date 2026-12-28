@@ -3,7 +3,11 @@ import test from "node:test";
 
 import type { ReturnableOrder } from "./automatic-return.server";
 import { merchantLabel } from "./merchant-label.server";
-import { purchaseFollowUp, resolveReturning } from "./return-wording.server";
+import {
+  differentNameNote,
+  purchaseFollowUp,
+  resolveReturning,
+} from "./return-wording.server";
 
 const money = { amount: "14.00", currencyCode: "CAD" };
 const order = (
@@ -182,4 +186,18 @@ test("a displayed title round trips even with a space at the length limit", () =
     resolveReturning([{ product: shown }], [target])[0].orderId,
     target.id,
   );
+});
+
+test("quote names allow omitted accents and displayed title length", () => {
+  assert.equal(
+    differentNameNote([{ product: "Cafe" }], [{ title: "Café" }]),
+    "",
+  );
+  assert.ok(differentNameNote([{ product: "Cafè" }], [{ title: "Café" }]));
+  const title = "Pattern ".repeat(15) + "Tee";
+  assert.equal(
+    differentNameNote([{ product: merchantLabel(title) }], [{ title }]),
+    "",
+  );
+  assert.ok(differentNameNote([{ product: "Lamp" }], [{ title: "Lamp Blue" }]));
 });

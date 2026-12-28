@@ -266,6 +266,20 @@ function sameQuote(a: Quote, b: Quote) {
   );
 }
 
+// A submission record is keyed by its quote ID, so a quote with any record,
+// even a refused one, is spent. Another try needs a new quote and a new yes.
+const quoteRecords = (context: CustomerContext, quoteId: string) =>
+  prisma.agentReturn.findMany({
+    where: {
+      ...owner(context),
+      OR: [
+        { idempotencyKey: quoteId },
+        { idempotencyKey: { startsWith: `${quoteId}:` } },
+      ],
+    },
+    select: { status: true, returnId: true, refundId: true },
+  });
+
 export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
   const bound = readBoundQuote(
     quote.quoteToken,
@@ -290,7 +304,8 @@ export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
   if (
     prior &&
     Date.parse(prior.expiresAt) - Date.now() >= 300_000 &&
-    sameQuote(prior, quote)
+    sameQuote(prior, quote) &&
+    !(await quoteRecords(context, prior.quoteId)).length
   )
     return { ...draft, quote: prior };
   // Compare-and-swap prevents overlapping requests from overwriting each other.
@@ -378,16 +393,7 @@ export async function getReturnSession(context: CustomerContext) {
     (record) => record.status !== "NOT_SUBMITTED",
   );
   const current = draft?.quoteId
-    ? await prisma.agentReturn.findMany({
-        where: {
-          ...owner(context),
-          OR: [
-            { idempotencyKey: draft.quoteId },
-            { idempotencyKey: { startsWith: `${draft.quoteId}:` } },
-          ],
-        },
-        select: { status: true, returnId: true, refundId: true },
-      })
+    ? await quoteRecords(context, draft.quoteId)
     : [];
   const currentSubmission = current.find(
     (record) => record.status !== "NOT_SUBMITTED",
@@ -398,7 +404,7 @@ export async function getReturnSession(context: CustomerContext) {
       current.length <
         ((draft?.quoteSnapshot as Snapshot)?.orders?.length ?? 1));
   const quote =
-    active && draft && !currentSubmission
+    active && draft && !current.length
       ? restoreDraftQuote(draft, context)
       : null;
   return {
