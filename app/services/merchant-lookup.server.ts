@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import { randomUUID } from "node:crypto";
 import { merchantLabel } from "./merchant-label.server";
 import prisma from "../db.server";
@@ -5,6 +6,8 @@ import { publishedDirectory } from "./directory-visibility.server";
 import {
   findPublishedMerchants,
   lookupHost,
+  looksLikeWebsite,
+  ownsWebsite,
   websiteHosts,
   resolveMerchant,
   merchantProfilePath,
@@ -18,6 +21,22 @@ import {
   stoppedDiscovery,
 } from "./merchant-opportunity.server";
 
+const askFirst =
+  "Ask the clarification question and wait for the shopper to answer. Only then use the confirmed store's website or shop key. Do not connect a store, look up orders, or quote a return before confirmation.";
+
+// A store only named like the website that was typed may not be that website.
+function namedLikeWebsite(
+  query: string,
+  profile: { shop: string; primaryDomain: string },
+) {
+  if (!looksLikeWebsite(query)) return false;
+  try {
+    return !ownsWebsite(profile, lookupHost(query));
+  } catch {
+    return true;
+  }
+}
+
 export async function lookupMerchant(query: string, recordFailure = false) {
   const profiles = query.trim() ? await findPublishedMerchants(query) : [];
   if (profiles.length !== 1) {
@@ -30,16 +49,27 @@ export async function lookupMerchant(query: string, recordFailure = false) {
     };
   }
   const { name, shop, primaryDomain } = profiles[0];
+  const merchants = [
+    {
+      name: merchantLabel(name),
+      shop,
+      domain: publicWebsite(primaryDomain),
+      returnPage: appOrigin() + merchantProfilePath(shop),
+    },
+  ];
+  if (namedLikeWebsite(query, profiles[0]))
+    return {
+      status: "confirm_merchant" as const,
+      returnSubmitted: false,
+      refundSubmitted: false,
+      merchants,
+      selectionRequired: true,
+      question: merchantClarificationQuestion(merchants),
+      nextStep: askFirst,
+    };
   return {
     status: "matched" as const,
-    merchants: [
-      {
-        name: merchantLabel(name),
-        shop,
-        domain: publicWebsite(primaryDomain),
-        returnPage: appOrigin() + merchantProfilePath(shop),
-      },
-    ],
+    merchants,
     nextStep:
       "Open the verified merchant returnPage and use start_return only if you have not already stopped this request after a discovery failure.",
   };
@@ -144,8 +174,8 @@ export async function resolveConnectionMerchant(
         name: store.name,
         primaryDomain: store.domain || store.shop,
       };
-    if (/^(https?:\/\/|www\.)/i.test(label))return null;
   }
+  if (looksLikeWebsite(label)) return null;
   const links = await prisma.agentStoreLink.findMany({
     where: { connectionId },
     select: { shop: true },
@@ -162,7 +192,7 @@ export async function resolveConnectionMerchant(
   const active = await installedStores(matches.map((m) => m.shop));
   const eligible = matches.filter((m) => active.has(m.shop));
   if (eligible.length > 1)
-    throw new Error(
+    throw new ShopperError(
       "Several linked stores have that name. Ask for the exact website on the receipt.",
     );
   return eligible[0] ?? null;
@@ -323,6 +353,7 @@ export async function findStore(
   }
   const needsConfirmation =
     found.length > 1 ||
+    namedLikeWebsite(label, found[0]) ||
     found.some(
       ({ matchedBy }) =>
         matchedBy === "similar_name" || matchedBy === "partial_name",
@@ -345,8 +376,7 @@ export async function findStore(
           : ("multiple_matches" as const),
       selectionRequired: true,
       question: merchantClarificationQuestion(merchants),
-      nextStep:
-        "Ask the clarification question and wait for the shopper to answer. Only then use the confirmed store's website or shop key. Do not connect a store, look up orders, or quote a return before confirmation.",
+      nextStep: askFirst,
     };
   }
   return {

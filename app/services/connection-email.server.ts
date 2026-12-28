@@ -10,6 +10,7 @@ import {
   unsealWithRotation,
 } from "./customer-security.server";
 import { adminData, adminFor, type AdminGraphql } from "./shopify-admin.server";
+import { recordAccess } from "./access-log.server";
 import { isWixStore } from "./store-platform.server";
 import { wixApiFor } from "./wix/wix-client.server";
 import { hasWixOrdersForEmail } from "./wix/wix-returns.server";
@@ -46,7 +47,24 @@ export async function hasOrdersForEmail(
   const { orders } = await adminData<{
     orders: { nodes: Array<{ id: string; email: string | null }> };
   }>(client, ORDERS_BY_EMAIL, { query: `email:"${email}"` }, "Shopify could not look up orders.");
-  return orders.nodes.some((order) => order.email?.toLowerCase() === email);
+  const matched = orders.nodes.filter(
+    (order) => order.email?.toLowerCase() === email,
+  );
+  // Lets a later redaction that lists only the order find this address.
+  await Promise.all(
+    matched.map((order) =>
+      recordAccess({
+        shop,
+        actor: "CUSTOMER",
+        source: "ASSISTANT",
+        action: "MATCH_ORDER_EMAIL",
+        subject: emailSubject(email),
+        resource: order.id,
+        recordCount: 1,
+      }),
+    ),
+  );
+  return matched.length > 0;
 }
 
 // Only called with an email already proven by a connection. Keep historical

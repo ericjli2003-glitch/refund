@@ -122,7 +122,10 @@ export async function recordWixRefundCompleted(
     // a single exact per-order Gooper reference after the attempt stopped.
     const candidates = await db.agentReturn.findMany({
       where: {
-        shop, orderId: outcome.orderId, refundId: null, status: "NEEDS_ATTENTION",
+        shop,
+        orderId: outcome.orderId,
+        refundId: null,
+        status: { in: ["NEEDS_ATTENTION", "RESOLVED"] },
       },
       select: { id: true, idempotencyKey: true },
     });
@@ -132,9 +135,16 @@ export async function recordWixRefundCompleted(
     });
     if (matching.length === 1) {
       const repaired = await db.agentReturn.updateMany({
-        where: { id: matching[0].id, shop, orderId: outcome.orderId, refundId: null, status: "NEEDS_ATTENTION" },
+        where: {
+          id: matching[0].id,
+          shop,
+          orderId: outcome.orderId,
+          refundId: null,
+          status: { in: ["NEEDS_ATTENTION", "RESOLVED"] },
+        },
         data: {
-          refundId: outcome.refundId, refundStatus: outcome.refundStatus,
+          refundId: outcome.refundId,
+          refundStatus: outcome.refundStatus,
           status: failed ? "NEEDS_ATTENTION" : "REFUND_RECORDED",
           failureReason: failed ? WIX_REFUND_FAILED_REASON : null,
         },

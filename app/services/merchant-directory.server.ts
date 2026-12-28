@@ -57,12 +57,28 @@ export async function findPublishedMerchants(query = "", page?: number) {
   });
   if (!profiles.length) return [];
   const shops = await installedStores(profiles.map((profile) => profile.shop));
-  return profiles.filter((profile) => shops.has(profile.shop));
+  // The website's own store wins, even uninstalled: a name never stands in for it.
+  const owners = profiles.filter((profile) => ownsWebsite(profile, domain));
+  return (owners.length ? owners : profiles).filter((profile) =>
+    shops.has(profile.shop),
+  );
 }
+
+export const ownsWebsite = (
+  profile: { shop: string; primaryDomain: string },
+  host: string | null,
+) =>
+  host !== null &&
+  (profile.shop === host || websiteHosts(host).includes(profile.primaryDomain));
 
 // Normalize a typed website for lookup only. Never fetch the supplied URL.
 export const lookupHost = (value: string) =>
   merchantHost(value.trim().replace(/^http:\/\//i, "https://"));
+// "famousbrand.com" is a website; "J.Crew" and "Dr.Martens" are names.
+export const looksLikeWebsite = (value: string) =>
+  /^(?:https?:\/\/|www\.)|^\S+\.(?:com|net|org|shop|store|online|site|[a-z]{2})\.?\/?$/i.test(
+    value.normalize("NFKC").trim(),
+  );
 export function websiteHosts(host: string) {
   if (/(?:^|\.)(?:myshopify|wixsite)\.com$/.test(host)) return [host];
   return [host, host.startsWith("www.") ? host.slice(4) : "www." + host];
@@ -177,16 +193,22 @@ export async function syncMerchantDirectory(
     formerAliases,
     verifiedAt: new Date(),
   };
-  const persist = (domain:string) => prisma.merchantDirectory.upsert({
-    where: { shop },
-    // New installations are listed by default. Updates never change the
-    // merchant's listing choice.
-    create: { shop, ...data,primaryDomain:domain },
-    update: {...data,primaryDomain:domain},
-  });
-  const profile=await persist(primaryDomain).catch((error:unknown)=>{
-    if(primaryDomain===shop || (error as {code?:string})?.code!=="P2002") throw error;
-    return persist(shop);
+  // A current, authenticated Shopify primary domain supersedes stale directory
+  // mappings, including the www alias. Never reassign a platform store key.
+  const hosts = websiteHosts(primaryDomain);
+  const domain = hosts.length === 1 ? shop : primaryDomain;
+  const profile = await prisma.$transaction(async (tx) => {
+    if (domain !== shop) {
+      await tx.$executeRaw`UPDATE "MerchantDirectory" SET "primaryDomain" = "shop"
+        WHERE "shop" <> ${shop} AND "primaryDomain" = ANY(${hosts}::text[])
+          AND "primaryDomain" <> "shop"`;
+    }
+    const fields = { ...data, primaryDomain: domain };
+    return tx.merchantDirectory.upsert({
+      where: { shop },
+      create: { shop, ...fields },
+      update: fields,
+    });
   });
   return { ...profile, currencyCode: info.currencyCode };
 }
@@ -228,7 +250,11 @@ export async function resolveMerchant(value: string) {
   try {
     host = lookupHost(value);
   } catch {
-    if (/[@\\\p{Cc}\p{Cf}]|:\/\/|[?%_]/u.test(value) || value.length > 120)
+    if (
+      /[@\\\p{Cc}\p{Cf}]|:\/\/|[?%_]/u.test(value) ||
+      value.length > 120 ||
+      looksLikeWebsite(value)
+    )
       return null;
     const matches = await findPublishedMerchants(value);
     if (matches.length !== 1) return null;

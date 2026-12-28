@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { ReturnableOrder } from "./automatic-return.server";
-import { purchaseFollowUp, resolveReturning } from "./return-wording.server";
+import { merchantLabel } from "./merchant-label.server";
+import {
+  differentNameNote,
+  purchaseFollowUp,
+  resolveReturning,
+} from "./return-wording.server";
 
 const money = { amount: "14.00", currencyCode: "CAD" };
 const order = (
@@ -149,4 +154,50 @@ test("purchase selection uses the complete list",()=>{
   lines.lineItems={nodes:[{id:"other",presentmentTitle:"Copper Pan"}]};
   assert.throws(()=>resolveReturning([{product:"Copper Pan"}],[lines]),/not returnable/);
   assert.equal(purchaseFollowUp([{orderName:"#5",processedAt:"today",items:[{title:"Copper Pan Set"}]}],"Copper Pan").selectionRequired,true);
+});
+
+test("repeat purchases respect the selected order and the store window", () => {
+  const older = order("7", "#1007", [["77", "Blue Mug"]]);
+  const pair = [older, ORDERS[1]];
+  const item = [{ product: "Blue Mug" }];
+  assert.equal(
+    resolveReturning(item, pair, (o) => o !== older)[0].orderId,
+    ORDERS[1].id,
+  );
+  assert.throws(
+    () => resolveReturning(item, pair, () => false),
+    /None of those purchases/,
+  );
+  assert.throws(() => resolveReturning(item, pair), /More than one/);
+  older.lineItems = { nodes: [], pageInfo: { hasNextPage: true } };
+  assert.throws(() => resolveReturning(item, pair), /too many items/);
+  assert.equal(
+    resolveReturning([{ ...item[0], order: "1002" }], pair)[0].orderId,
+    ORDERS[1].id,
+  );
+});
+
+test("a displayed title round trips even with a space at the length limit", () => {
+  const full = "A".repeat(79) + " Shirt";
+  const shown = merchantLabel(full);
+  const target = order("8", "#1008", [["88", full]]);
+  assert.equal(shown, merchantLabel(shown));
+  assert.equal(
+    resolveReturning([{ product: shown }], [target])[0].orderId,
+    target.id,
+  );
+});
+
+test("quote names allow omitted accents and displayed title length", () => {
+  assert.equal(
+    differentNameNote([{ product: "Cafe" }], [{ title: "Café" }]),
+    "",
+  );
+  assert.ok(differentNameNote([{ product: "Cafè" }], [{ title: "Café" }]));
+  const title = "Pattern ".repeat(15) + "Tee";
+  assert.equal(
+    differentNameNote([{ product: merchantLabel(title) }], [{ title }]),
+    "",
+  );
+  assert.ok(differentNameNote([{ product: "Lamp" }], [{ title: "Lamp Blue" }]));
 });

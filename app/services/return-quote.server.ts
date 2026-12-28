@@ -130,12 +130,13 @@ export function basketFromInput(
   input: unknown,
   available: ReturnableOrder[] = [],
   shop = "",
+  inWindow?: (order: ReturnableOrder) => boolean,
 ): OrderSelection[] {
   const raw = parseQuoteInput(input);
   const orders =
     raw.orders ??
     (raw.returning
-      ? resolveReturning(raw.returning, available)
+      ? resolveReturning(raw.returning, available, inWindow)
       : [{ orderId: raw.orderId!, items: raw.items! }]);
   checkPlatformIds(orders, shop);
   if (orders.length > MAX_ORDERS)
@@ -287,12 +288,20 @@ export async function createReturnQuote(
   // Resolved against the customer's own orders, so a product name can only
   // ever mean something they actually bought.
   const policy = await effectivePolicy(shop,await prisma.storePolicy.findUnique({ where: { shop } }));
-  const selections = basketFromInput(parsed, orders, shop);
+  const selections = basketFromInput(
+    parsed,
+    orders,
+    shop,
+    (order) =>
+      !policy?.automaticRefundsEnabled ||
+      Date.now() - Date.parse(order.processedAt) <=
+        policy.returnWindowDays * 86_400_000,
+  );
   // Installing Gooper.io enables estimates. Automatic payment authorization is
   // separate and is still rechecked by the submission service.
-  const submissionAvailable = Boolean(
-    policy?.automaticRefundsEnabled && !parsed.checkOnly,
-  );
+  // A price check follows the same rules, so it never prices a refund the store can't make.
+  const refundsOn = Boolean(policy?.automaticRefundsEnabled);
+  const submissionAvailable = refundsOn && !parsed.checkOnly;
   const refundTiming = refundTimingOf(policy?.refundTiming);
   const priced = [];
   for (const selection of selections) {
@@ -348,7 +357,7 @@ export async function createReturnQuote(
       order,
       selection.items,
     );
-    if (submissionAvailable || isWixStore(shop))
+    if (refundsOn || isWixStore(shop))
       await checkPayment(
         shop,
         order.id,
@@ -385,16 +394,12 @@ export async function createReturnQuote(
 
   const expectedRefund = addMoney(priced.map((entry) => entry.expectedRefund));
   const policyAmount = addMoney(priced.map((entry) => entry.policyAmount));
-  if (
-    submissionAvailable &&
-    policy &&
-    policyAmount.currencyCode !== policy.currencyCode
-  )
+  if (refundsOn && policy && policyAmount.currencyCode !== policy.currencyCode)
     throw new ShopperError(
       `This store's automatic-refund policy is configured for ${policy.currencyCode}, but its Shopify currency is ${policyAmount.currencyCode}. Nothing was submitted.`,
     );
   if (
-    submissionAvailable &&
+    refundsOn &&
     policy &&
     moneyIsAbove(policyAmount.amount, policy.maxAutoRefundAmount)
   ) {
@@ -457,7 +462,9 @@ export async function createReturnQuote(
     expiresAt: new Date(quote.expiresAt).toISOString(),
     nextStep: submissionAvailable
       ? "Show the exact items, quantities, any return fees, refund amount and refund timing to the customer. Submit only after their explicit confirmation."
-      : "This is a quote only. Contact the merchant to approve and complete the return. No return request has been sent and this estimate does not establish approval under the merchant's policy.",
+      : refundsOn
+        ? "This was a price check. Nothing was submitted. To return it, request a new quote and confirm it."
+        : "This is a quote only. Contact the merchant to approve and complete the return. No return request has been sent and this estimate does not establish approval under the merchant's policy.",
     paymentMethod: !submissionAvailable
       ? "Estimate only. No refund has been issued."
       : refundTiming === "ON_RECEIPT"
@@ -476,7 +483,9 @@ export async function createReturnQuote(
         ? isWixStore(shop)
           ? "A return is opened for each order after confirmation."
           : "A return is opened for each order after confirmation. The store may add return shipping labels in Shopify."
-        : "Contact the merchant for return approval. No shipping label has been created.") +
+        : refundsOn
+          ? "No return has been opened and no shipping label has been created."
+          : "Contact the merchant for return approval. No shipping label has been created.") +
       instructions,
   };
 }
@@ -495,7 +504,10 @@ export function chatQuoteNextStep(
       submissionAvailable: false,
       needsConfirmation: false,
       nextStep:
-        "Show the estimate, fees and timing. No refund has been sent. Stop without asking for confirmation.",
+        "Show the estimate, fees and timing. No refund has been sent. Stop without asking for confirmation." +
+        (canSubmit
+          ? " If the shopper later asks to return it, call quote_return again without checkOnly, show that quote and ask for a yes."
+          : " To return it, the shopper uses the store's returns page or contacts the store."),
     };
   return {
     returnSubmitted: false,
@@ -506,7 +518,7 @@ export function chatQuoteNextStep(
       ? canSubmit
         ? 'State that this is a quote and no refund has been sent. Explain it conversationally, never as JSON or a code block. For one item, say something like: "Your estimated refund for [item] from [store] is [amount and currency]. No refund has been sent. Want me to go ahead?" State any fees and whether the refund would be issued on submission or after the store receives the item. Do not promise an arrival date unless provided. For several items, use a short list grouped by order, then the total and one question. If they only asked to check or said not to submit, stop without asking for confirmation. After a clear yes to an eligible return, briefly say you\'re submitting the return and call confirm_return. Ask nothing else.'
         : "Show the expected refund, currency, items and any fees as a quote only. No return was submitted and no refund has been sent. The shopper must use the store's returns page or contact the store to continue. Do not ask to confirm or offer to submit in chat."
-      : "This is a quote only: no return was submitted and no refund has been sent. Nothing was queued for review. The customer can contact the store directly. Share the store's return instructions or policy when provided and stop. Do not call confirm_return.",
+      : "This is a quote only: no return was submitted and no refund has been sent. Nothing was queued for review. If this was only a price check and the shopper now wants to return it, request a new quote without checkOnly. Otherwise the customer can contact the store directly. Share the store's return instructions or policy when provided and stop. Do not call confirm_return.",
   };
 }
 
@@ -664,7 +676,7 @@ export async function submitReturnQuote(
     );
   if (!quote.submissionAvailable)
     throw new ShopperError(
-      "This estimate cannot submit a return or refund. Contact the merchant for approval.",
+      "This quote was an estimate only, so nothing was submitted. Request a new quote without checkOnly, show it and ask for a yes. If that is also an estimate only, suggest contacting the store.",
     );
   const replay = await replaySavedQuote(
     { shop, customerSubjectHash },

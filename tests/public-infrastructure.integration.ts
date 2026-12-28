@@ -13,7 +13,10 @@ import {
   refreshInstalledMerchants,
   runMerchantMaintenance,
 } from "../app/services/merchant-maintenance.server";
-import { syncMerchantDirectory } from "../app/services/merchant-directory.server";
+import {
+  findPublishedMerchants,
+  syncMerchantDirectory,
+} from "../app/services/merchant-directory.server";
 import {
   createPublicRateLimiter,
   publicRatePolicy,
@@ -254,6 +257,35 @@ test("public infrastructure enforces shared limits and maintains installed merch
           where: { shop: shops[0] },
         });
         assert.equal(policy.maxAutoRefundAmount, "12.00");
+        const transferred = profile.primaryDomain;
+        await prisma.merchantDirectory.update({
+          where: { shop: shops[0] },
+          data: { discoveryPublished: true, aliases: [transferred] },
+        });
+        const migrated = await syncMerchantDirectory(shops[2], {
+          graphql: async () =>
+            Response.json({
+              data: {
+                shop: {
+                  myshopifyDomain: shops[2],
+                  name: "New location",
+                  currencyCode: "CAD",
+                  primaryDomain: { host: "www." + transferred },
+                },
+              },
+            }),
+        } as Parameters<typeof syncMerchantDirectory>[1]);
+        assert.equal(migrated.primaryDomain, "www." + transferred);
+        for (const host of [transferred, "www." + transferred])
+          assert.deepEqual(
+            (await findPublishedMerchants(host)).map((r) => r.shop),
+            [shops[2]],
+          );
+        const old = await prisma.merchantDirectory.findUniqueOrThrow({
+          where: { shop: shops[0] },
+        });
+        assert.equal(old.primaryDomain, shops[0]);
+        assert.equal(old.discoveryPublished, true);
         assert.equal(policy.automaticRefundsEnabled, false);
       } finally {
         await prisma.session.deleteMany({

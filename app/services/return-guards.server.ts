@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { ShopperError } from "./shopper-error.server";
 
 export type RequestedItem = {
   lineItemId: string;
@@ -8,11 +9,15 @@ export type RequestedItem = {
 // Shopify turned a return request down before creating a return, so nothing
 // was submitted and the customer can try again.
 export class ReturnNotCreatedError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "ReturnNotCreatedError";
   }
 }
+
+// The same refusal, with a reason that is ours and safe to show.
+export const notCreated = (reason: string) =>
+  new ReturnNotCreatedError(reason, { cause: new ShopperError(reason) });
 
 function normalizedItems(items: RequestedItem[]) {
   // JSONB does not preserve object-key order. Canonicalize fields as well as
@@ -65,12 +70,12 @@ export function refundFromReturnTotal(total: {
     !/^-?\d+(\.\d+)?$/.test(total.amount) ||
     !Number.isFinite(Number(total.amount))
   ) {
-    throw new Error(
+    throw new ShopperError(
       "Shopify did not return a valid refund amount. Nothing was submitted.",
     );
   }
   if (Number(total.amount) >= 0) {
-    throw new Error(
+    throw new ShopperError(
       `Shopify calculated a return balance of ${total.amount} ${total.currencyCode}, with no money owed back to you. Nothing was submitted.`,
     );
   }

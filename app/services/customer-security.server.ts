@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import {
   createCipheriv,
   createDecipheriv,
@@ -120,7 +121,8 @@ export function signQuote(payload: unknown) {
 }
 
 export function verifyQuoteSignature(token: string): unknown {
-  if (token.length > 32_000) throw new Error("Invalid return quote.");
+  if (token.length > 32_000)
+    throw new ShopperError("Invalid return quote. Request a new quote.");
   const [body, signature, extra] = token.split(".");
   if (
     !body ||
@@ -135,7 +137,7 @@ export function verifyQuoteSignature(token: string): unknown {
       ),
     )
   ) {
-    throw new Error("Invalid return quote. Request a new quote.");
+    throw new ShopperError("Invalid return quote. Request a new quote.");
   }
   return JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
 }

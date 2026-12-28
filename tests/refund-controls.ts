@@ -4,7 +4,10 @@ import {
   returnPage,
   describeRows,
 } from "../app/services/merchant-returns.server";
-import { canResolveReturn } from "../app/services/automatic-return.server";
+import {
+  canResolveReturn,
+  retryApprovedReturn,
+} from "../app/services/automatic-return.server";
 import { getReturnSession } from "../app/services/return-draft.server";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -46,6 +49,8 @@ export async function checkRefundControls(shop: string, other: string) {
   const admin = {
     async graphql(query: string) {
       calls++;
+      if (query.includes("DashboardOrders"))
+        return Response.json({ data: { nodes: [] } });
       if (query.includes("RefundMerchantDomain"))
         return Response.json({
           data: {
@@ -152,7 +157,12 @@ export async function checkRefundControls(shop: string, other: string) {
       updatedAt: stopped.updatedAt,
     });
     await stop(page(off));
-    assert.deepEqual(await policy(), stopped);
+    const stoppedAgain = await policy();
+    assert.deepEqual(stoppedAgain, {
+      ...stopped,
+      updatedAt: stoppedAgain.updatedAt,
+    });
+    assert.ok(stoppedAgain.updatedAt > stopped.updatedAt);
     assert.equal((await status(page())).enabled, false);
     assert.equal(calls, priorCalls);
     assert.deepEqual(await otherPolicy(), untouched);
@@ -288,6 +298,19 @@ export async function checkRefundControls(shop: string, other: string) {
       ).rows.length,
       2,
     );
+    await prisma.agentReturn.update({
+      where: { id: recent.rows[0].id },
+      data: { archivedAt: new Date() },
+    });
+    const remaining = await returnPage(
+      shop,
+      false,
+      new URL(recent.paging.next!, "https://refund.test"),
+    );
+    assert.equal(remaining.rows.length, 2);
+    assert.ok(
+      remaining.rows.every((row) => !recent.rows.some((r) => r.id === row.id)),
+    );
     const query = await returnPage(
       shop,
       false,
@@ -304,7 +327,7 @@ export async function checkRefundControls(shop: string, other: string) {
                   nodes: [
                     {
                       id: testData[1].orderId,
-                      customer: { displayName: "Example" },
+                      createdAt: new Date().toISOString(),
                       lineItems: { nodes: [{ id: "l", name: "Shirt" }] },
                     },
                   ],
@@ -334,7 +357,26 @@ export async function checkRefundControls(shop: string, other: string) {
       query.rows,
     );
     assert.deepEqual(detail.products, ["2 × Shirt"]);
-    assert.equal(detail.customer, "Example");
+    const placed = new Date("2026-01-01T12:00:00Z");
+    const [waiting] = await describeRows(
+      {
+        graphql: async () =>
+          Response.json({
+            data: {
+              nodes: [
+                {
+                  id: query.rows[0].orderId,
+                  createdAt: placed.toISOString(),
+                  lineItems: { nodes: [] },
+                },
+              ],
+            },
+          }),
+      },
+      [{ ...query.rows[0], refundId: null, status: "AWAITING_ITEM" }],
+    );
+    assert.equal(waiting.receiveBy, "2026-03-02T12:00:00.000Z");
+    assert.equal("customer" in detail, false);
     assert.equal(detail.refundStatus, "SUCCESS");
     const subject = { shop, customerSubjectHash: "newer" };
     assert.equal((await getReturnSession(subject)).submissions.length, 11);
@@ -343,6 +385,108 @@ export async function checkRefundControls(shop: string, other: string) {
         .submissions.length,
       12,
     );
+    const pausedAt = new Date(Date.now() - 6 * 60_000);
+    const pausedRefund = await prisma.agentReturn.create({
+      data: {
+        ...testData[0],
+        idempotencyKey: randomUUID(),
+        status: "RETURN_OPEN",
+        refundStatus: null,
+        orderName: "#paused",
+        returnStatus: "OPEN",
+        returnId: "gid://shopify/Return/98",
+        updatedAt: pausedAt,
+        failureReason: "Shopify is temporarily busy.",
+        createdAt: pausedAt,
+      },
+    });
+    await prisma.agentReturn.createMany({
+      data: Array.from({ length: 25 }, (_, index) => ({
+        ...testData[0],
+        idempotencyKey: randomUUID(),
+        status: "AWAITING_ITEM",
+        refundStatus: null,
+        orderName: "#waiting" + index,
+        createdAt: new Date(),
+      })),
+    });
+    const top = (await dashboard(page())).agentReturns[0];
+    assert.equal(top.id, pausedRefund.id);
+    assert.equal(top.stuck, true);
+    assert.equal(top.retryable, true);
+
+    for (const refundTiming of ["ON_RECEIPT", "IMMEDIATE"]) {
+      const row = await prisma.agentReturn.create({
+        data: {
+          ...testData[0],
+          idempotencyKey: randomUUID(),
+          refundStatus: null,
+          refundTiming,
+          returnId: randomUUID(),
+          returnStatus: "OPEN",
+        },
+      });
+      const operations: string[] = [];
+      await assert.rejects(
+        retryApprovedReturn(shop, row.id, {
+          graphql: async (query) => {
+            if (query.includes("OrderRefundsForReturn")) {
+              operations.push("history");
+              return Response.json({ data: { order: { refunds: [] } } });
+            }
+            if (query.includes("ReturnStatusForRetry")) {
+              operations.push("read");
+              await prisma.agentReturn.update({
+                where: { id: row.id },
+                data: { returnStatus: "PROCESSED" },
+              });
+              return Response.json({
+                data: {
+                  return: { status: "OPEN", order: { id: row.orderId } },
+                },
+              });
+            }
+            throw new Error("Unexpected write");
+          },
+        }),
+        /changed during the retry/,
+      );
+      assert.deepEqual(operations, ["history", "read"]);
+      const kept = await prisma.agentReturn.findUniqueOrThrow({
+        where: { id: row.id },
+      });
+      assert.equal(kept.returnStatus, "PROCESSED");
+      assert.equal(kept.status, "NEEDS_ATTENTION");
+      assert.equal(kept.refundAttemptedAt, null);
+    }
+    const resolved = await prisma.agentReturn.create({
+      data: {
+        ...testData[0],
+        status: "RESOLVED",
+        archivedAt: new Date(),
+        idempotencyKey: randomUUID(),
+      },
+    });
+    const undo = new FormData();
+    undo.set("intent", "reopenReturn");
+    undo.set("agentReturnId", resolved.id);
+    const result = await save(page(undo, "/app?archived=1&page=2"));
+    assert.ok(redirected("/app")(result));
+    assert.equal(
+      (
+        await prisma.agentReturn.findUniqueOrThrow({
+          where: { id: resolved.id },
+        })
+      ).archivedAt,
+      null,
+    );
+    const last = await returnPage(
+      shop,
+      true,
+      new URL("https://refund.test/app?archived=1&page=2"),
+    );
+    assert.equal(last.rows.length, 0);
+    assert.ok(last.paging.previous);
     const stamp = new Date();
     await prisma.agentReturn.createMany({
       data: [

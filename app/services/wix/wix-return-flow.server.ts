@@ -1,6 +1,8 @@
+import { Prisma } from "@prisma/client";
 import prisma from "../../db.server";
 import type { Money } from "../automatic-return.server";
 import { ReturnNotCreatedError, type RequestedItem } from "../return-guards.server";
+import { refusedReturn } from "../shopper-error.server";
 import type { WixApi } from "./wix-api.server";
 import { wixApiFor } from "./wix-client.server";
 import * as wixReturns from "./wix-returns.server";
@@ -112,6 +114,15 @@ export async function submitWixReturn({
     where: { id: record.id },
     data: { returnId, status: "RETURN_OPEN", returnStatus: "OPEN" },
   });
+  // Only while this request still owns the return: a merchant's Retry may have
+  // taken over a stalled one, and what it saved must stand.
+  const settle = (data: Prisma.AgentReturnUpdateInput) =>
+    prisma.agentReturn.update({ where: { id: record.id, refundId: null, status: "RETURN_OPEN" }, data })
+      .catch((error: unknown) => {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return null;
+        throw error;
+      });
+  const current = () => prisma.agentReturn.findUniqueOrThrow({ where: { id: record.id } });
   try {
     const client = api ?? (await wixApiFor(record.shop));
     // This return's record now counts against the order, so a second
@@ -126,18 +137,13 @@ export async function submitWixReturn({
       client,
     );
     if (record.refundTiming === "ON_RECEIPT")
-      return await prisma.agentReturn.update({
-        where: { id: record.id },
-        data: { status: "AWAITING_ITEM" },
-      });
+      return (await settle({ status: "AWAITING_ITEM" })) ?? (await current());
     return await refund(client, record, items, confirmed, false, deps);
   } catch (error) {
     // A clear refusal moved no money, so the customer can confirm again.
     // Anything else may have refunded, so the merchant checks first.
     const refused = error instanceof ReturnNotCreatedError;
-    await prisma.agentReturn.update({
-      where: { id: record.id },
-      data: refused
+    const saved = await settle(refused
         ? {
             status: "NOT_SUBMITTED",
             returnId: null,
@@ -147,12 +153,10 @@ export async function submitWixReturn({
         : {
             status: "NEEDS_ATTENTION",
             failureReason: errorText(error, "Unknown Wix refund error."),
-          },
-    });
+          });
+    if (!saved) return current();
     if (refused)
-      throw new Error(
-        `Nothing was submitted and no refund was issued: ${errorText(error, "Wix didn't accept the refund")} It's safe to confirm again once that's sorted out, or the customer can contact the store.`,
-      );
+      throw refusedReturn(error);
     throw error;
   }
 }

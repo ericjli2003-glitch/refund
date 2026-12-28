@@ -262,7 +262,7 @@ test("removal clears exactly what a Shopify uninstall clears, with the Wix insta
   const expected = shopifyTables.map((table) => (table === "session" ? "wixInstallation" : table));
 
   const deleted: [string, unknown][] = [];
-  for (const table of expected)
+  for (const table of new Set(expected))
     mockDelegate(t, Reflect.get(prisma, table) as object, "deleteMany", async (args: unknown) => {
       deleted.push([table, args]);
       return { count: 0 };
@@ -272,6 +272,7 @@ test("removal clears exactly what a Shopify uninstall clears, with the Wix insta
   await removeWixSite(shop);
   assert.equal(transaction.mock.callCount(), 1);
   assert.deepEqual(deleted.map(([table]) => table), expected);
+  let emailDeletes = 0;
   for (const [table, args] of deleted)
     assert.deepEqual(
       args,
@@ -280,7 +281,16 @@ test("removal clears exactly what a Shopify uninstall clears, with the Wix insta
           table === "merchantOpportunity"
             ? { knownShop: shop }
             : table === "connectionEmail"
-              ? { sourceShop: shop }
+              ? emailDeletes++ === 0
+                ? { sourceShop: shop }
+                : {
+                    source: "CHAT",
+                    sourceShop: null,
+                    AND: [
+                      { storeLinks: { some: { shop } } },
+                      { storeLinks: { none: { shop: { not: shop } } } },
+                    ],
+                  }
               : { shop },
       },
       table,

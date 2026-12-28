@@ -1110,6 +1110,18 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
     assert.equal(await prisma.webhookReceipt.count({ where: { id: event } }), 1);
     const status = await (await portal("status")).json();
     assert.ok(status.session.submissions.some((record: { message: string }) => /bank may still take time/.test(record.message)));
+    const paid = records.find((row) => row.refundStatus === "SUCCESS")!;
+    await prisma.agentReturn.update({
+      where: { id: paid.id },
+      data: { archivedAt: new Date() },
+    });
+    await webhook("failure");
+    const flagged = await prisma.agentReturn.findUniqueOrThrow({
+      where: { id: paid.id },
+    });
+    assert.equal(flagged.archivedAt, null);
+    assert.equal(flagged.status, "NEEDS_ATTENTION");
+    assert.equal(flagged.refundStatus, "FAILED");
   });
   await t.test("on-receipt confirmation opens the return without processing a payment",async()=>{
     await prisma.storePolicy.update({where:{shop},data:{refundTiming:"ON_RECEIPT"}});

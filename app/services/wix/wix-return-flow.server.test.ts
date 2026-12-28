@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import prisma from "../../db.server";
 import { receiveReturnedItems } from "../automatic-return.server";
-import { ReturnNotCreatedError } from "../return-guards.server";
+import { notCreated, ReturnNotCreatedError } from "../return-guards.server";
 import { resetWixTokenCache } from "./wix-client.server";
 import type { WixApi } from "./wix-api.server";
 import {
@@ -66,7 +66,9 @@ function fakeDeps(
     },
     assertWixUnitsFree: async () => {
       if (unitsTaken)
-        throw new ReturnNotCreatedError("Some of these items are already part of another return.");
+        throw notCreated(
+          "Some of these items are already part of another return.",
+        );
     },
   };
   return { deps, refunds, restocks };

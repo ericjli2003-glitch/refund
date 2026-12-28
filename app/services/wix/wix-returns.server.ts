@@ -1,3 +1,4 @@
+import { ShopperError } from "../shopper-error.server";
 import { createHash } from "node:crypto";
 import prisma from "../../db.server";
 import type {
@@ -5,7 +6,11 @@ import type {
   ReturnCalculation,
   ReturnableOrder,
 } from "../automatic-return.server";
-import { ReturnNotCreatedError, type RequestedItem } from "../return-guards.server";
+import {
+  notCreated,
+  ReturnNotCreatedError,
+  type RequestedItem,
+} from "../return-guards.server";
 import { isWixStore, storeInstallation } from "../store-platform.server";
 import {
   FINAL_SALE_COLLECTION_LIMIT,
@@ -106,7 +111,7 @@ async function confirmedRules(shop: string) {
     storeInstallation(shop),
   ]);
   if (!policy || !installed || !verifiedLinksAllowed(policy, installed.scope))
-    throw new Error(
+    throw new ShopperError(
       "This store hasn't set up returns through assistants, so this one can't be done in chat. The customer can use the store's own returns page. Nothing was submitted.",
     );
   return policy;
@@ -123,7 +128,9 @@ const SCALE = 1_000_000n;
 function units(amount: string | null | undefined) {
   const match = (amount ?? "").trim().match(/^(-?)(\d+)(?:\.(\d{1,6}))?$/);
   if (!match)
-    throw new Error(`Wix returned an invalid amount. ${NOTHING_SUBMITTED}`);
+    throw new ShopperError(
+      `Wix returned an invalid amount. ${NOTHING_SUBMITTED}`,
+    );
   const value = BigInt(match[2]) * SCALE + BigInt((match[3] ?? "").padEnd(6, "0"));
   return match[1] ? -value : value;
 }
@@ -414,7 +421,8 @@ async function returnableOrders(
 }
 
 function checkedEmail(email: string) {
-  if (!EMAIL.test(email)) throw new Error("This store link has an invalid email.");
+  if (!EMAIL.test(email))
+    throw new ShopperError("This store link has an invalid email.");
   return email;
 }
 
@@ -452,7 +460,9 @@ export async function hasWixOrdersForEmail(shop: string, email: string, api: Wix
 function checkItems(order: ReturnableOrder, items: RequestedItem[]) {
   const seen = new Set<string>();
   if (!items.length)
-    throw new Error("The selected item or quantity is not currently returnable.");
+    throw new ShopperError(
+      "The selected item or quantity is not currently returnable.",
+    );
   for (const item of items) {
     const node = order.returnInformation.returnableLineItems.nodes.find(
       (entry) => entry.lineItem.id === item.lineItemId,
@@ -464,7 +474,9 @@ function checkItems(order: ReturnableOrder, items: RequestedItem[]) {
       item.quantity < 1 ||
       item.quantity > node.quantity
     )
-      throw new Error("The selected item or quantity is not currently returnable.");
+      throw new ShopperError(
+        "The selected item or quantity is not currently returnable.",
+      );
     seen.add(item.lineItemId);
   }
 }
@@ -492,16 +504,21 @@ async function quote(
   const currencyCode =
     order.returnInformation.returnableLineItems.nodes[0]?.lineItem.currentTotalPrice
       .currencyCode;
-  if (!currencyCode) throw new Error(`Wix did not say which currency this order used. ${NOTHING_SUBMITTED}`);
+  if (!currencyCode)
+    throw new ShopperError(
+      `Wix did not say which currency this order used. ${NOTHING_SUBMITTED}`,
+    );
   const digits = currencyDigits(currencyCode);
   const shipping = units(rules.returnShippingFee);
   if (shipping > 0n && currencyCode !== rules.currencyCode)
-    throw new Error(
+    throw new ShopperError(
       `This order was paid in ${currencyCode}, but the store's return shipping fee is set in ${rules.currencyCode}. Gooper.io can't quote this return in chat, so the customer can use the store's own returns page or contact the store. ${NOTHING_SUBMITTED}`,
     );
   const percent = units(rules.restockingFeePercent);
   if (percent < 0n || percent > 100n * SCALE)
-    throw new Error(`The store's restocking fee isn't set up correctly. ${NOTHING_SUBMITTED}`);
+    throw new ShopperError(
+      `The store's restocking fee isn't set up correctly. ${NOTHING_SUBMITTED}`,
+    );
 
   const result = await api<{
     available?: boolean;
@@ -517,7 +534,7 @@ async function quote(
   });
   const lines = result.calculatedRefundItems?.lineItems ?? [];
   if (result.available !== true || !lines.length)
-    throw new Error(
+    throw new ShopperError(
       `The store can't refund these items right now, so this return can't be done in chat. The customer can contact the store. ${NOTHING_SUBMITTED}`,
     );
   const quantities = new Map<string, number>();
@@ -525,7 +542,10 @@ async function quote(
   let lineTotal = 0n;
   for (const line of lines) {
     const id = line.item?.lineItemId;
-    if (!id) throw new Error(`Wix could not calculate this return. ${NOTHING_SUBMITTED}`);
+    if (!id)
+      throw new ShopperError(
+        `Wix could not calculate this return. ${NOTHING_SUBMITTED}`,
+      );
     quantities.set(id, (quantities.get(id) ?? 0) + (line.item?.quantity ?? 0));
     const discounted =
       units(line.summary?.subtotal?.amount ?? "0") -
@@ -538,13 +558,15 @@ async function quote(
     quantities.size !== items.length ||
     items.some((item) => quantities.get(item.lineItemId) !== item.quantity)
   )
-    throw new Error(`Wix could not calculate this return. ${NOTHING_SUBMITTED}`);
+    throw new ShopperError(
+      `Wix could not calculate this return. ${NOTHING_SUBMITTED}`,
+    );
   const credit = result.summary?.total?.amount
     ? units(result.summary.total.amount)
     : lineTotal;
   const refund = credit - restocking - shipping;
   if (credit <= 0n || refund <= 0n)
-    throw new Error(
+    throw new ShopperError(
       `After the store's return fees, this return wouldn't give any money back, so it can't be done in chat. The customer can contact the store. ${NOTHING_SUBMITTED}`,
     );
   const money = (value: bigint) => ({ amount: decimal(value, digits), currencyCode });
@@ -650,7 +672,7 @@ function assertNoStoredValuePayments(transactions: OrderTransactions) {
         (payment.membershipPaymentDetails && !payment.membershipPaymentDetails.voided),
     )
   )
-    throw new ReturnNotCreatedError(
+    throw notCreated(
       `This order was paid partly with a gift card or membership, so the store needs to handle this refund itself. The customer can contact the store. ${NOTHING_SUBMITTED}`,
     );
 }
@@ -695,7 +717,10 @@ async function getOrder(api: WixApi, orderId: string) {
     "GET",
     `/ecom/v1/orders/${encodeURIComponent(orderId)}`,
   );
-  if (!order?.id) throw new Error(`Wix could not find this order. ${NOTHING_SUBMITTED}`);
+  if (!order?.id)
+    throw new ShopperError(
+      `Wix could not find this order. ${NOTHING_SUBMITTED}`,
+    );
   return order;
 }
 
@@ -719,7 +744,7 @@ function splitAcross(
     remaining -= part;
   }
   if (remaining > 0n)
-    throw new ReturnNotCreatedError(
+    throw notCreated(
       `The store's payment provider can't refund this amount to the original payment right now. The customer can contact the store. ${NOTHING_SUBMITTED}`,
     );
   return parts;
@@ -729,7 +754,10 @@ function splitAcross(
 // anything, so any failure means no refund was made.
 export async function checkWixPayment(api:WixApi, orderId:string, amount:Money){
   const transactions=await orderTransactionsOf(api,orderId);
-  if(!transactions.payments?.length) throw new Error("The original payment is unavailable.");
+  if (!transactions.payments?.length)
+    throw new ShopperError(
+      `This order's original payment can't be verified for an automatic refund. Contact the store. ${NOTHING_SUBMITTED}`,
+    );
   assertNoStoredValuePayments(transactions);
   const available=await getRefundability(api,orderId);
   splitAcross(refundablePayments(available),units(amount.amount),currencyDigits(amount.currencyCode));
@@ -751,7 +779,9 @@ async function prepareRefund(
     : await confirmedRules(input.shop);
   const wixOrder = await getOrder(api, input.orderId);
   if (!orderIsRefundable(wixOrder))
-    throw new Error(`This order can't be refunded right now. ${NOTHING_SUBMITTED}`);
+    throw new ShopperError(
+      `This order can't be refunded right now. ${NOTHING_SUBMITTED}`,
+    );
   const built = await returnableOrders(
     api,
     rules,
@@ -765,13 +795,13 @@ async function prepareRefund(
     total.currencyCode !== input.amount.currencyCode ||
     owed !== units(input.amount.amount)
   )
-    throw new Error(
+    throw new ShopperError(
       `The refund for this return has changed since it was confirmed (it's now ${decimal(owed, currencyDigits(total.currencyCode))} ${total.currencyCode}). ${NOTHING_SUBMITTED}`,
     );
   const refundability = built.refundability.get(wixOrder.id);
   const payments = refundability ? refundablePayments(refundability) : [];
   if (!payments.length)
-    throw new Error(
+    throw new ShopperError(
       `The store's payment provider can't refund this order automatically. The customer can contact the store. ${NOTHING_SUBMITTED}`,
     );
   return splitAcross(payments, owed, currencyDigits(total.currencyCode));
@@ -792,6 +822,7 @@ export async function assertWixUnitsFree(
       error instanceof Error && error.message
         ? `${error.message} ${NOTHING_SUBMITTED}`
         : `Gooper.io couldn't check this order with Wix. ${NOTHING_SUBMITTED}`,
+      { cause: error },
     );
   });
 }
@@ -819,7 +850,7 @@ async function checkUnitsFree(
     ]),
   );
   if (input.items.some((item) => item.quantity > (free.get(item.lineItemId) ?? 0)))
-    throw new ReturnNotCreatedError(
+    throw notCreated(
       `Some of these items are already part of another return. ${NOTHING_SUBMITTED}`,
     );
 }
@@ -871,6 +902,7 @@ export async function refundWixReturn(
       error instanceof Error && error.message
         ? error.message
         : `Gooper.io couldn't prepare the refund. ${NOTHING_SUBMITTED}`,
+      { cause: error },
     );
   });
   const lineItems = input.items.map(({ lineItemId, quantity }) => ({

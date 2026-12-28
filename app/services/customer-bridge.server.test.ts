@@ -529,9 +529,13 @@ test("quotes use Shopify shop money for policy limits without changing customer 
   // A quote-only credential must remain non-submittable even if the merchant
   // enables automatic payments later. A fresh quote is required.
   automation = true;
-  await assert.rejects(submitReturnQuote(shop, "test-token", {
-    quoteToken: estimate.quoteToken, customerConfirmed: true,
-  }), /estimate cannot submit/);
+  await assert.rejects(
+    submitReturnQuote(shop, "test-token", {
+      quoteToken: estimate.quoteToken,
+      customerConfirmed: true,
+    }),
+    /estimate only.*ask for a yes/,
+  );
   limit = "100.00";
   for (const amount of ["0.00", "14.00"]) {
     calculatedAmount = amount;

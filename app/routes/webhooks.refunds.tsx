@@ -2,10 +2,16 @@ import type { ActionFunctionArgs } from "react-router";
 
 import prisma from "../db.server";
 import { adminFor } from "../services/shopify-admin.server";
-import { orderRefunds, recordRefund } from "../services/shopify-refund-recovery.server";
+import {
+  conflictsWithReceipt,
+  HiddenOrderError,
+  orderRefunds,
+  recordRefund,
+} from "../services/shopify-refund-recovery.server";
 import { authenticate } from "../shopify.server";
 import { processWebhookOnce } from "../services/webhook-reconciliation.server";
 import { refundPaymentStatus } from "../refund-status";
+import type { RequestedItem } from "../services/return-guards.server";
 import { flagFundedRefundConflicts } from "../services/funded-entitlements.server";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
@@ -38,11 +44,65 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         },
         select: { orderId: true },
       }) : null;
-  const refund = candidate
-    ? (await orderRefunds(await adminFor(shop), candidate.orderId)).find((entry) => entry.id === refundId)
-    : null;
-  // Do not acknowledge a listing lag as a completed reconciliation.
-  if (candidate && !refund) return new Response(null, { status: 503 });
+  let hidden: string | null = null;
+  const client = candidate ? await adminFor(shop) : null;
+  const refund =
+    candidate && client
+      ? (
+          await orderRefunds(client, candidate.orderId).catch(
+            (error: unknown) => {
+              if (!(error instanceof HiddenOrderError)) throw error;
+              hidden = error.message;
+              return [];
+            },
+          )
+        ).find((entry) => entry.id === refundId)
+      : null;
+  if (candidate && !refund) {
+    // This event proves money moved for the return even if the list is late.
+    if (returnId)
+      await prisma.agentReturn.updateMany({
+        where: {
+          shop,
+          returnId,
+          refundId: null,
+          status: { not: "RESOLVED" },
+          returnStatus: "OPEN",
+        },
+        data: { returnStatus: "PROCESSED" },
+      });
+    // Do not acknowledge a listing lag as a completed reconciliation.
+    if (!hidden) return new Response(null, { status: 503 });
+  }
+  // A refund made on the order page: let the merchant resolve a waiting return.
+  if (candidate && client && !returnId && (hidden || !refund?.return)) {
+    const waiting = await prisma.agentReturn.findMany({
+      where: {
+        shop,
+        orderId: candidate.orderId,
+        status: "AWAITING_ITEM",
+        refundId: null,
+      },
+    });
+    for (const row of waiting)
+      if (
+        hidden ||
+        (!(Date.parse(refund!.createdAt) < row.createdAt.getTime() - 1000) &&
+          (await conflictsWithReceipt(
+            client,
+            refundId!,
+            row.requestedLineItems as RequestedItem[],
+          )) !== false)
+      )
+        await prisma.agentReturn.updateMany({
+          where: { id: row.id, status: "AWAITING_ITEM", refundId: null },
+          data: {
+            failureReason:
+              hidden ??
+              "This order was refunded in Shopify after the customer's request. If that covered this return, choose Resolved in Shopify.",
+          },
+        });
+  }
 
   await processWebhookOnce({
     webhookId,
@@ -78,6 +138,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           status: paymentStatus === "FAILED" ? "NEEDS_ATTENTION" : "REFUND_RECORDED",
           refundStatus: paymentStatus,
           ...(paymentStatus === "FAILED" ? {
+            archivedAt: null,
             failureReason: "Shopify reported a failed refund transaction. Check all payments before retrying; part of the refund may have succeeded.",
           } : {}),
         },

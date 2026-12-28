@@ -466,3 +466,42 @@ test("search follows cursors and re-checks ownership on later pages",async t=>{
   assert.equal(calls[1].variables.after,"page-two");
   assert.equal(calls.length,3);
 });
+
+test("a large shipment leaves other confirmed purchases available", async (t) => {
+  confirmedRules(t);
+  const email = "test@example.com";
+  const purchase = (index: number) => ({
+    ...order,
+    id: "gid://shopify/Order/" + index,
+    name: "#" + index,
+    customer: null,
+    email,
+    lineItems: {
+      pageInfo: { hasNextPage: index === 2 },
+      nodes: [{
+        id: "gid://shopify/LineItem/" + index,
+        title: "Shirt",
+        product: { id: "gid://shopify/Product/1" },
+        discountedTotalSet: { presentmentMoney: money("40.00") },
+      }],
+    },
+  });
+  const { admin } = adminMock(({ query }) => {
+    if (query.includes("VerifiedCustomerOrders"))
+      return { orders: { nodes: [purchase(1), purchase(2), purchase(3)] } };
+    if (query.includes("VerifiedReturnableFulfillments"))
+      return {
+        ...returnable,
+        o1: { nodes: [] },
+        o2: { nodes: [], pageInfo: { hasNextPage: true } },
+      };
+    if (query.includes("FinalSaleProducts"))
+      return { nodes: [{ id: "gid://shopify/Product/1", c0: false }] };
+    throw new Error("Unexpected operation");
+  });
+  const { orders } = await verifiedCustomerOrders(shop, { email }, admin);
+  assert.equal(orders[0].returnInformation.returnableLineItems.nodes.length, 1);
+  assert.ok(orders[1].lineItems?.pageInfo?.hasNextPage);
+  assert.ok(orders[2].lineItems?.pageInfo?.hasNextPage);
+  assert.equal(orders[2].returnInformation.returnableLineItems.nodes.length, 0);
+});

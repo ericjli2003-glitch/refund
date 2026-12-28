@@ -29,7 +29,7 @@ test("customer messages distinguish processor success, pending funds, and mercha
   const refused = describeRefundProgress({ status: "NOT_SUBMITTED", refundStatus: null });
   assert.equal(refused.title, "Not submitted");
   assert.match(refused.message, /nothing was submitted/);
-  assert.match(refused.message, /safe to try again/);
+  assert.match(refused.message, /fresh quote and confirm/);
   const waiting = describeRefundProgress({ status: "AWAITING_ITEM", refundStatus: null });
   assert.match(waiting.title, /refund when the store receives it/);
   assert.match(waiting.message, /after it receives the item/);

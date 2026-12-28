@@ -74,8 +74,12 @@ export async function reserveEmail(email: string, source: Source, now: number) {
         });
       }
     });
-    // Release one occurrence per bucket only after a definitive refusal.
-    const charged = buckets.map((b) => b.keys[0]).sort();
+    // After a definitive refusal, release the address but not the caller, or one
+    // connection could call the provider without limit.
+    const charged = buckets
+      .filter((_, i) => !/^(?:flow|connection):/.test(budgets[i][0]))
+      .map((b) => b.keys[0])
+      .sort();
     return async () => {
       await prisma.$transaction(async (tx) => {
         for (const key of charged) {

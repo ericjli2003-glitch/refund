@@ -1,4 +1,4 @@
-import { refundLimits } from "../../refund-limits";
+import { displayPolicy, refundLimits } from "../../refund-limits";
 import { carrierUrl } from "../carrier-url.server";
 import { WIX_INSTANCE_FIELD } from "../../wix-dashboard-fields";
 import prisma from "../../db.server";
@@ -6,6 +6,8 @@ import {
   canArchiveReturn,
   canReceiveReturn,
   canRemoveReturn,
+  canResolveReturn,
+  resolveInShopify,
   canRetryReturn,
   receiveReturnedItems,
   removeUnsubmittedReturn,
@@ -250,7 +252,11 @@ async function installationFor(identity: WixDashboardIdentity) {
   const existing = await prisma.wixInstallation.findUnique({
     where: { shop: identity.shop },
   });
-  if (existing) return existing;
+  if (
+    existing &&
+    (await prisma.storePolicy.count({ where: { shop: identity.shop } }))
+  )
+    return existing;
   try {
     await provisionWixSite(
       identity.instanceId,
@@ -326,12 +332,10 @@ export async function loadWixDashboard(
     showArchived,
     archivedCount,
     policy: storedPolicy
-      ? {
-          ...storedPolicy,
-          currencyCode: installation.currencyCode ?? storedPolicy.currencyCode,
-        }
+      ? displayPolicy(storedPolicy, installation.currencyCode)
       : {
           updatedAt: undefined,
+          currencyChanged: false,
           automaticRefundsEnabled: false,
           returnWindowDays: 30,
           maxAutoRefundAmount: refundLimits(installation.currencyCode).initial,
@@ -366,6 +370,7 @@ export async function loadWixDashboard(
       retryable: canRetryReturn(record),
       receivable: canReceiveReturn(record),
       removable: canRemoveReturn(record),
+      resolvable: canResolveReturn(record),
     })),
   };
 }
@@ -448,6 +453,23 @@ export async function runWixDashboardAction(
       ok: true,
       notice: retry ? "Retry finished" : "Return marked received",
       detail: "Check the return's status under Recent returns.",
+    };
+  }
+
+  if (intent === "resolveReturn") {
+    if (!returnId || formData.get("verified") !== "yes")
+      throw new Response("Confirm you checked this order in Wix.", {
+        status: 400,
+      });
+    try {
+      await resolveInShopify(shop, returnId);
+    } catch (error) {
+      return failed("The return wasn't resolved", error);
+    }
+    return {
+      ok: true,
+      notice: "Return resolved",
+      detail: "Gooper.io will not send a refund for it.",
     };
   }
 

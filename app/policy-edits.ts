@@ -20,6 +20,8 @@ type Original = Omit<
   returnLocationId?: string | null;
   finalSaleCollectionIds: string[];
   updatedAt?: Date;
+  currencyChanged?: boolean;
+  currencyCode?: string | null;
 };
 
 // Compare to the snapshot the merchant saw, never a fresh database read.
@@ -44,6 +46,13 @@ export function policyEdits(
     // Explicit empty selection differs from an omitted, unedited list.
     edits.set("collectionsEdited", "true");
     for (const id of selected) edits.append("finalSaleCollectionIds", id);
+  }
+  if (original.currencyChanged && original.currencyCode) {
+    edits.set("reviewedCurrency", original.currencyCode);
+    for (const field of ["maxAutoRefundAmount", "returnShippingFee"]) {
+      const value = form.get(field);
+      if (typeof value === "string") edits.set(field, value);
+    }
   }
   if (form.get("confirmRules") === "true") edits.set("confirmRules", "true");
   if (original.updatedAt)

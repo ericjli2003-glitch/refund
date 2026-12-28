@@ -1,3 +1,4 @@
+import { ShopperError } from "./shopper-error.server";
 import prisma from "../db.server";
 import type {
   ReturnCalculation,
@@ -74,7 +75,7 @@ async function confirmedRules(shop: string) {
     storeInstallation(shop),
   ]);
   if (!policy || !verifiedLinksAllowed(policy, installed?.scope))
-    throw new Error(
+    throw new ShopperError(
       "This store hasn't set up returns through assistants, so this one can't be done in chat. The customer can use the store's own returns page. Nothing was submitted.",
     );
   return policy;
@@ -136,6 +137,7 @@ type FulfillmentLine = { id: string; quantity: number };
 async function returnableFulfillmentLines(
   admin: AdminGraphql,
   orderIds: string[],
+  incomplete?: Set<string>,
 ): Promise<Map<string, Map<string, FulfillmentLine[]>>> {
   const lines = new Map<string, Map<string, FulfillmentLine[]>>();
   if (!orderIds.length) return lines;
@@ -145,6 +147,7 @@ async function returnableFulfillmentLines(
       const batch = await returnableFulfillmentLines(
         admin,
         orderIds.slice(i, i + 5),
+        incomplete,
       );
       for (const [key, value] of batch) lines.set(key, value);
     }
@@ -201,10 +204,17 @@ async function returnableFulfillmentLines(
       page?.nodes.some(
         (node) => node.returnableFulfillmentLineItems.pageInfo?.hasNextPage,
       )
-    )
-      throw new Error(
+    ) {
+      // Discovery can still show other orders. Allocation and submission must
+      // always have complete information about the selected shipment.
+      if (incomplete) {
+        incomplete.add(orderId);
+        return;
+      }
+      throw new ShopperError(
         "This shipment is too large to verify in chat. Contact the store to review the complete return.",
       );
+    }
     const byLine = new Map<string, FulfillmentLine[]>();
     for (const fulfillment of data[`o${index}`]?.nodes ?? [])
       for (const entry of fulfillment.returnableFulfillmentLineItems.nodes) {
@@ -271,7 +281,7 @@ export async function verifiedCustomerOrders(
   if ("email" in access) {
     const email = access.email;
     if (!/^[^"\\\s@]+@[^"\\\s@]+$/.test(email))
-      throw new Error("This store link has an invalid email.");
+      throw new ShopperError("This store link has an invalid email.");
     query = `email:"${email}"`;
     subject = emailSubject(email);
     owns = (order) => order.email?.toLowerCase() === email;
@@ -279,7 +289,8 @@ export async function verifiedCustomerOrders(
     const numericId = access.customerId.match(
       /^gid:\/\/shopify\/Customer\/(\d+)$/,
     )?.[1];
-    if (!numericId) throw new Error("This store link has an invalid customer.");
+    if (!numericId)
+      throw new ShopperError("This store link has an invalid customer.");
     query = `customer_id:${numericId}`;
     subject = access.customerId;
     owns = (order) => order.customer?.id === access.customerId;
@@ -312,25 +323,21 @@ export async function verifiedCustomerOrders(
       },
       "Shopify could not list this customer's orders.",
     );
-    for (const order of orders.nodes.filter(owns)) {
-      if (order.lineItems.pageInfo?.hasNextPage)
-        throw new Error(
-          "This order has too many items to verify in chat. Contact the store to review it.",
-        );
-      owned.push(order);
-    }
+    owned.push(...orders.nodes.filter(owns));
     if (!orders.pageInfo?.hasNextPage) break;
     after = orders.pageInfo.endCursor;
     if (!after || seen.has(after) || seen.size >= 49)
-      throw new Error(
+      throw new ShopperError(
         "Shopify could not load the complete purchase history. Contact the store before proceeding.",
       );
     seen.add(after);
   } while (after);
+  const incomplete = new Set<string>();
   const [returnable, excluded] = await Promise.all([
     returnableFulfillmentLines(
       client,
       owned.map((order) => order.id),
+      incomplete,
     ),
     finalSaleProducts(
       client,
@@ -378,7 +385,13 @@ export async function verifiedCustomerOrders(
         id: order.id,
         name: order.name,
         processedAt: order.processedAt,
-        lineItems:{nodes:order.lineItems.nodes.map(line=>({id:line.id,presentmentTitle:title(line)}))},
+        lineItems: {
+          nodes: order.lineItems.nodes.map(line => ({
+            id: line.id, presentmentTitle: title(line),
+          })),
+          ...(order.lineItems.pageInfo?.hasNextPage || incomplete.has(order.id)
+            ? { pageInfo: { hasNextPage: true } } : {}),
+        },
         returnInformation: {
           nonReturnableSummary: finalSaleExcluded
             ? { nonReturnableReasons: ["FINAL_SALE"] }
@@ -395,7 +408,7 @@ const SCALE = 1_000_000n;
 function units(amount: string) {
   const match = amount.match(/^(-?)(\d+)(?:\.(\d{1,6}))?$/);
   if (!match)
-    throw new Error(
+    throw new ShopperError(
       "Shopify returned an invalid amount. Nothing was submitted.",
     );
   const value =
@@ -432,7 +445,7 @@ async function verifiedReturnInput(
         (entry) => entry.lineItem.id === item.lineItemId,
       )
     )
-      throw new Error(
+      throw new ShopperError(
         "The selected item or quantity is not currently returnable.",
       );
     let remaining = item.quantity;
@@ -447,7 +460,7 @@ async function verifiedReturnInput(
       remaining -= quantity;
     }
     if (remaining > 0)
-      throw new Error(
+      throw new ShopperError(
         "The selected item or quantity is not currently returnable.",
       );
     return allocated.map((line) => ({
@@ -464,7 +477,7 @@ async function verifiedReturnInput(
   // Shopify takes the fee in the order's currency, and Gooper.io stores it in
   // the shop's; it never converts between them.
   if (shippingFee > 0n && orderCurrency !== rules.currencyCode)
-    throw new Error(
+    throw new ShopperError(
       `This order was paid in ${orderCurrency ?? "another currency"}, but the store's return shipping fee is set in ${rules.currencyCode}. Gooper.io can't quote this return in chat, so the customer can use the store's own returns page or contact the store. Nothing was submitted.`,
     );
   return {
@@ -548,7 +561,7 @@ export async function calculateVerifiedReturn(
     "Shopify could not calculate this return.",
   );
   if (!returnCalculate?.returnLineItems.length)
-    throw new Error(
+    throw new ShopperError(
       "Shopify could not calculate this return. Nothing was submitted.",
     );
   const total = (key: "presentmentMoney" | "shopMoney") => {
@@ -646,6 +659,7 @@ export async function requestVerifiedReturn(
         error instanceof Error
           ? error.message
           : "Gooper.io couldn't prepare the return.",
+        { cause: error },
       );
     },
   );
@@ -657,6 +671,7 @@ export async function requestVerifiedReturn(
       error instanceof Error
         ? error.message
         : "Shopify could not list return reasons.",
+      { cause: error },
     );
   });
   const note = customerNote?.slice(0, 300);

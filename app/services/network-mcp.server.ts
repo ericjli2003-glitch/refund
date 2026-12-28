@@ -9,6 +9,7 @@ import {
 } from "./agent-access.server";
 import { handleAgentMcp, returnToolScopes } from "./agent-mcp-http.server";
 import {
+  linkStoreByConnectionEmail,
   listConnectionEmails,
   removeConnectionEmail,
 } from "./connection-email.server";
@@ -64,6 +65,31 @@ export const handleNetworkMcp = (
             const access = await connectionStore(connectionId, shop ?? "");
             return {
               ...access,
+              // The shopper's other confirmed emails, unless disconnected from this store.
+              otherEmails: async () =>
+                (await listConnectionEmails(connectionId))
+                  .filter(
+                    (entry) =>
+                      !entry.excludedShops.includes(access.shop) &&
+                      !customerIdentityHashes(
+                        emailSubject(entry.email),
+                      ).includes(access.customerSubjectHash),
+                  )
+                  .map((entry) => ({
+                    customerToken: { email: entry.email },
+                    use: async () => {
+                      const linked = await linkStoreByConnectionEmail(
+                        connectionId,
+                        access.shop,
+                        undefined,
+                        undefined,
+                        entry.email,
+                      );
+                      return linked.status === "linked"
+                        ? linked.link.customerSubjectHash
+                        : null;
+                    },
+                  })),
               historySubjects: async () => {
                 const emails = await listConnectionEmails(connectionId);
                 return emails

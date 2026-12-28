@@ -5,6 +5,7 @@ import type { ReturnableOrder } from "./automatic-return.server";
 import { normalizeStoreKey } from "./store-platform.server";
 import {
   lookupHost,
+  looksLikeWebsite,
   normalizeMerchantName,
   resolveMerchant,
 } from "./merchant-directory.server";
@@ -90,7 +91,12 @@ function words(value: string) {
     .toLowerCase()
     .replace(/[\p{M}\p{Cf}'’]/gu, "")
     .split(/[^\p{L}\p{N}]+/u)
-    .filter((w) => w && !noise.has(w))
+    .filter(Boolean)
+    // "a" is an article only before the product's own words: "a mug", but "Vitamin A".
+    .filter(
+      (w, i, all) =>
+        !noise.has(w) || (w === "a" && all.slice(0, i).some((x) => !noise.has(x))),
+    )
     .map((w) =>
       w.length > 4 && w.endsWith("ies")
         ? w.slice(0, -3) + "y"
@@ -128,6 +134,38 @@ export function matchingItems<T extends { title: string }>(
   return !found.length && suggest
     ? items.filter((item) => matches(item, true))
     : found;
+}
+
+// Plain letters only: words() drops marks that change the meaning in some scripts.
+// Leaving out Latin accents is fine; using different ones is not.
+const latin = (value: string) =>
+  value
+    .normalize("NFKD")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/([a-z])[\u0300-\u036f]+/gi, "$1");
+const sameWords = (a: string, b: string) =>
+  (latin(a) === a || latin(b) === b) &&
+  !/[^ -~]/.test(latin(a) + latin(b)) &&
+  words(a).length > 0 &&
+  words(a).join(" ") === words(b).join(" ");
+
+// Said with a quote whose item isn't called what the shopper called it.
+export function differentNameNote(
+  returning: ReturningItem[] | undefined,
+  items: Array<{ title: string }>,
+) {
+  const asked = (returning ?? []).filter(
+    ({ product }) =>
+      !items.some(
+        ({ title }) =>
+          plain(title) === plain(product) ||
+          plain(merchantLabel(title)) === plain(product) ||
+          sameWords(title, product),
+      ),
+  );
+  return asked.length
+    ? `The shopper asked for ${asked.map(({ product }) => `"${merchantLabel(product)}"`).join(", ")}, but this quote is for ${items.map(({ title }) => `"${merchantLabel(title)}"`).join(", ")}. Say so and check it is the right item. `
+    : "";
 }
 
 export function purchasedItems(orders: ReturnableOrder[]) {
@@ -201,9 +239,14 @@ export async function resolveStore(value: string) {
   const store = await resolveMerchant(named);
   if (store && exactConversationMerchant(named, store.name)) return store.shop;
   const candidates = await findStore(named, { recordFailure: false });
-  if (candidates.status==="matched" && candidates.merchants.length===1 &&
-    candidates.merchants[0].matchedBy==="name" &&
-    plain(candidates.merchants[0].name)===plain(named)) return candidates.merchants[0].shop;
+  if (
+    !looksLikeWebsite(named) &&
+    candidates.status === "matched" &&
+    candidates.merchants.length === 1 &&
+    candidates.merchants[0].matchedBy === "name" &&
+    plain(candidates.merchants[0].name) === plain(named)
+  )
+    return candidates.merchants[0].shop;
   if (candidates.merchants.length) {
     const question =
       "question" in candidates
@@ -235,6 +278,7 @@ export async function resolveStore(value: string) {
 export function resolveReturning(
   returning: ReturningItem[],
   orders: ReturnableOrder[],
+  inWindow: (order: ReturnableOrder) => boolean = () => true,
 ): OrderSelection[] {
   const chosen = new Map<string, Map<string, number>>();
   for (const entry of returning) {
@@ -251,7 +295,33 @@ export function resolveReturning(
           `This customer has no returnable order ${merchantLabel(named)} at this store. Check return status and the return window. Never substitute another order.`,
         );
     }
-    const matches = candidates(searched, product);
+    // Shopify sent only the first 50 lines, so a name could fit an unseen item.
+    if (searched.some((order) => order.lineItems?.pageInfo?.hasNextPage))
+      throw new ShopperError(
+        "One of these orders has too many items to search by name. Ask which order the item is from, or take the item they pick from find_returnable_items and pass it as orders with items.",
+      );
+    let matches = candidates(searched, product);
+    // The same product bought more than once: only purchases that can still go
+    // back are choices. Different names never narrow here.
+    if (
+      matches.length > 1 &&
+      new Set(matches.map((match) => plain(match.title))).size === 1
+    ) {
+      const open = matches.filter((match) =>
+        searched.some(
+          (order) =>
+            order.id === match.orderId &&
+            inWindow(order) &&
+            order.returnInformation.returnableLineItems.nodes.some(
+              (node) =>
+                node.quantity > 0 && node.lineItem.id === match.lineItemId,
+            ),
+        ),
+      );
+      if (!open.length)
+        throw new ShopperError("None of those purchases can be returned within the store's return window. Check return status or ask the store.");
+      matches = open;
+    }
     if (!matches.length) {
       throw new ShopperError(
         named
@@ -303,7 +373,8 @@ export function purchaseFollowUp(
   const exact =
     Boolean(normalized) &&
     items.length === 1 &&
-    plain(items[0].title) === plain(query ?? "");
+    (plain(items[0].title) === plain(query ?? "") ||
+      sameWords(items[0].title, query ?? ""));
   if (!items.length)
     return {
       selectionRequired: false,

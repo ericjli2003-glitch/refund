@@ -1,16 +1,35 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import prisma from "../app/db.server";
-import { claimIntakeDraft, getReturnSession, saveReturnQuote, markDraftSubmitted, restoreDraftQuote } from "../app/services/return-draft.server";
+import {
+  claimIntakeDraft,
+  getReturnSession,
+  saveReturnQuote,
+  markDraftSubmitted,
+  restoreDraftQuote,
+  sealedQuoteFor,
+} from "../app/services/return-draft.server";
 import { startReturnIntake, readContinuation } from "../app/services/return-intake.server";
-import { signQuote, seal } from "../app/services/customer-security.server";
-import { readBoundQuote } from "../app/services/return-quote.server";
+import {
+  customerIdentityHash,
+  signQuote,
+  seal,
+} from "../app/services/customer-security.server";
+import { unauthenticated } from "../app/shopify.server";
+import { executeAutomaticReturn } from "../app/services/automatic-return.server";
+import {
+  readBoundQuote,
+  submitReturnQuote,
+} from "../app/services/return-quote.server";
 
 const database = new URL(process.env.DATABASE_URL || "");
 assert.ok(["localhost", "127.0.0.1"].includes(database.hostname) && database.pathname === "/refund_ci", "Requires isolated refund_ci PostgreSQL database");
 process.env.SHOPIFY_APP_URL = "https://refund.test";
 const shop = `draft-${randomUUID()}.myshopify.com`;
-const context = { shop, customerSubjectHash: "verified-a" };
+const context = {
+  shop,
+  customerSubjectHash: customerIdentityHash("gid://shopify/Customer/4"),
+};
 function quote(number: string,lifetime=600_000) {
   const expiresAt = Date.now() + lifetime;
   const items = [{ lineItemId: `gid://shopify/LineItem/${number}`, quantity: 1 }];
@@ -26,8 +45,213 @@ function quote(number: string,lifetime=600_000) {
     orders: [{ orderId: `gid://shopify/Order/${number}`, orderName: `#${number}`, items: shown, expectedRefund, returnFees: { restocking: null, returnShipping: null } }],
     quoteId: value.id as string, quoteToken: signQuote(value), expiresAt: new Date(expiresAt).toISOString(), paymentMethod: "Original", refundTiming: "IMMEDIATE" as const, returnFees: { restocking: null, returnShipping: null }, returnShipping: "Store instructions", nextStep: "Stop at quote" };
 }
+async function checkFreshConfirmation() {
+  const originalFetch = globalThis.fetch;
+  const originalAdmin = unauthenticated.admin;
+  const originalNow = Date.now;
+  const now = Date.now();
+  const first = quote("14");
+  const orderId = first.orderId;
+  const lineItem = { id: first.items[0].lineItemId };
+  const returned = {
+    id: "gid://shopify/Return/1",
+    status: "OPEN",
+    order: { id: orderId },
+  };
+  const money = { amount: "14.00", currencyCode: "CAD" };
+  const pageInfo = { hasNextPage: false };
+  let requests = 0,
+    payments = 0;
+  const result = (data: unknown) => Response.json({ data });
+  const graphql = async (operation: string) => {
+    if (operation.includes("OrderReturnsForRecovery"))
+      return result({ order: { returns: { nodes: [], pageInfo } } });
+    if (operation.includes("ApproveReturnRequest"))
+      return result({
+        returnApproveRequest: { return: returned, userErrors: [] },
+      });
+    if (operation.includes("ReturnDetailsForProcessing"))
+      return result({
+        return: {
+          returnLineItems: {
+            nodes: [
+              {
+                id: "gid://shopify/ReturnLineItem/1",
+                quantity: 1,
+                fulfillmentLineItem: { lineItem },
+              },
+            ],
+          },
+          reverseFulfillmentOrders: { nodes: [] },
+        },
+      });
+    if (operation.includes("SuggestedReturnOutcome"))
+      return result({
+        return: {
+          suggestedFinancialOutcome: {
+            financialTransfer: {
+              amount: { presentmentMoney: money },
+              suggestedTransactions: [
+                {
+                  amountSet: { presentmentMoney: money },
+                  gateway: "shopify_payments",
+                  parentTransaction: {
+                    id: "gid://shopify/OrderTransaction/1",
+                    gateway: "shopify_payments",
+                    manualPaymentGateway: false,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+    if (operation.includes("ProcessAutomaticReturn")) {
+      payments++;
+      return result({ returnProcess: { return: returned, userErrors: [] } });
+    }
+    if (operation.includes("OrderRefundsForReturn"))
+      return result({
+        order: {
+          refunds: payments
+            ? [
+                {
+                  id: "gid://shopify/Refund/1",
+                  return: returned,
+                  createdAt: new Date().toISOString(),
+                  totalRefundedSet: { presentmentMoney: money },
+                  transactions: {
+                    nodes: [{ kind: "REFUND", status: "SUCCESS" }],
+                    pageInfo,
+                  },
+                },
+              ]
+            : [],
+        },
+      });
+    throw new Error("Unexpected admin operation");
+  };
+  try {
+    await prisma.storePolicy.create({
+      data: {
+        shop,
+        automaticRefundsEnabled: true,
+        currencyCode: "CAD",
+        refundTiming: "IMMEDIATE",
+      },
+    });
+    Reflect.set(unauthenticated, "admin", async () => ({ admin: { graphql } }));
+    globalThis.fetch = async (_, init) => {
+      if (!init?.body)
+        return Response.json({
+          graphql_api: "https://shopify.com/1/customer/api/2026-07/graphql",
+        });
+      const { query } = JSON.parse(String(init.body));
+      if (query.includes("CustomerReturnableOrders"))
+        return result({
+          customer: {
+            id: "gid://shopify/Customer/4",
+            orders: {
+              nodes: [
+                {
+                  id: orderId,
+                  name: "#14",
+                  processedAt: new Date().toISOString(),
+                  returnInformation: {
+                    nonReturnableSummary: null,
+                    returnableLineItems: { nodes: [{ lineItem, quantity: 1 }] },
+                  },
+                },
+              ],
+            },
+          },
+        });
+      if (query.includes("CalculateCustomerReturn")) {
+        const total = { ...money, amount: "-14.00" };
+        return result({
+          returnCalculate: {
+            financialSummary: {
+              returnTotalSet: { presentmentMoney: total, shopMoney: total },
+            },
+            returnLineItems: { nodes: [] },
+          },
+        });
+      }
+      if (query.includes("RequestCustomerReturn")) {
+        if (++requests === 1) return new Response(null, { status: 429 });
+        return result({
+          orderRequestReturn: { return: returned, userErrors: [] },
+        });
+      }
+      throw new Error("Unexpected customer operation");
+    };
+    const confirm = (quoteToken: string) =>
+      submitReturnQuote(
+        shop,
+        "test-customer",
+        {
+          quoteToken,
+          customerConfirmed: true,
+        },
+        (input) =>
+          executeAutomaticReturn({
+            ...input,
+            checkPayment: async () => {},
+            lookupReturnReason: async () =>
+              "gid://shopify/ReturnReasonDefinition/1",
+          }),
+      );
+    await saveReturnQuote(context, first);
+    await assert.rejects(confirm(first.quoteToken), /Nothing was submitted/);
+    assert.equal(requests, 1);
+    assert.equal(payments, 0);
+    assert.equal((await getReturnSession(context)).quoteValid, false);
+    Date.now = () => now + 60_000;
+    const fresh = await saveReturnQuote(context, quote("14"));
+    assert.notEqual(fresh.quoteId, first.quoteId);
+    await confirm(await sealedQuoteFor(context, fresh.quote.quoteId));
+    assert.equal(payments, 1);
+    await assert.rejects(sealedQuoteFor(context, first.quoteId), /replaced/);
+    await assert.rejects(confirm(first.quoteToken), /new quote/);
+    await confirm(fresh.quote.quoteToken);
+    assert.equal(requests, 2);
+    assert.equal(payments, 1);
+    console.log(
+      "Passed fresh confirmation and replay protection after throttling.",
+    );
+  } finally {
+    Date.now = originalNow;
+    globalThis.fetch = originalFetch;
+    unauthenticated.admin = originalAdmin;
+    await prisma.agentReturn.deleteMany({ where: { shop } });
+    await prisma.returnDraft.deleteMany({ where: { shop } });
+    await prisma.storePolicy.deleteMany({ where: { shop } });
+  }
+}
 try {
   await prisma.session.create({ data: { id: `offline_${shop}`, shop, isOnline: false, state: "test", accessToken: "test-only-never-sent" } });
+  await checkFreshConfirmation();
+  for (const status of [
+    "NEEDS_ATTENTION",
+    "NOT_SUBMITTED",
+    "REFUND_RECORDED",
+  ]) {
+    const saved = await saveReturnQuote(context, quote("17"));
+    await prisma.agentReturn.create({
+      data: {
+        ...context,
+        orderId: saved.quote.orderId,
+        requestedLineItems: [],
+        idempotencyKey: saved.quote.quoteId + ":17",
+        status,
+      },
+    });
+    assert.equal((await getReturnSession(context)).quoteValid, false);
+    const replacement = await saveReturnQuote(context, quote("17"));
+    assert.notEqual(replacement.quote.quoteId, saved.quote.quoteId);
+  }
+  await prisma.agentReturn.deleteMany({ where: { shop } });
+  await prisma.returnDraft.deleteMany({ where: { shop } });
   const short=await saveReturnQuote(context,quote("12",15_000));
   const renewed=await saveReturnQuote(context,quote("12"));
   assert.notEqual(renewed.quoteId,short.quoteId);

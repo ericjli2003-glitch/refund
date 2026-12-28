@@ -17,6 +17,7 @@ import {
   type AdminGraphql,
   wantsRestock,
 } from "./automatic-return.server";
+import { conflictsWithReceipt } from "./shopify-refund-recovery.server";
 import { customerIdentityHash } from "./customer-security.server";
 
 const SHOP = "retry.myshopify.com";
@@ -343,8 +344,25 @@ test("a retry stops on a closed return or a later refund made outside the return
   }
 });
 
-test("a retry approves a still-requested return, then processes it", async (t) => {
-  mockRecords(t);
+test("a historical payment inside the clock allowance stops a retry", async t => {
+  const createdAt = new Date("2026-11-02T10:00:00Z");
+  const writes = mockRecords(t, {createdAt,refundAttemptedAt:createdAt});
+  const api = fakeShopify({
+    OrderRefundsForReturn: () => ({order:{refunds:[refund(null,new Date(createdAt.getTime()-299000).toISOString())]}}),
+  });
+  await assert.rejects(retryApprovedReturn(SHOP,"agent-return-1",api.admin),/payment may already/);
+  assert.deepEqual(api.names(),["OrderRefundsForReturn"]);
+  assert.ok(!writes.some(write=>write.refundAttemptedAt===null));
+});
+
+for (const historical of [true,false]) test(
+  historical ? "retry checks historical intent before approval" : "retry approves and pays a requested return without a payment mark",
+  async (t) => {
+  const writes = mockRecords(t, {
+    createdAt: new Date("2026-11-01"),
+    returnStatus: "REQUESTED",
+    refundAttemptedAt: historical ? new Date("2026-11-02") : null,
+  });
   const shopify = fakeShopify({
     OrderRefundsForReturn: refundsAfterProcessing(),
     ReturnStatusForRetry: status("REQUESTED"),
@@ -359,6 +377,10 @@ test("a retry approves a still-requested return, then processes it", async (t) =
     ProcessAutomaticReturn: processed,
   });
   await retryApprovedReturn(SHOP, "agent-return-1", shopify.admin);
+  assert.equal(
+    writes.some((write) => write.refundAttemptedAt === null),
+    historical,
+  );
   assert.deepEqual(shopify.names(), [
     "OrderRefundsForReturn",
     "ReturnStatusForRetry",
@@ -513,7 +535,7 @@ test("only approved returns not yet received can be marked received, once at a t
   assert.deepEqual(shopify.names(), []);
 });
 
-test("a request Shopify refuses outright is not submitted, and the same confirmation can try again", async (t) => {
+test("a refusal before submission asks for confirmation again", async (t) => {
   process.env.SHOPIFY_API_SECRET ||= "test-secret";
   const shop = "refused.myshopify.com";
   const customerId = "gid://shopify/Customer/1";
@@ -628,14 +650,21 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
       checkPayment: async () => {},
     });
 
-  await assert.rejects(submit(), /Nothing was submitted.*customer_write_customers/);
+  await assert.rejects(submit(), (error: Error) => {
+    assert.match(error.message, /Nothing was submitted.*yes again/);
+    assert.doesNotMatch(
+      error.message,
+      /customer_write_customers|Access denied|orderRequestReturn/,
+    );
+    return true;
+  });
   // Shopify requires a return reason; the customer is never asked for one.
   assert.equal(requested[0].requestedLineItems[0].returnReasonDefinitionId, REASON);
   assert.equal(created.length, 1);
   assert.equal(updates.at(-1)?.status, "NOT_SUBMITTED");
   assert.match(String(updates.at(-1)?.failureReason), /customer_write_customers/);
 
-  // The same confirmation tries again on that record instead of a new one.
+  // The first confirmation is consumed even if another tool call replays it.
   existing = {
     id: "agent-return-1",
     shop,
@@ -644,6 +673,11 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
     customerSubjectHash: customerIdentityHash(customerId),
     status: "NOT_SUBMITTED",
   };
+  await assert.rejects(submit(), /new quote.*new yes/);
+  assert.equal(requested.length, 1);
+  assert.equal(claims.length, 0);
+  const refused = existing;
+  existing = null;
   request = () =>
     Response.json({
       data: {
@@ -653,13 +687,12 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
         },
       },
     });
-  await assert.rejects(submit(), /Nothing was submitted.*already returned/);
-  assert.equal(created.length, 1);
-  assert.deepEqual(claims.at(-1)?.where, {
-    id: "agent-return-1",
-    shop,
-    status: "NOT_SUBMITTED",
+  await assert.rejects(submit(), (error: Error) => {
+    assert.match(error.message, /Nothing was submitted.*say yes again/);
+    assert.doesNotMatch(error.message, /already returned/);
+    return true;
   });
+  assert.equal(created.length, 2);
   assert.equal(updates.at(-1)?.status, "NOT_SUBMITTED");
 
   // A request that fails without a clear answer may have created a return.
@@ -670,7 +703,7 @@ test("a request Shopify refuses outright is not submitted, and the same confirma
   assert.equal(updates.at(-1)?.status, "NEEDS_ATTENTION");
 
   // Any other earlier attempt stands as it is and is never sent again.
-  existing = { ...existing, status: "NEEDS_ATTENTION" };
+  existing = { ...refused, status: "NEEDS_ATTENTION" };
   let sent = false;
   request = () => {
     sent = true;
@@ -937,13 +970,21 @@ test("a return with a missing reply cannot be removed if Shopify lists a match",
   await assert.rejects(removeUnsubmittedReturn(SHOP, "agent-return-1", shopify.admin), /already has a matching return/);
 });
 
+const amountSet = (amount: string) => ({
+  presentmentMoney: { amount, currencyCode: "CAD" },
+});
+const otherItem = {
+  subtotalSet: amountSet("11.00"),
+  totalTaxSet: amountSet("1.60"),
+};
+
 test("receiving damaged goods honors no restock and allows an unrelated item refund", async (t) => {
   mockRecords(t, { status: "AWAITING_ITEM", refundTiming: "ON_RECEIPT" });
   let processedOnce = false;
   const shopify = fakeShopify({
     OrderRefundsForReturn: () => ({ order: { refunds: [processedOnce ? refund(RETURN) : refund(null)] } }),
-    RefundItemsForReceipt: () => ({ node: { refundLineItems: {
-      nodes: [{ lineItem: { id: "gid://shopify/LineItem/99" } }], pageInfo: { hasNextPage: false },
+    RefundItemsForReceipt: () => ({ node: { totalRefundedSet: amountSet("12.60"), refundLineItems: {
+      nodes: [{ ...otherItem, lineItem: { id: "gid://shopify/LineItem/99" } }], pageInfo: { hasNextPage: false },
     } } }),
     ReturnStatusForRetry: status("OPEN"),
     ReturnDetailsForProcessing: details,
@@ -1004,10 +1045,18 @@ test("signed-in customers can return an order beyond the first page", async (t) 
 
 test("retry checks allocations by line", async t=>{
   mockRecords(t,{refundTiming:"ON_RECEIPT"});
-  const api=fakeShopify({
-    OrderRefundsForReturn:()=>({order:{refunds:[refund(null)]}}),
-    RefundItemsForReceipt:()=>({node:{refundLineItems:{nodes:[{lineItem:{id:"another-line"}}],pageInfo:{hasNextPage:false}}}}),
-    ReturnStatusForRetry:status("OPEN")
+  const api = fakeShopify({
+    OrderRefundsForReturn: () => ({ order: { refunds: [refund(null)] } }),
+    RefundItemsForReceipt: () => ({
+      node: {
+        totalRefundedSet: amountSet("12.60"),
+        refundLineItems: {
+          nodes: [{ ...otherItem, lineItem: { id: "another-line" } }],
+          pageInfo: { hasNextPage: false },
+        },
+      },
+    }),
+    ReturnStatusForRetry: status("OPEN"),
   });
   assert.equal((await retryApprovedReturn(SHOP,"agent-return-1",api.admin)).status,"AWAITING_ITEM");
 });
@@ -1016,14 +1065,21 @@ test("processing handles a busy response once", async t=>{
   const writes=mockRecords(t);
   const api=fakeShopify({ReturnDetailsForProcessing:details,SuggestedReturnOutcome:outcome("12.60"),
     ProcessAutomaticReturn:()=>{throw new Error("Throttled");}});
-  await assert.rejects(approvedReturn(api.admin,false),/temporarily busy/);
+  await assert.rejects(
+    approvedReturn(api.admin, false),
+    /too busy.*five minutes/,
+  );
   assert.equal(api.names().filter(n=>n==="ProcessAutomaticReturn").length,1);
   assert.equal(writes.at(-1)?.refundAttemptedAt,null);
 });
 
 test("reopening restores merchant review without sending a payment", async (t) => {
   assert.equal(canResolveReturn({ status: "AWAITING_ITEM" }), false);
-  const updates = mockRecords(t, { status: "RESOLVED" });
+  const updates = mockRecords(t, {
+    status: "RESOLVED",
+    resolvedFrom: "REFUND_RECORDED",
+    refundStatus: "FAILED",
+  });
   await reopenReturn(SHOP, "agent-return-1");
   assert.deepEqual(updates.at(-1), { status:"NEEDS_ATTENTION", archivedAt:null, resolvedFrom:null });
 });
@@ -1056,4 +1112,91 @@ test("Wix can recover an idle reservation",()=>{
   const row={...archivable,shop:"wix-0f8a7c1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b",returnId:null,refundId:null,status:"IN_PROGRESS"};
   assert.ok(canRetryReturn({...row,updatedAt:new Date(Date.now()-360000)}));
   assert.equal(canRetryReturn({...row,updatedAt:new Date()}),false);
+});
+
+test("portal item labels distinguish variants in purchases and returnable items", async (t) => {
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (_url: string, init?: RequestInit) => {
+      if (!init?.body)
+        return Response.json({
+          graphql_api: "https://shopify.com/1/customer/api/2026-07/graphql",
+        });
+      const { query } = JSON.parse(String(init.body));
+      assert.equal(query.match(/variantTitle/g)?.length, 2);
+      const lines = ["Blue / M", "Blue / L", "Default Title", null].map(
+        (variantTitle, id) => ({
+          id: String(id),
+          presentmentTitle: "Shirt",
+          variantTitle,
+        }),
+      );
+      const order = {
+        id: ORDER,
+        lineItems: { nodes: lines },
+        returnInformation: {
+          returnableLineItems: {
+            nodes: lines.map((lineItem) => ({ lineItem, quantity: 1 })),
+          },
+        },
+      };
+      return Response.json({
+        data: { customer: { id: "customer", orders: { nodes: [order] } } },
+      });
+    },
+  );
+  const {
+    orders: [order],
+  } = await getReturnableOrders("sizes.myshopify.com", "test-token");
+  const expected = ["Shirt - Blue / M", "Shirt - Blue / L", "Shirt", "Shirt"];
+  assert.deepEqual(
+    order.lineItems?.nodes.map((line) => line.presentmentTitle),
+    expected,
+  );
+  assert.deepEqual(
+    order.returnInformation.returnableLineItems.nodes.map(
+      (x) => x.lineItem.presentmentTitle,
+    ),
+    expected,
+  );
+});
+
+for (const [currencyCode, amount, expected] of [
+  ["CAD", "0.00", "PENDING"],
+  ["USD", "0.00", "MISMATCH"],
+  ["CAD", "1.00", "MISMATCH"],
+])
+  test("pending payment in " + currencyCode + " for " + amount, async (t) => {
+    mockRecords(t);
+    const payment = refund(RETURN);
+    payment.totalRefundedSet = { presentmentMoney: { amount, currencyCode } };
+    payment.transactions.nodes[0].status = "PENDING";
+    const api = fakeShopify({
+      OrderRefundsForReturn: () => ({ order: { refunds: [payment] } }),
+    });
+    const saved = await retryApprovedReturn(SHOP, "agent-return-1", api.admin);
+    assert.equal(saved.refundStatus, expected);
+  });
+
+test("receipt checks allow one cent across the entire refund", async () => {
+  for (const total of ["12.61", "12.62"]) {
+    const api = fakeShopify({
+      RefundItemsForReceipt: () => ({
+        node: {
+          totalRefundedSet: amountSet(total),
+          refundLineItems: {
+            nodes: [{ ...otherItem, lineItem: { id: "other" } }],
+            pageInfo: { hasNextPage: false },
+          },
+        },
+      }),
+    });
+    assert.equal(
+      await conflictsWithReceipt(api.admin, REFUND, [
+        { lineItemId: LINE_ITEM, quantity: 1 },
+      ]),
+      total === "12.62",
+    );
+  }
 });

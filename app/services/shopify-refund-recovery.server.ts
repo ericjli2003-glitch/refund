@@ -1,4 +1,4 @@
-import type { AgentReturn, Prisma } from "@prisma/client";
+import { type AgentReturn, Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { refundPaymentStatus } from "../refund-status";
 import { adminData, type AdminGraphql } from "./shopify-admin.server";
@@ -19,6 +19,19 @@ type OrderRefund = {
   };
   transactions: Page & { nodes: Array<{ kind: string; status: string }> };
 };
+
+type AmountSet = { presentmentMoney: { amount: string; currencyCode: string } };
+
+function amountOf(set: AmountSet | undefined, currency: string | undefined) {
+  const value = set?.presentmentMoney;
+  return new Prisma.Decimal(
+    currency &&
+      value?.currencyCode === currency &&
+      /^\d+(?:\.\d+)?$/.test(value.amount)
+      ? value.amount
+      : NaN,
+  );
+}
 
 const ORDER_REFUNDS_QUERY = `#graphql
   query OrderRefundsForReturn($orderId: ID!) {
@@ -41,8 +54,13 @@ const REFUND_ITEMS_QUERY = `#graphql
   query RefundItemsForReceipt($id: ID!) {
     node(id: $id) {
       ... on Refund {
+        totalRefundedSet { presentmentMoney { amount currencyCode } }
         refundLineItems(first: 250) {
-          nodes { lineItem { id } }
+          nodes {
+            lineItem { id }
+            subtotalSet { presentmentMoney { amount currencyCode } }
+            totalTaxSet { presentmentMoney { amount currencyCode } }
+          }
           pageInfo { hasNextPage }
         }
       }
@@ -73,6 +91,15 @@ const ORDER_RETURNS_QUERY = `#graphql
   }
 `;
 
+// Without read_all_orders, Shopify hides orders over 60 days old.
+export class HiddenOrderError extends Error {
+  constructor() {
+    super(
+      "Shopify no longer shows this order to Gooper.io, usually because it is over 60 days old. Gooper.io sent no refund now. Refund and restock the return in Shopify, then choose Resolved in Shopify.",
+    );
+  }
+}
+
 export async function orderRefunds(admin: AdminGraphql, orderId: string) {
   const { order } = await adminData<{
     order: { refunds: OrderRefund[] } | null;
@@ -82,7 +109,7 @@ export async function orderRefunds(admin: AdminGraphql, orderId: string) {
     { orderId },
     "Shopify could not list this order's refunds.",
   );
-  if (!order) throw new Error("Shopify could not find this order.");
+  if (!order) throw new HiddenOrderError();
   if (order.refunds.length >= 250)
     throw new Error(
       "The refund history may be incomplete. Verify the order in Shopify before proceeding.",
@@ -99,7 +126,14 @@ export async function conflictsWithReceipt(
 ) {
   const { node } = await adminData<{
     node: {
-      refundLineItems: Page & { nodes: { lineItem: { id: string } | null }[] };
+      totalRefundedSet: AmountSet;
+      refundLineItems: Page & {
+        nodes: {
+          lineItem: { id: string } | null;
+          subtotalSet: AmountSet;
+          totalTaxSet: AmountSet;
+        }[];
+      };
     } | null;
   }>(
     admin,
@@ -108,12 +142,23 @@ export async function conflictsWithReceipt(
     "Shopify could not verify the refunded items.",
   );
   const lines = node?.refundLineItems;
+  const currency = node?.totalRefundedSet?.presentmentMoney?.currencyCode;
   return (
     !lines?.nodes.length ||
     lines.pageInfo.hasNextPage ||
     lines.nodes.some(
       ({ lineItem }) =>
         !lineItem || items.some((item) => item.lineItemId === lineItem.id),
+    ) ||
+    // Money beyond the listed items may cover this return. NaN also blocks.
+    !amountOf(node?.totalRefundedSet, currency).lte(
+      lines.nodes.reduce(
+        (sum, line) =>
+          sum
+            .plus(amountOf(line.subtotalSet, currency))
+            .plus(amountOf(line.totalTaxSet, currency)),
+        new Prisma.Decimal("0.01"), // rounding
+      ),
     )
   );
 }
@@ -140,7 +185,14 @@ export async function recordRefund(
   const outcome =
     eventStatus === "FAILED" || payment === "FAILED"
       ? "FAILED"
-      : !matches
+      : !matches &&
+          !(
+            payment === "PENDING" &&
+            expected.amount &&
+            expected.currencyCode &&
+            actual?.currencyCode === expected.currencyCode &&
+            /^0+(?:\.0+)?$/.test(actual.amount)
+          )
         ? "MISMATCH"
         : payment;
   const failureReason =
@@ -230,7 +282,8 @@ export async function discoverReturn(
   const ambiguous = new Error(
     "Shopify may already have this return. Check the order and resolve it in Shopify.",
   );
-  if (!order || order.returns.pageInfo.hasNextPage) throw ambiguous;
+  if (!order) throw new HiddenOrderError();
+  if (order.returns.pageInfo.hasNextPage) throw ambiguous;
   const matches = [];
   for (const candidate of order.returns.nodes) {
     const created = Date.parse(candidate.createdAt);

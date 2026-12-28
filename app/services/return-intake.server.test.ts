@@ -87,6 +87,13 @@ test("merchant resolution rejects unsafe addresses and never fetches arbitrary h
 });
 
 test("directory updates require Shopify's canonical shop to match the installation", async (t) => {
+  mockDelegate(
+    t,
+    prisma,
+    "$transaction",
+    async (run: (tx: typeof prisma) => Promise<unknown>) => run(prisma),
+  );
+  mockDelegate(t, prisma, "$executeRaw", async () => 0);
   // Syncing reads the stored row first, to carry forward names the store has
   // been renamed away from.
   mockDelegate(t, prisma.merchantDirectory, "findUnique", async () => null);
