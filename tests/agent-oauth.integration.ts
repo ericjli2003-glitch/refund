@@ -1,4 +1,5 @@
 import { addConnectionEmail } from "../app/services/connection-email.server";
+import { maskEmail } from "../app/services/email-address.server";
 import { reserveEmail } from "../app/services/email-send-window.server";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -1053,9 +1054,9 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         // No live upstream. Permit only the four read-only Shopify operations
         // needed for ownership, item availability and the estimate.
         let scenario = "empty";
-        const secondOrder = "gid://shopify/Order/20";
-        const second = "second-" + email;
-        const product = "QA Return Test Item";
+        let annCount = 1;
+        const second = "ann-" + email;
+        const product = "Lamp";
         const order = { id: "gid://shopify/Order/1", name: "#1001", email };
         const line = { id: "gid://shopify/LineItem/1" };
         const money = (amount: string) => ({ amount, currencyCode: "CAD" });
@@ -1074,34 +1075,30 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
               if (scenario === "empty") return data({ orders: { nodes: [] } });
               if (scenario === "unavailable")
                 return new Response(null, { status: 503 });
-              return data({
-                orders: {
+              const nodes = Array.from({ length: annCount }, (_, i) => ({
+                id:
+                  scenario === "duplicate"
+                    ? order.id
+                    : "gid://shopify/Order/" + (20 + i),
+                name: "#" + (1020 + i),
+                email: second,
+                processedAt: new Date(
+                  Date.now() -
+                    (scenario === "expired" ? 45 : 1 + i) * 86_400_000,
+                ).toISOString(),
+                customer: null,
+                lineItems: {
                   nodes: [
                     {
-                      id: scenario === "duplicate" ? order.id : secondOrder,
-                      name: "#1020",
-                      email: second,
-                      processedAt: new Date(
-                        Date.now() -
-                          (scenario === "expired" ? 45 : 1) * 86_400_000,
-                      ).toISOString(),
-                      customer: null,
-                      lineItems: {
-                        nodes: [
-                          {
-                            id: "gid://shopify/LineItem/20",
-                            title:
-                              scenario === "longer"
-                                ? product + " Blue"
-                                : product,
-                            discountedTotalSet: bag("32.00"),
-                          },
-                        ],
-                      },
+                      id: "gid://shopify/LineItem/" + (20 + i),
+                      title:
+                        scenario === "longer" ? product + " Blue" : product,
+                      discountedTotalSet: bag("32.00"),
                     },
                   ],
                 },
-              });
+              }));
+              return data({ orders: { nodes } });
             }
             assert.equal(variables.query, `email:"${email}"`);
             return data({ orders: { nodes: [
@@ -1111,35 +1108,31 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
             ] } });
           }
           if (operation === "VerifiedReturnableFulfillments") {
-            if (variables.o0 === secondOrder)
-              return data({
-                o0: {
-                  nodes:
-                    scenario === "returned"
-                      ? []
-                      : [
-                          {
-                            returnableFulfillmentLineItems: {
-                              nodes: [
-                                {
-                                  quantity: 1,
-                                  fulfillmentLineItem: {
-                                    id: "gid://shopify/FulfillmentLineItem/20",
-                                    lineItem: {
-                                      id: "gid://shopify/LineItem/20",
-                                    },
-                                  },
-                                },
-                              ],
-                            },
-                          },
-                        ],
-                },
-              });
-            assert.deepEqual(variables, { o0: order.id });
-            return data({ o0: { nodes: [{ returnableFulfillmentLineItems: { nodes: [{
-              quantity: 1, fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/1", lineItem: line },
-            }] } }] } });
+            const entries = Object.entries(variables as Record<string, string>);
+            return data(
+              Object.fromEntries(
+                entries.map(([key, id]) => {
+                  const number = id.split("/").pop();
+                  if (scenario === "returned" && number === "20")
+                    return [key, { nodes: [] }];
+                  const item = {
+                    quantity: 1,
+                    fulfillmentLineItem: {
+                      id: "gid://shopify/FulfillmentLineItem/" + number,
+                      lineItem: { id: "gid://shopify/LineItem/" + number },
+                    },
+                  };
+                  return [
+                    key,
+                    {
+                      nodes: [
+                        { returnableFulfillmentLineItems: { nodes: [item] } },
+                      ],
+                    },
+                  ];
+                }),
+              ),
+            );
           }
           if (query.includes("OriginalPaymentEligibility")) {
             const payment = { order: { transactions: [{
@@ -1231,12 +1224,58 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
             true,
           );
           assert.match(paused.content[0].text, /Whose purchase/);
-          assert.doesNotMatch(paused.content[0].text, /buyer-|second-/);
+          assert.doesNotMatch(paused.content[0].text, /buyer-|ann-/);
         }
         assert.equal(
           operations.filter((op) => op === "VerifiedReturnCalculation").length,
           1,
         );
+        for (const [mode, count] of [
+          ["returned", 2],
+          ["available", 2],
+          ["available", 5],
+          ["available", 6],
+        ] as const) {
+          await qa.test(
+            "shared Lamp search with " + count + " orders, newest " + mode,
+            async () => {
+              scenario = mode;
+              annCount = count;
+              const search = await body("find_returnable_items", {
+                store: shop,
+                query: product,
+              });
+              const paused = await body(
+                "quote_return",
+                { store: shop, returning: [{ product }] },
+                true,
+              );
+              assert.equal(search.selectionRequired, true);
+              for (const message of [search.question, paused.content[0].text]) {
+                const buyers = message.split(";");
+                const ann = buyers.find((s: string) =>
+                  s.includes(maskEmail(second)),
+                );
+                const bob = buyers.find((s: string) =>
+                  s.includes(maskEmail(email)),
+                );
+                assert.deepEqual(
+                  ann?.match(/#\d+/g),
+                  ["#1020", "#1021", "#1022", "#1023", "#1024"].slice(0, count),
+                );
+                assert.equal(ann.includes("and more"), count > 5);
+                assert.deepEqual(bob?.match(/#\d+/g), ["#1001"]);
+                assert.ok(!bob.includes("and more"));
+              }
+            },
+          );
+        }
+        assert.equal(
+          operations.filter((op) => op === "VerifiedReturnCalculation").length,
+          1,
+        );
+        annCount = 1;
+        scenario = "longer";
         const chosen = await body("quote_return", {
           store: shop,
           returning: [{ product, order: "#1001" }],

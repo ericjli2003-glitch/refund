@@ -223,20 +223,27 @@ function buyerQuestion(
   order?: string,
 ) {
   if (groups.length < 2) return null;
+  const maxOrders = 5;
   const buyers = groups.flatMap((group) => {
-    const [item] = matchingItems(
+    const matches = matchingItems(
       purchasedItems(inOrder(order, group.orders)),
       product,
     );
-    return item
-      ? [
-          merchantLabel(item.title) +
-            " on order " +
-            merchantLabel(item.orderName) +
-            ", bought with " +
-            group.email,
-        ]
-      : [];
+    // Multiple matching lines on one order count as a single choice.
+    const orders = new Map<string, string>();
+    for (const item of matches) {
+      if (orders.has(item.orderId)) continue;
+      orders.set(
+        item.orderId,
+        `${merchantLabel(item.title)} on order ${merchantLabel(item.orderName)}`,
+      );
+      if (orders.size > maxOrders) break;
+    }
+    if (!orders.size) return [];
+    const shown = [...orders.values()].slice(0, maxOrders).join(", ");
+    return [
+      `${shown}${orders.size > maxOrders ? " and more" : ""}, bought with ${group.email}`,
+    ];
   });
   return buyers.length > 1
     ? "Whose purchase do you mean? " + buyers.join("; ") + "."
