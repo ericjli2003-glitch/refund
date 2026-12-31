@@ -10,6 +10,7 @@ import type {
 import {
   useActionData,
   useLoaderData,
+  useNavigation,
   useRouteLoaderData,
   useRouteError,
   isRouteErrorResponse,
@@ -219,6 +220,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       archivable: canArchiveReturn(agentReturn),
       retryable: canRetryReturn(agentReturn),
       stuck: idle(agentReturn),
+      // Once refunded, the only problems recorded here are about the items.
+      stockUnsure: agentReturn.status.startsWith("REFUND_") && !!agentReturn.failureReason,
       resolvable: canResolveReturn(agentReturn),
       receivable: canReceiveReturn(agentReturn),
       removable: canRemoveReturn(agentReturn),
@@ -301,7 +304,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         heading: archived
           ? "The return wasn't archived"
           : "The return wasn't restored",
-        message: error instanceof Error ? error.message : "Please try again.",
+        error: error instanceof Error ? error.message : "Please try again.",
       };
     }
     return back(archived ? "archived_one" : "restored");
@@ -328,7 +331,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     } catch (error) {
       return {
         heading: retry
-          ? "Retry did not finish"
+          ? "Retry stopped"
           : "The return wasn't marked received",
         error:
           error instanceof Error ? error.message : "The action did not finish.",
@@ -596,6 +599,7 @@ function Dashboard() {
   const actionData = useActionData<typeof action>();
   const fieldError=(field:string)=>actionData && "field" in actionData && actionData.field===field ? actionData.error : undefined;
   const submit = useSubmit();
+  const busy = useNavigation().state !== "idle";
   const bridge = useAppBridge();
   const [storefrontActive, setStorefrontActive] = useState<boolean | null>(
     null,
@@ -711,6 +715,7 @@ function Dashboard() {
       method="post"
       onSubmit={(event) => {
         event.preventDefault();
+        if (busy) return;
         if (intent === "resolveReturn" && !window.confirm(
           "Have you verified the return, payments and inventory in Shopify? This closes the request without moving money or stock and allows new requests for these items."
         )) return;
@@ -727,7 +732,7 @@ function Dashboard() {
           <s-paragraph color="subdued">{explanation}</s-paragraph>
         )}
         <s-box>
-          <s-button type="submit" variant="secondary">
+          <s-button type="submit" variant="secondary" disabled={busy || undefined}>
             {label}
           </s-button>
         </s-box>
@@ -976,10 +981,29 @@ function Dashboard() {
           padding="none"
         >
           <s-box padding="base">
-            <form method="get" action="/app" onSubmit={(event) => { event.preventDefault(); submit(event.currentTarget); }}>
+            <form
+              method="get"
+              action="/app"
+              onSubmit={(event) => {
+                event.preventDefault();
+                submit(event.currentTarget);
+              }}
+              onKeyDownCapture={(event) => {
+                // The custom search field does not submit on Enter.
+                if (event.key !== "Enter" || event.nativeEvent.isComposing ||
+                    (event.target as HTMLElement).localName !== "s-text-field") return;
+                event.preventDefault();
+                event.currentTarget.requestSubmit();
+              }}
+            >
               <s-stack direction="inline" gap="base" alignItems="center">
                 {showArchived && <input type="hidden" name="archived" value="1"/>}
-                <s-text-field key={paging.q} name="q" label="Order, return, refund or status" defaultValue={paging.q} />
+                <s-text-field
+                  key={paging.q}
+                  name="q"
+                  label="Order, return, refund or status"
+                  defaultValue={paging.q}
+                />
                 <s-button type="submit">Search</s-button>
                 {paging.previous && <s-link href={paging.previous}>Previous</s-link>}
                 <s-text>Page {paging.page}</s-text>
@@ -1103,7 +1127,7 @@ function Dashboard() {
                             ) : (
                               <s-badge
                                 tone={
-                                  agentReturn.status !== "NEEDS_ATTENTION" &&
+                                  agentReturn.stockUnsure ? "warning" : agentReturn.status !== "NEEDS_ATTENTION" &&
                                   agentReturn.refundStatus === "SUCCESS"
                                     ? "success"
                                     : agentReturn.stuck || agentReturn.status === "NEEDS_ATTENTION"
@@ -1113,7 +1137,7 @@ function Dashboard() {
                                         : "info"
                                 }
                               >
-                                {describeRefundProgress(agentReturn.stuck ? { status: "NEEDS_ATTENTION" } : agentReturn).title}
+                                {agentReturn.stockUnsure ? "Check the returned items" : describeRefundProgress(agentReturn.stuck ? { status: "NEEDS_ATTENTION" } : agentReturn).title}
                               </s-badge>
                             )}
                             {!preview &&

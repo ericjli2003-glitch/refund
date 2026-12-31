@@ -1,3 +1,4 @@
+import { earlierRefundNote } from "./services/return-order-guard.server";
 import {
   errorForLog,
   ShopperError,
@@ -41,6 +42,7 @@ import { merchantLabel } from "./services/merchant-label.server";
 import {
   matchingItems,
   differentNameNote,
+  onlyOneLeft,
   purchasedItems,
   orderKey,
   MerchantSelectionRequired,
@@ -225,10 +227,18 @@ function buyerQuestion(
   if (groups.length < 2) return null;
   const maxOrders = 5;
   const buyers = groups.flatMap((group) => {
+    // Only five orders are named, so start with the ones that can go back.
+    const canGoBack = new Set(
+      group.orders.flatMap((o) =>
+        o.returnInformation.returnableLineItems.nodes.map(
+          ({ lineItem }) => lineItem.id,
+        ),
+      ),
+    );
     const matches = matchingItems(
       purchasedItems(inOrder(order, group.orders)),
       product,
-    );
+    ).sort((a, b) => Number(canGoBack.has(b.id)) - Number(canGoBack.has(a.id)));
     // Multiple matching lines on one order count as a single choice.
     const orders = new Map<string, string>();
     for (const item of matches) {
@@ -639,7 +649,7 @@ export function createCustomerReturnsMcpServer({
         if (question)
           return json({
             orders: [], selectionRequired: true, question,
-            nextStep: "Ask the shopper which order they mean and wait for their answer before quoting.",
+            nextStep: "Ask the shopper which order they mean and wait for their answer before quoting. If they mean one that isn't named here, search again without a product name to list every order.",
           });
         const products = purchasedItems(orders);
         const found = query ? matchingItems(products, query, true) : products;
@@ -680,6 +690,9 @@ export function createCustomerReturnsMcpServer({
             };
           })
           .filter((order) => order.items.length > 0);
+        // Quoting stops here too, so never send the assistant straight to it.
+        const only =
+          query && !byOrder.length ? onlyOneLeft(found, eligible) : null;
         const partial = (byOrder.length ? byOrder : eligible).filter(
           (order) => order.lineItems?.pageInfo?.hasNextPage,
         );
@@ -694,6 +707,14 @@ export function createCustomerReturnsMcpServer({
               : matches,
             input.query,
           ),
+          ...(only
+            ? {
+                selectionRequired: true,
+                question: `${only.gone} Did you want to return ${only.left}${several ? `, under ${emailOf(only.orderId)}` : ""}?`,
+                nextStep:
+                  "Ask the question and wait for the answer. Quote the listed item only if they say yes. Never assume they want a second return.",
+              }
+            : {}),
           ...(notChecked.length
             ? {
                 emailsNotChecked: notChecked,
@@ -896,6 +917,7 @@ export function createCustomerReturnsMcpServer({
           correlationId: draft?.id,
           ...next,
           nextStep:
+            (await earlierRefundNote(shop, view.orders)) +
             differentNameNote(input.returning, view.items) +
             boughtWith +
             next.nextStep,

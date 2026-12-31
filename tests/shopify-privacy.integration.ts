@@ -443,6 +443,81 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       );
     },
   );
+  await t.test("signed close and reopen allow one retry unless processing was reported", async () => {
+    const { action } = await import("../app/routes/webhooks.returns");
+    const { retryApprovedReturn } = await import("../app/services/automatic-return.server");
+    const money = { presentmentMoney: { amount: "20.00", currencyCode: "CAD" } };
+    const item = { id: "gid://shopify/LineItem/42" };
+    for (const events of [
+      ["close", "reopen"],
+      ["process", "close", "reopen"],
+      ["close", "process", "reopen"],
+    ]) {
+      const orderId = "gid://shopify/Order/55";
+      const returnId = "gid://shopify/Return/77";
+      const { id } = await prisma.agentReturn.create({ data: {
+        shop: b, orderId, returnId, returnStatus: "OPEN", status: "RETURN_OPEN",
+        customerSubjectHash: "test", idempotencyKey: randomUUID(), refundTiming: "IMMEDIATE",
+        requestedLineItems: [{ lineItemId: item.id, quantity: 1 }], ...money.presentmentMoney,
+      } });
+      let payments = 0;
+      const admin = { graphql: async (query: string) => {
+        const data = (value: unknown) => Response.json({ data: value });
+        if (query.includes("OrderRefundsForReturn")) return data({ order: { refunds: payments ? [{
+          id: "gid://shopify/Refund/99", return: { id: returnId }, totalRefundedSet: money,
+          transactions: { nodes: [{ kind: "REFUND", status: "SUCCESS" }], pageInfo: { hasNextPage: false } },
+        }] : [] } });
+        if (query.includes("ReturnStatusForRetry")) return data({ return: { status: "OPEN", order: { id: orderId } } });
+        if (query.includes("ReturnDetailsForProcessing")) return data({ return: {
+          returnLineItems: { nodes: [{ id: "gid://shopify/ReturnLineItem/1", quantity: 1, fulfillmentLineItem: { lineItem: item } }] },
+          reverseFulfillmentOrders: { nodes: [] },
+        } });
+        if (query.includes("SuggestedReturnOutcome")) return data({ return: {
+          exchangeLineItems: { nodes: [] },
+          suggestedFinancialOutcome: { financialTransfer: {
+            amount: money, suggestedTransactions: [{
+              amountSet: money, gateway: "shopify_payments",
+              parentTransaction: { id: "gid://shopify/OrderTransaction/7", gateway: "shopify_payments", manualPaymentGateway: false },
+            }],
+          } },
+        } });
+        if (query.includes("ProcessAutomaticReturn")) {
+          payments++;
+          return data({ returnProcess: { return: { id: returnId, status: "OPEN" }, userErrors: [] } });
+        }
+        throw new Error("Unexpected Shopify call");
+      } };
+      try {
+        for (const event of events) {
+          const body = JSON.stringify({ admin_graphql_api_id: returnId });
+          const request = new Request("https://refund.test/webhooks/returns", {
+            method: "POST", body, headers: {
+              "Content-Type": "application/json", "X-Shopify-Shop-Domain": b,
+              "X-Shopify-Topic": "returns/" + event, "X-Shopify-API-Version": "2026-07",
+              "X-Shopify-Webhook-Id": randomUUID(),
+              "X-Shopify-Hmac-Sha256": createHmac("sha256", "synthetic-signing-key").update(body).digest("base64"),
+            },
+          });
+          const response = await action({ request, url: new URL(request.url), pattern: "/webhooks/returns", params: {}, context: {} });
+          assert.equal(response.status, 200);
+        }
+        const row = await prisma.agentReturn.findUniqueOrThrow({ where: { id } });
+        if (events.includes("process")) {
+          assert.equal(row.returnStatus, "PROCESSED");
+          await assert.rejects(retryApprovedReturn(b, id, admin), /already have been sent/);
+          assert.equal(payments, 0);
+        } else {
+          assert.equal(row.returnStatus, "CLOSED");
+          const result = await retryApprovedReturn(b, id, admin);
+          assert.equal(result.refundStatus, "SUCCESS");
+          await assert.rejects(retryApprovedReturn(b, id, admin));
+          assert.equal(payments, 1);
+        }
+      } finally {
+        await prisma.agentReturn.delete({ where: { id } });
+      }
+    }
+  });
   await t.test("SDK rotation persists the replacement without changing installation time", async () => {
     const { abstractFetch, setAbstractFetchFunc } = await import("@shopify/shopify-api/runtime");
     const key = { id: `offline_${b}` };
@@ -470,6 +545,32 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       assert.equal(rotated.accessToken, "fixture-rotated");
       assert.equal(rotated.refreshToken, "fixture-rotated-refresh");
       assert.deepEqual(rotated.lastAuthenticatedAt, before.lastAuthenticatedAt);
+    } finally {
+      setAbstractFetchFunc(abstractFetch);
+    }
+  });
+  await t.test("a concurrent refresh uses the saved credentials, never the losing pair", async () => {
+    const { abstractFetch, setAbstractFetchFunc } = await import("@shopify/shopify-api/runtime");
+    const where = { id: `offline_${b}` };
+    await prisma.session.update({
+      where,
+      data: { expires: new Date(Date.now() - 60_000), lastAuthenticatedAt: new Date(Date.now() - 120_000) },
+    });
+    setAbstractFetchFunc(async () => {
+      // Another request commits first, while this request is still awaiting Shopify.
+      await prisma.session.update({ where, data: {
+        accessToken: "winner", refreshToken: "winner-refresh", expires: expiresAt,
+      } });
+      return Response.json({
+        access_token: "discard", refresh_token: "discard-refresh",
+        expires_in: 3600, refresh_token_expires_in: 86400, scope: "",
+      });
+    });
+    try {
+      const { session } = await unauthenticated.admin(b);
+      assert.equal(session.accessToken, "winner");
+      assert.equal(session.refreshToken, "winner-refresh");
+      assert.equal((await prisma.session.findUniqueOrThrow({ where })).accessToken, "winner");
     } finally {
       setAbstractFetchFunc(abstractFetch);
     }
@@ -540,7 +641,7 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     assert.equal(await prisma.privacyRequest.count({ where: { shop: b } }), 1);
   });
 
-  await t.test("shop erasure and uninstall are repeatable and tenant-scoped", async () => {
+  await t.test("shop erasure and uninstall are repeatable and tenant-scoped", async (erasure) => {
     // Existing installations predate the migration and still need erasure.
     await prisma.session.updateMany({ where: { shop: a }, data: { lastAuthenticatedAt: null } });
     await deliver(a, "shop/redact");
@@ -551,7 +652,25 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
 
     const uninstallId = randomUUID();
     const triggeredAt = new Date().toISOString();
-    await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
+    await erasure.test("an expired token cannot prevent signed uninstall", async () => {
+      const { abstractFetch, setAbstractFetchFunc } = await import("@shopify/shopify-api/runtime");
+      await prisma.session.update({
+        where: { id: `offline_${b}` },
+        data: { expires: new Date(Date.now() - 60000), refreshToken: "refused" },
+      });
+      let calls = 0;
+      setAbstractFetchFunc(async () => {
+        calls++;
+        return new Response(null, { status: 401 });
+      });
+      try {
+        await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
+        assert.equal(calls, 0);
+        assert.equal(await prisma.session.count({ where: { shop: b } }), 0);
+      } finally {
+        setAbstractFetchFunc(abstractFetch);
+      }
+    });
     await deliver(b, "app/uninstalled", uninstallId, undefined, { triggeredAt });
     assert.equal(await prisma.privacyRequest.count({ where }), 0);
     assert.equal(await prisma.agentReturn.count({ where }), 0);

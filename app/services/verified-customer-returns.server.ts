@@ -6,6 +6,7 @@ import type {
 } from "./automatic-return.server";
 import {
   ReturnNotCreatedError,
+  subtotalHoldsTax,
   type RequestedItem,
 } from "./return-guards.server";
 import { otherReturnReasonId } from "./return-reasons.server";
@@ -95,6 +96,7 @@ const ORDERS_QUERY = `#graphql
         id
         name
         processedAt
+        taxesIncluded
         customer { id }
         email @include(if: $withEmail)
         lineItems(first: 50) {
@@ -103,6 +105,7 @@ const ORDERS_QUERY = `#graphql
             id
             title
             variantTitle
+            isGiftCard
             product @include(if: $withProducts) { id }
             discountedTotalSet { presentmentMoney { amount currencyCode } }
           }
@@ -116,6 +119,7 @@ type AdminOrder = {
   id: string;
   name: string;
   processedAt: string;
+  taxesIncluded?: boolean;
   customer: { id: string } | null;
   email?: string | null;
   lineItems: {
@@ -124,6 +128,7 @@ type AdminOrder = {
       id: string;
       title: string;
       variantTitle?: string|null;
+      isGiftCard?: boolean;
       product?: { id: string } | null;
       discountedTotalSet: { presentmentMoney: Money };
     }>;
@@ -357,7 +362,7 @@ export async function verifiedCustomerOrders(
     customerId: subject,
     orders: owned.map((order) => {
       const byLine = returnable.get(order.id) ?? new Map();
-      let finalSaleExcluded = false;
+      const refused = new Set<string>();
       const title = (line: {title:string;variantTitle?:string|null}) =>
         line.variantTitle && line.variantTitle !== "Default Title" ? line.title+" - "+line.variantTitle : line.title;
       const nodes = order.lineItems.nodes.flatMap((line) => {
@@ -366,8 +371,17 @@ export async function verifiedCustomerOrders(
           0,
         );
         if (quantity < 1) return [];
-        if (line.product && excluded.has(line.product.id)) {
-          finalSaleExcluded = true;
+        // A gift card's code may already be spent. A deleted product or a custom
+        // item can't be checked against the final-sale list.
+        const reason = line.isGiftCard
+          ? "GIFT_CARD"
+          : line.product && excluded.has(line.product.id)
+            ? "FINAL_SALE"
+            : finalSale.length > 0 && !line.product
+              ? "ASK_THE_STORE"
+              : null;
+        if (reason) {
+          refused.add(reason);
           return [];
         }
         return [
@@ -385,6 +399,7 @@ export async function verifiedCustomerOrders(
         id: order.id,
         name: order.name,
         processedAt: order.processedAt,
+        ...(order.taxesIncluded ? { taxesIncluded: true } : {}),
         lineItems: {
           nodes: order.lineItems.nodes.map(line => ({
             id: line.id, presentmentTitle: title(line),
@@ -393,8 +408,8 @@ export async function verifiedCustomerOrders(
             ? { pageInfo: { hasNextPage: true } } : {}),
         },
         returnInformation: {
-          nonReturnableSummary: finalSaleExcluded
-            ? { nonReturnableReasons: ["FINAL_SALE"] }
+          nonReturnableSummary: refused.size
+            ? { nonReturnableReasons: [...refused] }
             : null,
           returnableLineItems: { nodes },
         },
@@ -500,7 +515,14 @@ const CALCULATE_QUERY = `#graphql
     returnCalculate(input: $input) {
       returnLineItems {
         quantity
-        fulfillmentLineItem { lineItem { id } }
+        fulfillmentLineItem {
+          lineItem {
+            id
+            discountedUnitPriceAfterAllDiscountsSet {
+              presentmentMoney { amount currencyCode }
+            }
+          }
+        }
         subtotalSet {
           presentmentMoney { amount currencyCode }
           shopMoney { amount currencyCode }
@@ -539,7 +561,12 @@ export async function calculateVerifiedReturn(
     returnCalculate: {
       returnLineItems: Array<{
         quantity: number;
-        fulfillmentLineItem: { lineItem: { id: string } };
+        fulfillmentLineItem: {
+          lineItem: {
+            id: string;
+            discountedUnitPriceAfterAllDiscountsSet?: { presentmentMoney: Money };
+          };
+        };
         subtotalSet: MoneyBag;
         totalTaxSet: MoneyBag;
         restockingFee: { amountSet: MoneyBag } | null;
@@ -564,6 +591,22 @@ export async function calculateVerifiedReturn(
     throw new ShopperError(
       "Shopify could not calculate this return. Nothing was submitted.",
     );
+  const taxInside = returnCalculate.returnLineItems.map((line) => {
+    if (!order.taxesIncluded) return false;
+    const unit = line.fulfillmentLineItem.lineItem
+      .discountedUnitPriceAfterAllDiscountsSet?.presentmentMoney;
+    const subtotal = line.subtotalSet.presentmentMoney;
+    const tax = line.totalTaxSet.presentmentMoney;
+    const inside = subtotalHoldsTax(
+      subtotal.amount, tax.amount, Number(unit?.amount) * line.quantity,
+    );
+    if (inside === undefined || tax.currencyCode !== subtotal.currencyCode ||
+        (Number(tax.amount) !== 0 && unit?.currencyCode !== subtotal.currencyCode))
+      throw new ShopperError(
+        "Gooper.io couldn't confirm the tax in this refund. Contact the store. Nothing was submitted.",
+      );
+    return inside;
+  });
   const total = (key: "presentmentMoney" | "shopMoney") => {
     const currencyCode =
       returnCalculate.returnLineItems[0].subtotalSet[key].currencyCode;
@@ -580,12 +623,11 @@ export async function calculateVerifiedReturn(
     };
     let credit = 0n;
     let restocking = 0n;
-    for (const line of returnCalculate.returnLineItems) {
-      credit +=
-        credited(line.subtotalSet[key].amount) +
-        credited(line.totalTaxSet[key].amount);
+    returnCalculate.returnLineItems.forEach((line, index) => {
+      credit += credited(line.subtotalSet[key].amount);
+      if (!taxInside[index]) credit += credited(line.totalTaxSet[key].amount);
       restocking += fee(line.restockingFee?.amountSet);
-    }
+    });
     const shipping = fee(returnCalculate.returnShippingFee?.amountSet);
     return {
       returnTotal: {

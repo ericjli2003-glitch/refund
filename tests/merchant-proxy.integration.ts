@@ -199,7 +199,9 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
         "fixture-admin-token",
       );
       if (query.includes("OriginalPaymentEligibility")) {
-        const payment = { order: { transactions: [{
+        const payment = { order: { totalOutstandingSet: { presentmentMoney: { amount: "0.00", currencyCode: "CAD" } },
+            refundDiscrepancySet: { presentmentMoney: { amount: "0.00", currencyCode: "CAD" } },
+            transactions: [{
           kind: "SALE", status: "SUCCESS", gateway: "card", manualPaymentGateway: false,
           amountSet: { presentmentMoney: { amount: "1000.00", currencyCode: "CAD" } },
         }] } };

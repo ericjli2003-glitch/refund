@@ -5,6 +5,7 @@ import { adminData, type AdminGraphql } from "./shopify-admin.server";
 import {
   moneyAmountsMatch,
   sameReturnItems,
+  subtotalHoldsTax,
   type RequestedItem,
 } from "./return-guards.server";
 
@@ -54,10 +55,17 @@ const REFUND_ITEMS_QUERY = `#graphql
   query RefundItemsForReceipt($id: ID!) {
     node(id: $id) {
       ... on Refund {
+        order { taxesIncluded }
         totalRefundedSet { presentmentMoney { amount currencyCode } }
         refundLineItems(first: 250) {
           nodes {
-            lineItem { id }
+            quantity
+            lineItem {
+              id
+              discountedUnitPriceAfterAllDiscountsSet {
+                presentmentMoney { amount currencyCode }
+              }
+            }
             subtotalSet { presentmentMoney { amount currencyCode } }
             totalTaxSet { presentmentMoney { amount currencyCode } }
           }
@@ -126,10 +134,15 @@ export async function conflictsWithReceipt(
 ) {
   const { node } = await adminData<{
     node: {
+      order?: { taxesIncluded: boolean };
       totalRefundedSet: AmountSet;
       refundLineItems: Page & {
         nodes: {
-          lineItem: { id: string } | null;
+          quantity?: number;
+          lineItem: {
+            id: string;
+            discountedUnitPriceAfterAllDiscountsSet?: AmountSet;
+          } | null;
           subtotalSet: AmountSet;
           totalTaxSet: AmountSet;
         }[];
@@ -143,6 +156,21 @@ export async function conflictsWithReceipt(
   );
   const lines = node?.refundLineItems;
   const currency = node?.totalRefundedSet?.presentmentMoney?.currencyCode;
+  // Fail closed if neither interpretation of a tax-inclusive line fits.
+  const taxOf = (line: NonNullable<typeof lines>["nodes"][number]) => {
+    const tax = amountOf(line.totalTaxSet, currency);
+    if (!node?.order?.taxesIncluded || tax.isZero()) return tax;
+    const unit = amountOf(
+      line.lineItem?.discountedUnitPriceAfterAllDiscountsSet, currency,
+    );
+    const inside = subtotalHoldsTax(
+      line.subtotalSet.presentmentMoney.amount,
+      line.totalTaxSet.presentmentMoney.amount,
+      unit.toNumber() * (line.quantity ?? NaN),
+    );
+    if (inside === undefined) return new Prisma.Decimal(NaN);
+    return inside ? new Prisma.Decimal(0) : tax;
+  };
   return (
     !lines?.nodes.length ||
     lines.pageInfo.hasNextPage ||
@@ -156,7 +184,7 @@ export async function conflictsWithReceipt(
         (sum, line) =>
           sum
             .plus(amountOf(line.subtotalSet, currency))
-            .plus(amountOf(line.totalTaxSet, currency)),
+            .plus(taxOf(line)),
         new Prisma.Decimal("0.01"), // rounding
       ),
     )
@@ -168,7 +196,7 @@ export async function conflictsWithReceipt(
 export async function recordRefund(
   recordId: string,
   refund: OrderRefund,
-  expected: { amount: string | null; currencyCode: string | null },
+  expected: { amount: string | null; currencyCode: string | null; refundId?: string | null },
   client: Prisma.TransactionClient = prisma,
   eventStatus?: ReturnType<typeof refundPaymentStatus>,
 ) {
@@ -239,7 +267,8 @@ export async function recordRefund(
           ? "REFUND_RECORDED"
           : "REFUND_SUBMITTED",
       refundStatus: outcome,
-      failureReason,
+      // A payment settling later says nothing about a stock problem.
+      ...(failureReason || !expected.refundId ? { failureReason } : {}),
     },
   });
   if (!saved.count && eventStatus === "FAILED")

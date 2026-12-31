@@ -41,7 +41,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const blocked = ["CANCELLED", "DECLINED"];
       if (!terminalFailure && !finished) blocked.push("PROCESSED", "CLOSED");
       if (returnStatus === "REQUESTED") blocked.push("OPEN");
-      if (returnStatus === "PROCESSED") blocked.push("CLOSED");
+      // Processed may mean paid or exchanged. Closing must not hide that.
+      if (returnStatus === "CLOSED") blocked.push("PROCESSED");
       // Newer lifecycle states win over delayed deliveries. A finished
       // return during approval must not turn back into a waiting return.
       if (finished)

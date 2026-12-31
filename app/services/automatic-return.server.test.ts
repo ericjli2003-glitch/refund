@@ -1200,3 +1200,50 @@ test("receipt checks allow one cent across the entire refund", async () => {
     );
   }
 });
+
+test("an exchange on the return stops the refund", async (t) => {
+  mockRecords(t, { status: "AWAITING_ITEM", refundTiming: "ON_RECEIPT" });
+  const suggested = outcome("12.60")();
+  const shopify = fakeShopify({
+    OrderRefundsForReturn: () => ({ order: { refunds: [] } }),
+    ReturnStatusForRetry: status("OPEN"),
+    ReturnDetailsForProcessing: details,
+    SuggestedReturnOutcome: () => ({
+      return: {
+        ...suggested.return,
+        exchangeLineItems: { nodes: [{ id: "gid://shopify/ExchangeLineItem/1" }] },
+      },
+    }),
+  });
+  await assert.rejects(receiveReturnedItems(SHOP, "agent-return-1", shopify.admin), /has an exchange/);
+  assert.ok(!shopify.names().includes("ProcessAutomaticReturn"));
+});
+
+test("extra money in a tax-included refund still blocks a receipt", async (t) => {
+  const receive = async (total: string, subtotal: string) => {
+    mockRecords(t, { refundTiming: "ON_RECEIPT" });
+    const shopify = fakeShopify({
+      OrderRefundsForReturn: () => ({ order: { refunds: [refund(null)] } }),
+      RefundItemsForReceipt: () => ({ node: {
+        order: { taxesIncluded: true },
+        totalRefundedSet: amountSet(total),
+        refundLineItems: {
+          nodes: [{
+            quantity: 1,
+            lineItem: { id: "another-line", discountedUnitPriceAfterAllDiscountsSet: amountSet("120.00") },
+            subtotalSet: amountSet(subtotal),
+            totalTaxSet: amountSet("20.00"),
+          }],
+          pageInfo: { hasNextPage: false },
+        },
+      } }),
+      ReturnStatusForRetry: status("OPEN"),
+    });
+    return retryApprovedReturn(SHOP, "agent-return-1", shopify.admin);
+  };
+  await assert.rejects(receive("110.00", "110.00"), /refunded in Shopify after/);
+  for (const subtotal of ["120.00", "100.00"]) {
+    assert.equal((await receive("120.00", subtotal)).status, "AWAITING_ITEM");
+    await assert.rejects(receive("135.00", subtotal), /refunded in Shopify after/);
+  }
+});

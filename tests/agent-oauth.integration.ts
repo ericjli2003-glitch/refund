@@ -1072,7 +1072,7 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
           const data = (payload: unknown) => Response.json({ data: payload });
           if (operation === "OrdersForEmailCheck" || operation === "VerifiedCustomerOrders") {
             if (variables.query === 'email:"' + second + '"') {
-              if (scenario === "empty") return data({ orders: { nodes: [] } });
+              if (["empty", "repeat", "twin", "units"].includes(scenario)) return data({ orders: { nodes: [] } });
               if (scenario === "unavailable")
                 return new Response(null, { status: 503 });
               const nodes = Array.from({ length: annCount }, (_, i) => ({
@@ -1103,7 +1103,15 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
             assert.equal(variables.query, `email:"${email}"`);
             return data({ orders: { nodes: [
               { ...order, processedAt: new Date().toISOString(), customer: null,
-                lineItems: { nodes: [{ ...line, title: product, discountedTotalSet: bag("35.00") }] } },
+                lineItems: { nodes: [
+                  { ...line, title: product, discountedTotalSet: bag("35.00"), quantity: scenario === "units" ? 3 : 1 },
+                  ...(scenario === "twin" ? [{ id: "gid://shopify/LineItem/9", title: product, discountedTotalSet: bag("35.00") }] : []),
+                ] } },
+              ...(scenario === "repeat" ? [{
+                ...order, id: "gid://shopify/Order/9", name: "#1009",
+                processedAt: new Date().toISOString(), customer: null,
+                lineItems: { nodes: [{ id: "gid://shopify/LineItem/9", title: product, discountedTotalSet: bag("35.00") }] },
+              }] : []),
               { id: "gid://shopify/Order/2", email: "another@example.test" },
             ] } });
           }
@@ -1113,10 +1121,10 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
               Object.fromEntries(
                 entries.map(([key, id]) => {
                   const number = id.split("/").pop();
-                  if (scenario === "returned" && number === "20")
+                  if (number === "9" || (scenario === "returned" && number === "20"))
                     return [key, { nodes: [] }];
                   const item = {
-                    quantity: 1,
+                    quantity: scenario === "units" ? 2 : 1,
                     fulfillmentLineItem: {
                       id: "gid://shopify/FulfillmentLineItem/" + number,
                       lineItem: { id: "gid://shopify/LineItem/" + number },
@@ -1135,7 +1143,9 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
             );
           }
           if (query.includes("OriginalPaymentEligibility")) {
-            const payment = { order: { transactions: [{
+            const payment = { order: { totalOutstandingSet: { presentmentMoney: { amount: "0.00", currencyCode: "CAD" } },
+            refundDiscrepancySet: { presentmentMoney: { amount: "0.00", currencyCode: "CAD" } },
+            transactions: [{
               kind: "SALE", status: "SUCCESS", gateway: "card", manualPaymentGateway: false,
               amountSet: { presentmentMoney: { amount: "1000.00", currencyCode: "CAD" } },
             }] } };
@@ -1261,7 +1271,9 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
                 );
                 assert.deepEqual(
                   ann?.match(/#\d+/g),
-                  ["#1020", "#1021", "#1022", "#1023", "#1024"].slice(0, count),
+                  mode === "returned"
+                    ? ["#1021", "#1020"]
+                    : ["#1020", "#1021", "#1022", "#1023", "#1024"].slice(0, count),
                 );
                 assert.equal(ann.includes("and more"), count > 5);
                 assert.deepEqual(bob?.match(/#\d+/g), ["#1001"]);
@@ -1302,6 +1314,41 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
         });
         assert.equal(explicit.orderName, order.name);
         assert.equal(explicit.emailsNotChecked.length, 1);
+        for (const mode of ["repeat", "twin"]) {
+          await qa.test("a restart asks before another purchase: " + mode, async () => {
+            scenario = mode;
+            const before = operations.filter(op => op === "VerifiedReturnCalculation").length;
+            const args = { store: shop, returning: [{ product }] };
+            const restart = await body("quote_return", args, true);
+            assert.match(restart.content[0].text, /earlier return/);
+            const result = await body("find_returnable_items", { store: shop, query: product });
+            assert.equal(result.selectionRequired, true);
+            assert.match(result.question, /earlier return/);
+            assert.match(result.question, /#1001/);
+            assert.match(result.question, mode === "repeat" ? /#1009/ : /the other/);
+            const afterSearch = await body("quote_return", mode === "repeat" ? args : {
+              store: shop, returning: [{ product, order: "#1001" }],
+            }, true);
+            assert.match(afterSearch.content[0].text, /earlier return/);
+            assert.equal(operations.filter(op => op === "VerifiedReturnCalculation").length, before);
+          });
+        }
+        await qa.test("after returning one of three units the next quote explicitly warns", async () => {
+          scenario = "units";
+          const previous = await prisma.agentReturn.create({ data: {
+            shop, customerSubjectHash: "synthetic", orderId: order.id, orderName: order.name,
+            idempotencyKey: randomUUID(), requestedLineItems: [{ lineItemId: line.id, quantity: 1 }],
+            refundId: "gid://shopify/Refund/9", refundStatus: "SUCCESS", status: "REFUND_RECORDED",
+            amount: "35.00", currencyCode: "CAD",
+          } });
+          try {
+            const result = await body("quote_return", { store: shop, returning: [{ product }] });
+            assert.match(result.nextStep, /already issued.*Lamp.*#1001.*another one/);
+            assert.equal(result.needsConfirmation, true);
+          } finally {
+            await prisma.agentReturn.delete({ where: { id: previous.id } });
+          }
+        });
         assert.equal(await prisma.agentReturn.count({ where: { shop } }), 0);
       });
 

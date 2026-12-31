@@ -198,6 +198,38 @@ const describe = (entries: Candidate[]) => {
   );
 };
 
+// The same product bought more than once, when only one of them can go back now
+// and another, still inside the window, can't. A lost reply can make an
+// assistant start over, and it must not move on to the other purchase unasked.
+export function onlyOneLeft(
+  matches: Candidate[],
+  orders: ReturnableOrder[],
+  inWindow: (order: ReturnableOrder) => boolean = () => true,
+) {
+  if (new Set(matches.map(({ title }) => plain(title))).size !== 1) return null;
+  const recent = matches.filter((match) =>
+    orders.some((order) => order.id === match.orderId && inWindow(order)),
+  );
+  const open = recent.filter((match) =>
+    orders.some(
+      (order) =>
+        order.id === match.orderId &&
+        order.returnInformation.returnableLineItems.nodes.some(
+          (node) => node.quantity > 0 && node.lineItem.id === match.lineItemId,
+        ),
+    ),
+  );
+  const gone = recent.filter((match) => !open.includes(match));
+  if (open.length !== 1 || !gone.length) return null;
+  const sameOrder = gone.some(({ orderId }) => orderId === open[0].orderId);
+  return {
+    sameOrder,
+    orderId: open[0].orderId,
+    gone: `${describe(gone)} can't be returned now, maybe because of an earlier return.`,
+    left: `${sameOrder ? "the other " : ""}${describe(open)}`,
+  };
+}
+
 export function exactConversationMerchant(input: string, name: string) {
   try {
     normalizeStoreKey(input);
@@ -319,7 +351,13 @@ export function resolveReturning(
         ),
       );
       if (!open.length)
-        throw new ShopperError("None of those purchases can be returned within the store's return window. Check return status or ask the store.");
+        throw new ShopperError("None of those purchases can be returned now. Check return status or ask the store.");
+      const only = onlyOneLeft(matches, searched, inWindow);
+      // On one order its number can't tell the two apart, so it is no answer.
+      if (only && (!named || only.sameOrder))
+        throw new ShopperError(
+          `${only.gone} Check return status. Ask the customer whether they want to return ${only.left}. If they do, ${only.sameOrder ? "take it from find_returnable_items and pass it as orders with items" : "quote it with that order number"}. Never assume they do.`,
+        );
       matches = open;
     }
     if (!matches.length) {

@@ -732,11 +732,30 @@ test("automatic payment eligibility rejects hand payments and depleted captures"
     manualPaymentGateway: false, gateway: "card", kind: "SALE", status: "SUCCESS",
     amountSet: { presentmentMoney: amount },
   };
+  const set = (value: string) => ({ presentmentMoney: { ...amount, amount: value } });
+  let owed = "0.00";
+  let discrepancy = "0.00";
   const check = (...transactions: unknown[]) => assertOriginalPayment("shop.myshopify.com", "order", amount, {
-    graphql: async () => Response.json({ data: { order: { transactions } } }),
+    graphql: async () => Response.json({ data: { order: {
+      transactions, totalOutstandingSet: set(owed), refundDiscrepancySet: set(discrepancy),
+    } } }),
   });
   await check(transaction);
   await assert.rejects(check({ ...transaction, manualPaymentGateway: true }), /original payment/);
   await assert.rejects(check({ ...transaction, gateway: "manual" }), /original payment/);
   await assert.rejects(check(transaction, { ...transaction, kind: "REFUND" }), /original payment/);
+  owed = "10.00";
+  await assert.rejects(check(transaction), /isn't fully paid/);
+  // An amount-only refund may leave a balance of its own. That isn't a debt.
+  discrepancy = "-10.00";
+  await check(transaction);
+  owed = "-5.00";
+  await check(transaction);
+  discrepancy = "-12.50";
+  await assert.rejects(check(transaction), /without saying which item/);
+  // The store kept a fee on an earlier refund.
+  discrepancy = "12.50";
+  await check(transaction);
+  discrepancy = "unknown";
+  await assert.rejects(check(transaction), /original payment/);
 });

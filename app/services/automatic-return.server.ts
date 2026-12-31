@@ -66,6 +66,7 @@ export type ReturnableOrder = {
   id: string;
   name: string;
   processedAt: string;
+  taxesIncluded?: boolean;
   lineItems?: {
     nodes: {
       id: string;
@@ -247,6 +248,7 @@ const SUGGESTED_OUTCOME_QUERY = `#graphql
     $returnLineItems: [SuggestedOutcomeReturnLineItemInput!]!
   ) {
     return(id: $returnId) {
+      exchangeLineItems(first: 1) { nodes { id } }
       suggestedFinancialOutcome(
         returnLineItems: $returnLineItems
         exchangeLineItems: []
@@ -425,9 +427,10 @@ export async function processApprovedReturn({
 
   const noRefund =
     "Shopify could not calculate a refund to the original payment method for this return. No refund was issued.";
-  const transfer = (
+  const suggested = (
     await adminData<{
       return: {
+        exchangeLineItems?: { nodes: Array<{ id: string }> };
         suggestedFinancialOutcome: {
           financialTransfer: {
             amount?: { presentmentMoney: Money };
@@ -447,7 +450,14 @@ export async function processApprovedReturn({
       },
       noRefund,
     )
-  ).return?.suggestedFinancialOutcome.financialTransfer;
+  ).return;
+  // The suggestion leaves exchanges out, so paying it would refund the customer
+  // in full while the store still owes them the replacement.
+  if (suggested?.exchangeLineItems?.nodes.length)
+    throw new Error(
+      "This return has an exchange in Shopify, so Gooper.io sent no refund. Finish it in Shopify, then choose Resolved in Shopify. Or remove the exchange there and use Retry.",
+    );
+  const transfer = suggested?.suggestedFinancialOutcome?.financialTransfer;
   if (!transfer?.amount || !transfer.suggestedTransactions)
     throw new Error(noRefund);
   if (
@@ -566,7 +576,7 @@ async function settledOrBlocked(
     refunds.every(refund =>
       Date.parse(refund.createdAt) < record.createdAt.getTime() - REFUND_CLOCK_SKEW_MS
     );
-  if (linked.length || refunds.length >= 250 || (record.refundAttemptedAt && !guessed) || ["PROCESSED", "CLOSED", "CANCELLED", "DECLINED"].includes(record.returnStatus ?? ""))
+  if (linked.length || refunds.length >= 250 || (record.refundAttemptedAt && !guessed) || ["PROCESSED", "CANCELLED", "DECLINED"].includes(record.returnStatus ?? ""))
     throw new Error("A payment may already have been sent. Check the payments in Shopify. Gooper.io will not send another refund.");
   for (const refund of refunds) {
     // Shopify timestamps can be rounded to a whole second.
@@ -852,7 +862,13 @@ export async function retryApprovedReturn(
         refundId: null,
         OR: [
           { returnStatus: null },
-          { returnStatus: { in: ["REQUESTED", "OPEN"] } },
+          // Shopify was just asked and says it is open. A stored CLOSED is then
+          // older than a reopening, unless it arrived during this retry.
+          {
+            returnStatus: {
+              in: ["REQUESTED", "OPEN", ...(record.returnStatus === "CLOSED" ? ["CLOSED"] : [])],
+            },
+          },
         ],
       },
       data: {

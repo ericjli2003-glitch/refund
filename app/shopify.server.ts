@@ -19,20 +19,27 @@ import {
 
 // The SDK uses storeSession for both interactive exchange and refresh.
 // Only interactive exchange may establish a new installation. Bind a refresh
-// to the credentials it actually loaded, including webhook and proxy calls.
-const refresh = new AsyncLocalStorage<{ previous?: Session }>();
+// to the credentials it actually loaded, including proxy calls.
+const refresh = new AsyncLocalStorage<{ previous?: Session; loadedAt?: number }>();
 function withRefreshGuard<A extends unknown[], R>(run: (...args: A) => R) {
   return (...args: A) => refresh.run({}, () => run(...args));
 }
+
+// No webhook here needs the store's session, and the SDK renews an old token
+// whenever it loads one. A refused renewal fails the delivery with a 500, so an
+// uninstalled store would never be erased. The signature is checked first.
+const inWebhook = new AsyncLocalStorage<true>();
 
 class SessionStorage extends PrismaSessionStorage<typeof prisma> {
   private originalTokens = new WeakMap<Session, string>();
 
   override async loadSession(id: string) {
+    if (inWebhook.getStore()) return undefined;
+    const loadedAt = Date.now();
     const session = await super.loadSession(id);
     if (session?.accessToken) this.originalTokens.set(session, session.accessToken);
     const attempt = refresh.getStore();
-    if (attempt) attempt.previous = session;
+    if (attempt) Object.assign(attempt, { previous: session, loadedAt });
     observeOfflineLoad(session);
     return session;
   }
@@ -61,13 +68,38 @@ class SessionStorage extends PrismaSessionStorage<typeof prisma> {
       const attempt = refresh.getStore();
       if (attempt) {
         const previous = attempt.previous;
-        if (previous?.id !== id || !previous.refreshToken)
+        if (previous?.id !== id || !previous.refreshToken || !attempt.loadedAt)
           throw new Error("Offline session missing during refresh.");
         const result = await prisma.session.updateMany({
-          where: { id, shop, refreshToken: previous.refreshToken },
+          where: {
+            id, shop, refreshToken: previous.refreshToken,
+            OR: [
+              { lastAuthenticatedAt: null },
+              { lastAuthenticatedAt: { lt: new Date(attempt.loadedAt) } },
+            ],
+          },
           data: credentials,
         });
-        if (!result.count) throw new Error("Offline session changed during refresh.");
+        if (!result.count) {
+          // Another request renewed this store first. Use the pair it saved and
+          // drop ours, so no unsaved token is ever used. A store uninstalled or
+          // signed in again since the load must not continue on this refresh.
+          const saved = await prisma.session.findFirst({ where: { id, shop } });
+          if (
+            !saved?.accessToken ||
+            !saved.refreshToken ||
+            !saved.expires ||
+            saved.refreshToken === previous.refreshToken ||
+            saved.expires.getTime() <= Date.now() + 5 * 60_000 ||
+            (saved.lastAuthenticatedAt?.getTime() ?? 0) >= attempt.loadedAt
+          )
+            throw new Error("Offline session changed during refresh.");
+          session.accessToken = saved.accessToken;
+          session.scope = saved.scope ?? undefined;
+          session.expires = saved.expires;
+          session.refreshToken = saved.refreshToken ?? undefined;
+          session.refreshTokenExpires = saved.refreshTokenExpires ?? undefined;
+        }
       } else {
         await prisma.$transaction(async (db) => {
           await lockShopLifecycle(db, shop);
@@ -79,7 +111,7 @@ class SessionStorage extends PrismaSessionStorage<typeof prisma> {
           });
         });
       }
-      this.originalTokens.set(session, accessToken);
+      this.originalTokens.set(session, session.accessToken ?? accessToken);
       return true;
     });
   }
@@ -113,7 +145,10 @@ export const apiVersion = ApiVersion.July26;
 export const addDocumentResponseHeaders = shopify.addDocumentResponseHeaders;
 export const authenticate = {
   ...shopify.authenticate,
-  webhook: withRefreshGuard(shopify.authenticate.webhook),
+  webhook: ((request: Request) =>
+    inWebhook.run(true, () =>
+      shopify.authenticate.webhook(request),
+    )) as typeof shopify.authenticate.webhook,
   public: {
     ...shopify.authenticate.public,
     appProxy: withRefreshGuard(shopify.authenticate.public.appProxy),
