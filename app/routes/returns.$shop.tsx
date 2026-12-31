@@ -130,6 +130,10 @@ function ReturnShippingDetails({
           </a>
           {" "}Cover old labels and attach this one flat to the box. Include any required customs documents and keep your drop-off receipt.
         </p>
+      ) : shipping.automaticLabelStatus === "UNCONFIRMED" ? (
+        <p>Shipping could not be confirmed. Check your email before buying postage. Keep this return and do not submit it again.</p>
+      ) : shipping.automaticLabelStatus === "UNAVAILABLE" ? (
+        <p>No prepaid label is available. Follow the store’s return instructions.</p>
       ) : shipping.labelPending ? (
         <p>The store is preparing your label. Wait for confirmation before buying postage.</p>
       ) : (

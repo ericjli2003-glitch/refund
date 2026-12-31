@@ -304,6 +304,7 @@ export async function saveReturnQuote(context: CustomerContext, quote: Quote) {
   if (
     prior &&
     Date.parse(prior.expiresAt) - Date.now() >= 300_000 &&
+    readBoundQuote(prior.quoteToken, context.shop, context.customerSubjectHash).postageRevision === bound.postageRevision &&
     sameQuote(prior, quote) &&
     !(await quoteRecords(context, prior.quoteId)).length
   )

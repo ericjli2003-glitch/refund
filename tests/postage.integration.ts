@@ -2,88 +2,178 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import prisma from "../app/db.server";
-import { postageAction, postagePage } from "../app/services/postage.server";
 import {
-  addReturnTracking,
+  configurePostage,
+  postageRevision,
+  postagePage,
+  processPostage,
+  assistantShipping,
+} from "../app/services/postage.server";
+import {
   returnShippingFor,
+  addReturnTracking,
 } from "../app/services/return-shipping.server";
 import type { AdminGraphql } from "../app/services/shopify-admin.server";
-
 const db = new URL(process.env.DATABASE_URL || "");
 assert.ok(
   ["localhost", "127.0.0.1"].includes(db.hostname) &&
     db.pathname === "/refund_ci",
 );
-const form = (fields: Record<string, string>) => {
+const plan = {
+  name: "Labels",
+  test: false,
+  freeDevelopmentTest: false,
+  trialDays: 0,
+  currentPeriodEnd: null,
+};
+function consent() {
   const f = new FormData();
-  for (const [k, v] of Object.entries(fields)) f.set(k, v);
+  for (const [k, v] of Object.entries({
+    intent: "enable",
+    name: "Returns",
+    street1: "20 Test Street",
+    city: "Sample",
+    state: "NY",
+    zip: "10001",
+    country: "US",
+    phone: "+12125550123",
+    apiKey: "fake-key-123456789012345",
+    origins: "US,CA",
+    services: "USPS:GroundAdvantage,UPS:Ground",
+    currency: "USD",
+    limit: "10",
+    length: "10",
+    width: "6",
+    height: "2",
+    maxItems: "3",
+    tare: "2",
+    maxWeight: "45",
+    authorize: "yes",
+    certify: "yes",
+    signer: "Sample Signer",
+  }))
+    f.set(k, v);
   return f;
-};
-const destination = {
-  name: "Returns",
-  street1: "20 Test Street",
-  city: "Sample",
-  state: "NY",
-  zip: "10001",
-  country: "US",
-  phone: "+12125550123",
-};
-const connect = {
-  ...destination,
-  intent: "connect",
-  apiKey: "fake-key-123456789012345",
-};
-const quote = {
-  ...destination,
-  intent: "quote",
-  name: "Customer",
-  street1: "30 Example Blvd",
-  length: "10",
-  width: "8",
-  height: "2",
-  weight: "11",
-  ordinary: "yes",
-};
+}
 
-test("postage from approval through delivery using simulated providers", async (t) => {
+test("confirmed assistant return automatically buys and sends postage without merchant action", async (t) => {
   const shop = "postage-" + randomUUID() + ".myshopify.com";
   const customer = { shop, customerSubjectHash: "synthetic" };
-  const original = process.env.GOOPER_LIVE_POSTAGE;
+  const original = { ...process.env };
+  process.env.GOOPER_POSTAGE_PLANS = plan.name;
   delete process.env.GOOPER_LIVE_POSTAGE;
   await prisma.storePolicy.create({ data: { shop } });
   t.after(async () => {
-    if (original === undefined) delete process.env.GOOPER_LIVE_POSTAGE;
-    else process.env.GOOPER_LIVE_POSTAGE = original;
+    for (const name of ["GOOPER_LIVE_POSTAGE", "GOOPER_POSTAGE_PLANS"]) {
+      if (original[name] === undefined) delete process.env[name];
+      else process.env[name] = original[name];
+    }
     await prisma.agentReturn.deleteMany({ where: { shop } });
     await prisma.storePolicy.deleteMany({ where: { shop } });
     assert.equal(await prisma.postageAccount.count({ where: { shop } }), 0);
   });
-  const create = async () =>
+  await t.test(
+    "paid entitlement, opt-in and cross-border authority are required",
+    async () => {
+      assert.ok((await configurePostage(shop, null, consent())).error);
+      assert.ok(
+        (await configurePostage(shop, { ...plan, test: true }, consent()))
+          .error,
+      );
+      const f = consent();
+      f.delete("certify");
+      assert.ok((await configurePostage(shop, plan, f)).error);
+      assert.ok((await configurePostage(shop, plan, consent())).notice);
+      assert.equal(await postageRevision(shop), undefined);
+      process.env.GOOPER_LIVE_POSTAGE = "true";
+      assert.ok(await postageRevision(shop));
+      assert.ok(
+        !JSON.stringify(await postagePage(shop, plan)).includes("fake-key"),
+      );
+      assert.ok(
+        !(
+          await prisma.postageAccount.findUniqueOrThrow({ where: { shop } })
+        ).credentials.includes("fake-key"),
+      );
+    },
+  );
+  const create = async (status = "AWAITING_ITEM") =>
     prisma.agentReturn.create({
       data: {
         ...customer,
         orderId: "gid://shopify/Order/1",
         returnId: "gid://shopify/Return/1",
-        status: "AWAITING_ITEM",
+        status,
         idempotencyKey: randomUUID(),
-        requestedLineItems: [],
+        requestedLineItems: [
+          { lineItemId: "gid://shopify/LineItem/1", quantity: 2 },
+        ],
+        postageJob: { create: { revision: (await postageRevision(shop))! } },
       },
     });
-  const row = await create();
-  let state = "REQUESTED",
-    mode = "test",
+  let mode = "production",
     rate = "6.30",
     purchases = 0,
     notifications = 0,
     loseBuy = false,
-    loseSend = false;
-  let attached = false;
+    loseSend = false,
+    subscribed = true,
+    origin = "US",
+    grams = 200,
+    attached = false,
+    quotes = 0;
   const pdf =
     "https://easypost-files.s3.us-west-2.amazonaws.com/files/postage_label/label.pdf";
   const shopifyPdf = "https://cdn.shopify.com/label.pdf";
   const tracking = "987654321";
   const admin: AdminGraphql = {
     graphql: async (query, opts) => {
+      if (query.includes("AppPlan"))
+        return Response.json({
+          data: {
+            shop: { plan: { partnerDevelopment: false } },
+            currentAppInstallation: {
+              app: { handle: "gooper" },
+              activeSubscriptions: subscribed
+                ? [{ ...plan, status: "ACTIVE", lineItems: [] }]
+                : [],
+            },
+          },
+        });
+      if (query.includes("PostageParcel"))
+        return Response.json({
+          data: {
+            order: {
+              id: "gid://shopify/Order/1",
+              shippingAddress: {
+                name: "Shopper",
+                address1: "10 Original Street",
+                city: "Sample",
+                provinceCode: "NY",
+                zip: "10002",
+                countryCodeV2: origin,
+                phone: "+12125550111",
+              },
+            },
+            nodes: [
+              {
+                id: "gid://shopify/LineItem/1",
+                title: "Cotton tee",
+                requiresShipping: true,
+                discountedUnitPriceAfterAllDiscountsSet: {
+                  shopMoney: { amount: "12.30", currencyCode: "USD" },
+                },
+                variant: {
+                  inventoryItem: {
+                    countryCodeOfOrigin: "IT",
+                    harmonizedSystemCode: "610910",
+                    measurement: { weight: { unit: "GRAMS", value: grams } },
+                  },
+                },
+              },
+            ],
+          },
+        });
       if (query.includes("AttachPostage")) {
         assert.match(query, /notifyCustomer:\s*true/);
         assert.deepEqual(opts?.variables, {
@@ -107,7 +197,7 @@ test("postage from approval through delivery using simulated providers", async (
       return Response.json({
         data: {
           return: {
-            status: state,
+            status: "OPEN",
             reverseFulfillmentOrders: {
               nodes: [
                 {
@@ -146,16 +236,33 @@ test("postage from approval through delivery using simulated providers", async (
       service: "GroundAdvantage",
       currency: "USD",
     };
+    if (body?.shipment) {
+      quotes++;
+      assert.equal(body.shipment.from_address.street1, "10 Original Street");
+      assert.equal(body.shipment.to_address.street1, "20 Test Street");
+      assert.equal(body.shipment.parcel.weight, 16.11);
+      if (origin === "CA") {
+        const info = body.shipment.customs_info;
+        assert.equal(info.contents_type, "returned_goods");
+        assert.equal(info.customs_items[0].value, 24.6);
+        assert.equal(info.customs_items[0].quantity, 2);
+      } else assert.equal(body.shipment.customs_info, undefined);
+    }
     if (String(url).endsWith("/buy")) {
-      purchases++;
       assert.deepEqual(body, { rate: { id: "rate_a" } });
+      purchases++;
       bought.add(id);
       if (loseBuy) throw new Error("connection lost");
     }
     return Response.json({
       id,
       mode,
-      rates: [service],
+      rates: [
+        { ...service, id: "rate_wrong", currency: "CAD", rate: "1.00" },
+        { ...service, id: "rate_excluded", carrier: "Other", rate: "2.00" },
+        { ...service, id: "rate_high", rate: "12.00" },
+        service,
+      ],
       ...(bought.has(id)
         ? {
             selected_rate: service,
@@ -165,104 +272,93 @@ test("postage from approval through delivery using simulated providers", async (
         : {}),
     });
   };
-  const act = (f: Record<string, string>, id = row.id, store = shop) =>
-    postageAction({ admin, shop: store }, id, form(f), send);
-  const buy = async (id = row.id) => {
-    const r = await act(quote, id);
-    assert.ok(r.quote, r.error);
-    return { intent: "buy", confirm: "yes", token: r.quote.rates[0].token };
+  const run = (id: string) =>
+    processPostage(id, { admin: async () => admin, send });
+  const job = (returnKey: string) =>
+    prisma.postageJob.findUniqueOrThrow({ where: { returnKey } });
+  const retry = async (returnKey: string) => {
+    await prisma.postageJob.update({
+      where: { returnKey },
+      data: { nextAttempt: new Date(0) },
+    });
+    await run(returnKey);
   };
   await t.test(
-    "keys are encrypted, excluded from page data and scoped to store",
+    "an unapproved, test, previously shipped, overweight, over-budget or lapsed return cannot spend",
     async () => {
-      assert.ok((await act(connect)).notice);
-      assert.ok(
-        !JSON.stringify(await postagePage(shop, row.id)).includes(
-          connect.apiKey,
-        ),
-      );
-      const a = await prisma.postageAccount.findUniqueOrThrow({
-        where: { shop },
-      });
-      assert.ok(!a.credentials.includes(connect.apiKey));
-      assert.equal(
-        (await postagePage("other.myshopify.com", row.id)).order,
-        null,
-      );
-      assert.ok((await act(quote, row.id, "other.myshopify.com")).error);
-    },
-  );
-  await t.test("requires approval and refuses existing labels", async () => {
-    assert.ok((await act(quote)).error);
-    state = "OPEN";
-    attached = true;
-    assert.ok((await act(quote)).error);
-    attached = false;
-  });
-  await t.test(
-    "test PDF never triggers notification or blocks real postage",
-    async () => {
-      const preview = await act(await buy());
-      assert.equal(preview.label?.test, true);
-      assert.equal(preview.label.url, pdf);
-      assert.equal(notifications, 0);
-      assert.equal(
-        await prisma.returnPostage.count({ where: { returnKey: row.id } }),
-        0,
-      );
-    },
-  );
-  await t.test(
-    "live gate, amount changes, return substitution, missing confirmation and key rotation block purchases",
-    async () => {
+      const requested = await create("RETURN_REQUESTED");
+      await run(requested.id);
+      assert.equal(quotes, 0);
+      await prisma.agentReturn.delete({ where: { id: requested.id } });
+      mode = "test";
+      await run((await create()).id);
       mode = "production";
-      const b = await buy();
-      assert.match((await act(b)).error || "", /disabled/);
-      process.env.GOOPER_LIVE_POSTAGE = "true";
-      assert.ok((await act({ ...b, confirm: "no" })).error);
-      assert.ok((await act(b, (await create()).id)).error);
-      rate = "8.51";
-      assert.ok((await act(b)).error);
+      subscribed = false;
+      await run((await create()).id);
+      subscribed = true;
+      attached = true;
+      await run((await create()).id);
+      attached = false;
+      grams = 900;
+      await run((await create()).id);
+      grams = 200;
+      rate = "11";
+      const capped = await create();
+      await run(capped.id);
       rate = "6.30";
-      await act(connect);
-      assert.ok((await act(b)).error);
-      assert.equal(purchases, 1);
+      assert.equal((await job(capped.id)).status, "UNAVAILABLE");
+      assert.equal(quotes, 2);
+      assert.equal(purchases, 0);
     },
   );
   await t.test(
-    "a concurrent double click and lost payment reply require reconciliation, never repurchase",
+    "configuration changes invalidate queued authority",
     async () => {
-      const a = await buy(),
-        b = await buy();
-      loseBuy = true;
-      await Promise.all([act(a), act(b)]);
-      assert.equal(purchases, 2);
-      assert.equal((await postagePage(shop, row.id)).order?.state, "BUYING");
-      assert.ok((await act(a)).error);
-      assert.equal(purchases, 2);
-      assert.equal((await act({ intent: "review" })).label?.url, pdf);
-      assert.equal((await postagePage(shop, row.id)).order?.state, "PURCHASED");
+      const row = await create();
+      await configurePostage(shop, plan, consent());
+      await run(row.id);
+      assert.equal((await job(row.id)).status, "UNAVAILABLE");
+      assert.equal(purchases, 0);
+    },
+  );
+  await t.test(
+    "lost purchase and notification replies reconcile by reading the same shipment",
+    async () => {
+      const row = await create();
+      assert.equal(
+        (
+          await assistantShipping(
+            shop,
+            row.idempotencyKey,
+            customer.customerSubjectHash,
+          )
+        )[0].status,
+        "QUEUED",
+      );
+      assert.deepEqual(
+        await assistantShipping(shop, row.idempotencyKey, "other"),
+        [],
+      );
       await assert.rejects(
         addReturnTracking(
           customer,
-          { agentReturnId: row.id, trackingNumber: "MYTRACK" },
+          { agentReturnId: row.id, trackingNumber: "ABC123" },
           admin,
         ),
       );
-    },
-  );
-  await t.test(
-    "check the existing Shopify label after a lost reply, with no second notification",
-    async () => {
-      const shipment = (await postagePage(shop, row.id)).order!.shipment!;
-      const request = { intent: "send", reviewed: "yes", shipment };
-      assert.ok((await act({ ...request, reviewed: "no" })).error);
+      loseBuy = true;
+      await Promise.all([run(row.id), run(row.id)]);
+      assert.equal(purchases, 1);
+      assert.equal(notifications, 0);
+      loseBuy = false;
       loseSend = true;
-      await Promise.all([act(request), act(request)]);
+      await retry(row.id);
+      assert.equal(purchases, 1);
       assert.equal(notifications, 1);
-      assert.equal((await postagePage(shop, row.id)).order?.state, "SENDING");
-      assert.ok((await act({ intent: "review" })).notice);
-      assert.equal((await postagePage(shop, row.id)).order?.state, "SENT");
+      loseSend = false;
+      await retry(row.id);
+      assert.equal((await job(row.id)).status, "SENT");
+      await run(row.id);
       assert.equal(notifications, 1);
       const items = await returnShippingFor(customer, admin);
       assert.equal(
@@ -279,26 +375,36 @@ test("postage from approval through delivery using simulated providers", async (
     },
   );
   await t.test(
-    "normal delivery attaches once and deletion removes its shipment reference",
+    "cross-border automatic shipment uses the confirmed quantities and catalog",
     async () => {
-      loseSend = false;
-      loseBuy = false;
+      origin = "CA";
       attached = false;
-      const next = await create();
-      const label = (await act(await buy(next.id), next.id)).label!;
-      assert.ok(label && !label.test);
-      assert.ok(
-        (
-          await act(
-            { intent: "send", reviewed: "yes", shipment: label.shipment },
-            next.id,
-          )
-        ).notice,
+      const row = await create("REFUND_SUBMITTED");
+      const reply = await assistantShipping(
+        shop,
+        row.idempotencyKey,
+        customer.customerSubjectHash,
+        true,
+        { admin: async () => admin, send },
       );
+      assert.deepEqual(reply, [
+        {
+          orderId: row.orderId,
+          status: "SENT",
+          labelUrl: shopifyPdf,
+          trackingNumber: tracking,
+        },
+      ]);
+      assert.equal((await job(row.id)).status, "SENT");
+      assert.equal(purchases, 2);
       assert.equal(notifications, 2);
-      await prisma.agentReturn.delete({ where: { id: next.id } });
+      await prisma.agentReturn.delete({ where: { id: row.id } });
       assert.equal(
-        await prisma.returnPostage.count({ where: { returnKey: next.id } }),
+        await prisma.returnPostage.count({ where: { returnKey: row.id } }),
+        0,
+      );
+      assert.equal(
+        await prisma.postageJob.count({ where: { returnKey: row.id } }),
         0,
       );
     },

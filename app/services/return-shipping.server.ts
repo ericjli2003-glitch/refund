@@ -34,6 +34,7 @@ export type ReturnShipping = {
   canAddTracking: boolean;
   shippingUnavailable?: boolean;
   labelPending?: boolean;
+  automaticLabelStatus?: string;
 };
 
 // Returns the customer can still ship: approved, and not yet received.
@@ -184,10 +185,12 @@ function describeShipping(
 export async function returnShippingFor(
   context: CustomerContext,
   admin?: AdminGraphql,
-) {
+  restrictTo?: string[],
+):Promise<ReturnShipping[]> {
   const records = await prisma.agentReturn.findMany({
     where: {
       ...historyOwner(context),
+      ...(restrictTo ? { id: { in: restrictTo } } : {}),
       returnId: { not: null },
       itemReceivedAt: null,
       status: { in: SHIPPABLE },
@@ -197,6 +200,7 @@ export async function returnShippingFor(
     select: {
       id: true,
       returnId: true,
+      postageJob: { select: { status: true } },
       postage: { select: { state: true } },
       trackingDeliveryId: true,
       trackingNumber: true,
@@ -227,6 +231,13 @@ export async function returnShippingFor(
             await readShipping(client, record.returnId!),
             record,
           );
+          if (record.postageJob) {
+            const state=record.postageJob.status;
+            const pending=["QUEUED","RUNNING"].includes(state);
+            return { ...result, automaticLabelStatus:state,
+              labelPending:pending && !result.labelUrl,
+              canAddTracking:state==="UNAVAILABLE" && !record.postage && result.canAddTracking };
+          }
           if (record.postage) {
             result.canAddTracking = false;
             if (!result.labelUrl && record.postage.state !== "SENT")
@@ -325,6 +336,7 @@ export async function addReturnTracking(
     where: {
       ...scope,
       postage: null,
+      NOT: { postageJob: { is: { status: { in: ["QUEUED","RUNNING","UNCONFIRMED"] } } } },
       trackingNumber: record.trackingNumber,
       OR: [
         { trackingPendingAt: null },

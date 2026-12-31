@@ -28,7 +28,8 @@ export const addressSchema = z
     phone: z
       .string()
       .trim()
-      .regex(/^\+?[\d ().-]{7,24}$/),
+      .regex(/^\+?[\d ().-]{7,24}$/)
+      .optional(),
     email: z.email().max(254).or(z.literal("")).optional(),
   })
   .refine(

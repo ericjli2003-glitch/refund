@@ -109,8 +109,8 @@ export function MerchantInterview({
               </s-paragraph>
               <s-paragraph>
                 {draft.postage === "EASYPOST"
-                  ? "After saving, open Return labels to connect EasyPost separately."
-                  : "Add your own label on the Shopify return."}{" "}
+                  ? "After saving, open Automatic labels to authorize your account, services and spending cap once."
+                  : "Keep your existing return instructions."}{" "}
                 Verify final-sale collections, warehouse and directory settings
                 separately.
               </s-paragraph>

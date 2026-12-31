@@ -197,6 +197,7 @@ export function addMoney(
 }
 
 const signedQuoteSchema = z.object({
+  postageRevision: z.string().uuid().optional(),
   version: z.literal(1),
   id: z.string().uuid(),
   shop: z.string(),
@@ -281,6 +282,7 @@ export async function createReturnQuote(
   customerToken: CustomerAccess,
   input: unknown,
   checkPayment = assertOriginalPayment,
+  postageRevision?: string,
 ) {
   const parsed = parseQuoteInput(input);
   const issuedAt = Date.now();
@@ -416,6 +418,7 @@ export async function createReturnQuote(
   const quote = {
     version: 1 as const,
     id: quoteId,
+    ...(submissionAvailable && postageRevision ? { postageRevision } : {}),
     shop,
     issuedAt,
     orders: priced.map((entry) => ({
@@ -484,7 +487,9 @@ export async function createReturnQuote(
       (submissionAvailable
         ? isWixStore(shop)
           ? "A return is opened for each order after confirmation."
-          : "A return is opened for each order after confirmation. The store may add return shipping labels in Shopify."
+          : postageRevision
+            ? "After confirmation, Gooper automatically checks prepaid label eligibility using your original shipping address and shares shipping details with EasyPost and the carrier. Wait for label status before mailing. No additional refund deduction."
+            : "A return is opened for each order after confirmation. The store may add return shipping labels in Shopify."
         : refundsOn
           ? "No return has been opened and no shipping label has been created."
           : "Contact the merchant for return approval. No shipping label has been created.") +
@@ -747,6 +752,7 @@ export async function submitReturnQuote(
         idempotencyKey,
         customerNote,
         refundTiming: quote.refundTiming,
+        ...(quote.postageRevision ? { postageRevision: quote.postageRevision } : {}),
         quotedAt: new Date(
           quote.issuedAt ?? quote.expiresAt - QUOTE_LIFETIME_MS,
         ),

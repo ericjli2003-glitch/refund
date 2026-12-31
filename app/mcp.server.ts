@@ -38,6 +38,7 @@ import {
   addReturnTracking,
   returnShippingFor,
 } from "./services/return-shipping.server";
+import { assistantShipping, postageRevision } from "./services/postage.server";
 import { merchantLabel } from "./services/merchant-label.server";
 import {
   matchingItems,
@@ -563,7 +564,7 @@ export function createCustomerReturnsMcpServer({
               submissions: session.submissions,
               shipping: result.shipping,
               nextStep: session.hasSubmissionHistory
-                ? "Report each recorded outcome separately. For each labelUrl, match its agentReturnId and offer a Print return label link. Tell the shopper to cover old labels, attach it flat to that package, include required customs documents and keep the drop-off receipt. If labelPending, advise waiting for the store before buying postage. Never invent a label. Check unresolved returns with the store before retrying."
+                ? "Report each recorded outcome separately. For each labelUrl, match its agentReturnId and offer a Print return label link. Tell the shopper to cover old labels, attach it flat to that package, include required customs documents and keep the drop-off receipt. If labelPending, advise waiting for the label email before mailing. UNAVAILABLE means follow existing shipping instructions. UNCONFIRMED means recheck before buying postage. Never invent a label. Check unresolved returns with the store before retrying."
                 : session.submissions.length
                   ? "The store's system turned down the listed request. Nothing was submitted and no refund was issued. To try again, get a new quote and submit it only if the shopper says yes again."
                   : "No previous submission was found. Use get_return_session to resume a draft.",
@@ -931,10 +932,12 @@ export function createCustomerReturnsMcpServer({
             ...(notChecked.length ? { emailsNotChecked: notChecked } : {}),
           };
         }
+        const labelRules = canSubmit && !input.checkOnly
+          ? await postageRevision(shop).catch(() => undefined) : undefined;
         const quote = await createReturnQuote(shop, customerToken, {
           checkOnly: input.checkOnly,
           ...selection,
-        });
+        }, undefined, labelRules);
         const draft = customerSubjectHash
           ? await saveReturnQuote({ shop, customerSubjectHash, draftId }, quote)
           : null;
@@ -952,6 +955,8 @@ export function createCustomerReturnsMcpServer({
             (await earlierRefundNote(shop, view.orders)) +
             differentNameNote(input.returning, view.items) +
             boughtWith +
+            (labelRules && next.submissionAvailable
+              ? "Before asking for confirmation, explain the automatic label check, use of the original mailing address and sharing with EasyPost and the carrier. Do not ask for an address or promise a label. " : "") +
             next.nextStep,
         });
       } catch (error) {
@@ -1072,6 +1077,8 @@ export function createCustomerReturnsMcpServer({
             result,
             result.quoteId,
           ).catch(() => console.warn("return_draft_status_update_failed"));
+        const labels = customerSubjectHash
+          ? await assistantShipping(shop, result.quoteId, customerSubjectHash, true).catch(() => []) : [];
         const guidance = result.orders.some(
           (o) =>
             o.returnId &&
@@ -1101,7 +1108,10 @@ export function createCustomerReturnsMcpServer({
           message: result.message,
           // Null when no return was opened, so nobody is told to ship
           // an item back for a submission that failed.
-          returnShipping: guidance
+          ...(labels.length ? { automaticLabels: labels } : {}),
+          returnShipping: labels.length
+            ? "For each automaticLabels entry with labelUrl, give the shopper a Print return label link for that order now. Tell them to cover old labels and attach it flat to the box. Otherwise check_return_status can retrieve it later. If queued or running, tell the shopper to wait for the Shopify email or recheck status before mailing. Offer a Print return label link only for an actual labelUrl. If unavailable follow the store’s instructions. If unconfirmed, do not buy additional postage. Never resubmit a return to get a label."
+            : guidance
             ? submittedReturnShipping(guidance, shop)
             : null,
         });

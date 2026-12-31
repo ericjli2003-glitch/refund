@@ -1,20 +1,25 @@
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
 import { seal, unseal } from "./customer-security.server";
-import { adminData, type AdminGraphql } from "./shopify-admin.server";
-import { readShipping, SHIPPABLE } from "./return-shipping.server";
+import { adminData, adminFor, type AdminGraphql } from "./shopify-admin.server";
+import {
+  readShipping,
+  returnShippingFor,
+  SHIPPABLE,
+} from "./return-shipping.server";
 import {
   address,
-  addressSchema,
   easyPost,
   printable,
-  PostageError,
   requirePostage,
-  shipmentRequest,
-  trustedDocument,
-  type Shipment,
-  type PostageRate,
 } from "./easypost.server";
+import { planStatus, type AppPlan } from "./app-plan.server";
+import {
+  approvedRate,
+  parcelFor,
+  settings,
+  planIncludesLabels,
+} from "./label-rules.server";
 
 const attachLabel = `#graphql
  mutation AttachPostage($id:ID!, $label:ReverseDeliveryLabelInput!, $tracking:ReverseDeliveryTrackingInput!) {
@@ -24,377 +29,288 @@ const attachLabel = `#graphql
    }
  }
 `;
-
-type Context = { shop: string; admin: AdminGraphql };
 const live = () => process.env.GOOPER_LIVE_POSTAGE === "true";
 const keyContext = (shop: string) => "postage-account:" + shop;
 function credentials(shop: string, cipher: string) {
-  const value = JSON.parse(unseal(cipher, keyContext(shop)));
-  return {
-    key: String(value.key),
-    destination: addressSchema.parse(value.destination),
-  };
+  return settings.parse(JSON.parse(unseal(cipher, keyContext(shop))));
 }
-const scope = (shop: string, id: string) => ({
-  shop,
-  id,
-  archivedAt: null,
-  itemReceivedAt: null,
-  returnId: { not: null },
-  status: { in: SHIPPABLE },
-  NOT: { customerSubjectHash: { startsWith: "redacted-" } },
-});
-const conflict =
-  "Check the return in Shopify. Only a single approved, unreceived return without a label or tracking is eligible.";
-const uncertain =
-  "Check the existing shipment in EasyPost and the return in Shopify. Do not buy another label.";
-async function eligible(shop: string, id: string) {
-  const row = await prisma.agentReturn.findFirst({
-    where: scope(shop, id),
-    select: {
-      returnId: true,
-      orderName: true,
-      postage: true,
-      trackingNumber: true,
-      trackingDeliveryId: true,
-      trackingPendingAt: true,
-    },
-  });
-  requirePostage(
-    row?.returnId &&
-      !row.trackingNumber &&
-      !row.trackingDeliveryId &&
-      !row.trackingPendingAt,
-    conflict,
-  );
-  return { ...row, returnId: row.returnId };
-}
-async function openShipment(admin: AdminGraphql, id: string) {
-  const current = await readShipping(admin, id);
-  requirePostage(
-    current.status === "OPEN" &&
-      current.reverseFulfillmentOrderId &&
-      !current.delivery,
-    conflict,
-  );
-  return current.reverseFulfillmentOrderId;
-}
-
-export async function postagePage(shop: string, id: string) {
+export async function postagePage(shop: string, plan: AppPlan | null) {
   const account = await prisma.postageAccount.findUnique({ where: { shop } });
-  const row = id
-    ? await prisma.agentReturn.findFirst({
-        where: { shop, id },
-        select: {
-          orderName: true,
-          postage: { select: { state: true, shipment: true } },
-        },
-      })
-    : null;
-  let destination = null;
-  if (account) {
+  let rules = null;
+  if (account)
     try {
-      destination = credentials(shop, account.credentials).destination;
+      const { key, ...other } = credentials(shop, account.credentials);
+      if (key) rules = other;
     } catch {
-      /* Allow key replacement even after a rotation. */
+      /* Allow replacing damaged credentials. */
     }
-  }
   return {
     shop,
-    id,
-    enabled: live(),
-    destination,
+    rules,
     connected: !!account,
-    order: row
-      ? {
-          name: row.orderName || "Approved return",
-          state: row.postage?.state,
-          shipment: row.postage?.shipment,
-        }
-      : null,
+    enabled: live(),
+    eligible: planIncludesLabels(plan),
   };
 }
-
-type Choice = {
-  shipment: string;
-  rate: PostageRate;
-  mode: Shipment["mode"];
-  revision: string;
-  expires: number;
-  fulfillment: string;
-  returnId: string;
-};
-type Result = {
-  notice?: string;
-  error?: string;
-  quote?: {
-    test: boolean;
-    from: string;
-    to: string;
-    parcel: string;
-    rates: Array<{ rate: PostageRate; token: string }>;
-  };
-  label?: {
-    test: boolean;
-    url: string;
-    tracking: string;
-    documents: Array<{ name: string; url: string | null }>;
-    shipment: string;
-  };
-};
-function documents(s: Shipment) {
-  return {
-    test: s.mode === "test",
-    shipment: s.id,
-    ...printable(s),
-    documents: (s.forms || []).map((f) => ({
-      name: f.form_type,
-      url: trustedDocument(f.form_url),
-    })),
-  };
-}
-const expired = "Rate expired or changed. Request fresh rates before buying.";
-const rateContext = (shop: string, id: string) =>
-  "postage-rate:" + shop + ":" + id;
-function unpack(token: string, shop: string, id: string): Choice {
+export async function configurePostage(
+  shop: string,
+  plan: AppPlan | null,
+  form: FormData,
+) {
+  if (form.get("intent") === "disconnect") {
+    await prisma.postageAccount.deleteMany({ where: { shop } });
+    return {
+      notice:
+        "Automatic labels turned off. Existing purchases remain in EasyPost.",
+    };
+  }
   try {
-    return JSON.parse(unseal(token, rateContext(shop, id)));
+    requirePostage(
+      shop.endsWith(".myshopify.com") &&
+        planIncludesLabels(plan) &&
+        form.get("intent") === "enable" &&
+        form.get("authorize") === "yes",
+      "authorization",
+    );
+    const entries = (name: string) =>
+      String(form.get(name) || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const rules = settings.parse({
+      ...Object.fromEntries(form),
+      key: String(form.get("apiKey") || "").trim(),
+      destination: address(form),
+      origins: entries("origins").map((v) => v.toUpperCase()),
+      services: entries("services"),
+      currency: String(form.get("currency") || "")
+        .trim()
+        .toUpperCase(),
+      signer: form.get("signer") || "",
+    });
+    if (rules.origins.some((c) => c !== rules.destination.country))
+      requirePostage(form.get("certify") === "yes", "customs");
+    const values = {
+      revision: randomUUID(),
+      credentials: seal(JSON.stringify(rules), keyContext(shop)),
+    };
+    await prisma.postageAccount.upsert({
+      where: { shop },
+      update: values,
+      create: { shop, ...values },
+    });
+    return {
+      notice: live()
+        ? "Automatic return labels enabled for new eligible assistant quotes."
+        : "Rules saved. Live postage is currently disabled.",
+    };
   } catch {
-    throw new PostageError(expired);
+    return {
+      error:
+        "Check your plan, key, address, parcel limits, services and authorizations. International routes also need a customs signer and certification.",
+    };
   }
 }
 
-export async function postageAction(
-  { shop, admin }: Context,
-  id: string,
-  form: FormData,
-  send: typeof fetch = fetch,
-): Promise<Result> {
+// Bind consent to the specific rules in force at quote time. No retroactive
+// jobs for older returns, replayed confirmations or quotes made in the portal.
+export async function postageRevision(shop: string) {
+  if (!live() || !shop.endsWith(".myshopify.com")) return undefined;
+  return (
+    await prisma.postageAccount.findUnique({
+      where: { shop },
+      select: { revision: true },
+    })
+  )?.revision;
+}
+
+const allowed = ["AWAITING_ITEM", "REFUND_SUBMITTED", "REFUND_RECORDED"];
+const active = {
+  status: { in: allowed },
+  itemReceivedAt: null,
+  archivedAt: null,
+  trackingNumber: null,
+  trackingDeliveryId: null,
+  trackingPendingAt: null,
+  NOT: { customerSubjectHash: { startsWith: "redacted-" } },
+};
+type IO = {
+  admin: (shop: string) => Promise<AdminGraphql>;
+  send: typeof fetch;
+};
+const production: IO = { admin: adminFor, send: fetch };
+const waiting = ["QUEUED", "RUNNING"];
+const MAX = 6;
+
+// The lease covers rating and recovery. Only an inserted purchase reservation
+// can initiate a buy. A previous reservation always means read-only recovery.
+export async function processPostage(returnKey: string, io: IO = production) {
+  if (!live()) return;
+  const claimed = await prisma.postageJob.updateMany({
+    where: {
+      returnKey,
+      status: { in: waiting },
+      nextAttempt: { lte: new Date() },
+      record: { status: { in: allowed } },
+    },
+    data: {
+      status: "RUNNING",
+      attempts: { increment: 1 },
+      nextAttempt: new Date(Date.now() + 180000),
+    },
+  });
+  if (!claimed.count) return;
+  const job = await prisma.postageJob.findUnique({
+    where: { returnKey },
+    include: { record: { include: { postage: true } } },
+  });
+  if (!job) return;
+  const claim = { returnKey, attempts: job.attempts, status: "RUNNING" };
+  const finish = async (status: string) => {
+    await prisma.postageJob.updateMany({ where: claim, data: { status } });
+  };
+  const row = job.record;
+  const { shop, returnId } = row;
   try {
-    const intent = form.get("intent");
-    requirePostage(shop.endsWith(".myshopify.com"), "Use a Shopify store.");
-    if (intent === "disconnect") {
-      await prisma.postageAccount.deleteMany({ where: { shop } });
-      return {
-        notice:
-          "EasyPost disconnected. Existing labels remain in Shopify and EasyPost.",
-      };
-    }
-    if (intent === "connect") {
-      const destination = address(form);
-      const key = String(form.get("apiKey") || "").trim();
-      requirePostage(
-        /^[A-Za-z0-9_-]{20,160}$/.test(key),
-        "Enter a valid EasyPost API key.",
-      );
-      const values = {
-        revision: randomUUID(),
-        credentials: seal(
-          JSON.stringify({ key, destination }),
-          keyContext(shop),
-        ),
-      };
-      await prisma.postageAccount.upsert({
-        where: { shop },
-        update: values,
-        create: { shop, ...values },
-      });
-      return {
-        notice:
-          "Account saved. EasyPost verifies your key when you request rates.",
-      };
-    }
-    const record = await eligible(shop, id);
+    if (
+      !returnId ||
+      !shop.endsWith(".myshopify.com") ||
+      !(await prisma.agentReturn.count({ where: { ...active, id: returnKey } }))
+    )
+      return await finish("UNAVAILABLE");
     const account = await prisma.postageAccount.findUnique({ where: { shop } });
-    requirePostage(account, "Connect the store’s EasyPost account first.");
-    const { key, destination } = credentials(shop, account.credentials);
-    const provider = easyPost(key, send);
-    if (intent === "quote") {
-      requirePostage(!record.postage, uncertain);
-      const shipment = shipmentRequest(form, destination);
-      const fulfillment = await openShipment(admin, record.returnId);
-      const s = await provider.quote(shipment);
-      requirePostage(
-        !s.postage_label && !s.selected_rate && s.rates.length,
-        "No supported rates. Check the route, parcel and carrier accounts or use Shopify’s manual label option.",
+    if (!account || account.revision !== job.revision)
+      return await finish(row.postage ? "UNCONFIRMED" : "UNAVAILABLE");
+    const rules = credentials(shop, account.credentials);
+    const provider = easyPost(rules.key, io.send);
+    const admin = await io.admin(shop);
+    const stillActive = async () =>
+      live() &&
+      (await prisma.postageAccount.count({
+        where: { shop, revision: job.revision },
+      })) === 1 &&
+      (await prisma.postageJob.count({
+        where: { ...claim, record: { ...active, returnId, shop } },
+      })) === 1;
+    let saved = row.postage;
+    if (saved?.state === "SENT") return await finish("SENT");
+    if (!saved) {
+      if (
+        Date.now() - job.createdAt.getTime() > 24 * 3600_000 ||
+        !planIncludesLabels((await planStatus(admin)).plan)
+      )
+        return await finish("UNAVAILABLE");
+      const current = await readShipping(admin, returnId);
+      if (current.status !== "OPEN" || current.delivery)
+        return await finish("UNAVAILABLE");
+      const fulfillment = current.reverseFulfillmentOrderId;
+      requirePostage(fulfillment, "waiting for fulfillment");
+      const parcel = await parcelFor(
+        admin,
+        row.orderId,
+        row.requestedLineItems,
+        rules,
       );
-      const rates = s.rates
-        .sort(
-          (a, b) =>
-            a.currency.localeCompare(b.currency) ||
-            Number(a.rate) - Number(b.rate),
-        )
-        .map((rate) => {
-          const choice: Choice = {
-            shipment: s.id,
-            rate,
-            mode: s.mode,
-            expires: Date.now() + 10 * 60_000,
-            revision: account.revision,
-            fulfillment,
-            returnId: record.returnId,
-          };
-          return {
-            rate,
-            token: seal(JSON.stringify(choice), rateContext(shop, id)),
-          };
-        });
-      const summary = (a: typeof destination) =>
-        [a.name, a.street1, a.street2, a.city, a.state, a.zip, a.country]
-          .filter(Boolean)
-          .join(", ");
-      const p = shipment.parcel;
-      return {
-        quote: {
-          test: s.mode === "test",
-          from: summary(shipment.from_address),
-          to: summary(destination),
-          parcel: `${p.length} × ${p.width} × ${p.height} in · ${p.weight} oz`,
-          rates,
-        },
-      };
-    }
-    if (intent === "buy") {
-      const choice = unpack(String(form.get("token")), shop, id);
-      const { rate, mode, shipment, fulfillment } = choice;
-      requirePostage(
-        form.get("confirm") === "yes" &&
-          !record.postage &&
-          choice.revision === account.revision &&
-          choice.returnId === record.returnId &&
-          choice.expires > Date.now(),
-        expired,
-      );
-      requirePostage(mode === "test" || live(), "Live postage is disabled.");
-      const check = await provider.read(shipment);
-      requirePostage(
-        check.id === shipment &&
-          !check.postage_label &&
-          !check.selected_rate &&
-          check.mode === mode &&
-          check.rates.some(
-            (r) =>
-              r.id === rate.id &&
-              r.rate === rate.rate &&
-              r.currency === rate.currency &&
-              r.service === rate.service &&
-              r.carrier === rate.carrier,
-          ),
-        expired,
-      );
-      requirePostage(
-        (await openShipment(admin, record.returnId)) === fulfillment,
-        conflict,
-      );
-      if (mode === "production") {
-        // Claim under the same row lock as shopper tracking. The reservation
-        // survives a worker crash, timeout, double-click or an ambiguous reply.
-        await prisma.$transaction(async (tx) => {
-          const lock =
-            await tx.$queryRaw`SELECT id FROM "AgentReturn" WHERE id=${id} AND shop=${shop} FOR UPDATE`;
-          requirePostage(Array.isArray(lock) && lock.length, conflict);
-          requirePostage(
-            (await tx.agentReturn.count({
+      if (!(await stillActive())) return await finish("UNAVAILABLE");
+      const quote = await provider.quote(parcel);
+      const rate = approvedRate(rules, quote.rates);
+      if (
+        !rate ||
+        quote.mode !== "production" ||
+        quote.postage_label ||
+        quote.selected_rate
+      )
+        return await finish("UNAVAILABLE");
+      const check = await provider.read(quote.id);
+      const selected = approvedRate(rules, check.rates);
+      if (
+        check.id !== quote.id ||
+        check.mode !== "production" ||
+        check.postage_label ||
+        check.selected_rate ||
+        !selected ||
+        selected.id !== rate.id ||
+        selected.rate !== rate.rate ||
+        selected.carrier !== rate.carrier ||
+        selected.service !== rate.service
+      )
+        return await finish("UNAVAILABLE");
+      const fresh = await readShipping(admin, returnId);
+      if (
+        fresh.status !== "OPEN" ||
+        fresh.delivery ||
+        fresh.reverseFulfillmentOrderId !== fulfillment ||
+        !planIncludesLabels((await planStatus(admin)).plan)
+      )
+        return await finish("UNAVAILABLE");
+      saved = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "AgentReturn" WHERE id=${returnKey} AND shop=${shop} FOR UPDATE`;
+        requirePostage(
+          live() &&
+            (await tx.postageJob.count({
               where: {
-                ...scope(shop, id),
-                returnId: record.returnId,
-                trackingNumber: null,
-                trackingDeliveryId: null,
-                trackingPendingAt: null,
-                postage: null,
+                ...claim,
+                record: { ...active, shop, returnId, postage: null },
               },
             })) &&
-              (await tx.postageAccount.count({
-                where: { shop, revision: choice.revision },
-              })) &&
-              choice.expires > Date.now(),
-            expired,
-          );
-          await tx.returnPostage.create({
-            data: {
-              returnKey: id,
-              shipment,
-              rate: rate.id,
-              fulfillment,
-              state: "BUYING",
-            },
-          });
-        });
-      }
-      const bought = await provider.buy(shipment, rate.id);
-      requirePostage(
-        bought.id === shipment &&
-          bought.mode === mode &&
-          bought.selected_rate?.id === rate.id,
-        uncertain,
-      );
-      const label = documents(bought);
-      if (mode === "production")
-        await prisma.returnPostage.updateMany({
-          where: { returnKey: id, shipment, state: "BUYING" },
-          data: { state: "PURCHASED" },
-        });
-      return { label };
-    }
-    const saved = record.postage;
-    requirePostage(
-      saved && ["review", "send"].includes(String(intent)),
-      uncertain,
-    );
-    const s = await provider.read(saved.shipment);
-    requirePostage(
-      s.mode === "production" &&
-        s.id === saved.shipment &&
-        s.selected_rate?.id === saved.rate,
-      uncertain,
-    );
-    const label = documents(s);
-    const where = {
-      returnKey: id,
-      shipment: s.id,
-      record: { ...scope(shop, id), returnId: record.returnId },
-    };
-    if (intent === "review") {
-      if (saved.state === "SENDING") {
-        const current = await readShipping(admin, record.returnId);
-        const proof = current.delivery?.deliverable;
-        requirePostage(
-          current.reverseFulfillmentOrderId === saved.fulfillment &&
-            proof?.label?.publicFileUrl &&
-            proof.tracking?.number === label.tracking,
-          uncertain,
+            (await tx.postageAccount.count({
+              where: { shop, revision: job.revision },
+            })),
+          "stale",
         );
+        return tx.returnPostage.create({
+          data: {
+            returnKey,
+            shipment: quote.id,
+            rate: rate.id,
+            fulfillment,
+            state: "BUYING",
+          },
+        });
+      });
+      if (!(await stillActive())) return await finish("UNCONFIRMED");
+      await provider.buy(saved.shipment, saved.rate);
+    }
+    const shipment = await provider.read(saved.shipment);
+    requirePostage(
+      shipment.id === saved.shipment &&
+        shipment.mode === "production" &&
+        shipment.selected_rate?.id === saved.rate,
+      "purchase pending",
+    );
+    const label = printable(shipment);
+    const current = await readShipping(admin, returnId);
+    if (current.delivery) {
+      const proof = current.delivery.deliverable;
+      if (
+        proof?.label?.publicFileUrl &&
+        proof.tracking?.number === label.tracking
+      ) {
         await prisma.returnPostage.updateMany({
-          where: { ...where, state: "SENDING" },
+          where: { returnKey, shipment: saved.shipment },
           data: { state: "SENT" },
         });
-        return {
-          notice:
-            "Shopify already has this label. No duplicate notification sent.",
-        };
+        return await finish("SENT");
       }
-      await prisma.returnPostage.updateMany({
-        where: { ...where, state: "BUYING" },
-        data: { state: "PURCHASED" },
-      });
-      return { label };
+      return await finish("UNCONFIRMED");
     }
     requirePostage(
-      live() &&
-        saved.state === "PURCHASED" &&
-        form.get("shipment") === s.id &&
-        form.get("reviewed") === "yes",
-      "Review this label and any customs paperwork before sending.",
+      current.status === "OPEN" &&
+        current.reverseFulfillmentOrderId === saved.fulfillment &&
+        (await stillActive()),
+      "not open",
     );
-    requirePostage(
-      (await openShipment(admin, record.returnId)) === saved.fulfillment,
-      conflict,
-    );
-    const claim = await prisma.returnPostage.updateMany({
-      where: { ...where, state: "PURCHASED" },
+    // A timeout after sending must only check Shopify, never notify twice.
+    const sending = await prisma.returnPostage.updateMany({
+      where: {
+        returnKey,
+        shipment: saved.shipment,
+        state: { in: ["BUYING", "PURCHASED"] },
+        record: { ...active, shop, returnId },
+      },
       data: { state: "SENDING" },
     });
-    requirePostage(claim.count === 1, uncertain);
+    requirePostage(sending.count, "waiting for notification");
     const { reverseDeliveryCreateWithShipping: result } = await adminData<{
       reverseDeliveryCreateWithShipping: {
         reverseDelivery: { id: string } | null;
@@ -408,31 +324,126 @@ export async function postageAction(
         label: { fileUrl: label.url },
         tracking: { number: label.tracking },
       },
-      "Cannot confirm Shopify delivery.",
+      "Attachment unavailable",
     );
     if (result.userErrors.length && !result.reverseDelivery) {
       await prisma.returnPostage.updateMany({
-        where: { ...where, state: "SENDING" },
+        where: { returnKey, shipment: saved.shipment, state: "SENDING" },
         data: { state: "PURCHASED" },
       });
-      throw new PostageError(
-        "Shopify declined the attachment. Check this PDF and the return. Use the existing label if uploading manually.",
-      );
     }
-    requirePostage(result.reverseDelivery?.id, uncertain);
+    requirePostage(result.reverseDelivery?.id, "waiting for attachment");
     await prisma.returnPostage.updateMany({
-      where: { ...where, state: "SENDING" },
+      where: { returnKey, shipment: saved.shipment, state: "SENDING" },
       data: { state: "SENT" },
     });
-    return {
-      notice: "Label attached. Shopify was asked to notify the customer.",
-    };
-  } catch (e) {
-    return {
-      error:
-        e instanceof PostageError
-          ? e.message
-          : "Could not confirm the result. Check the existing shipment and Shopify return before taking further action.",
-    };
+    await finish("SENT");
+  } catch {
+    const reserved = await prisma.returnPostage.count({ where: { returnKey } });
+    if (job.attempts >= MAX)
+      return await finish(reserved ? "UNCONFIRMED" : "UNAVAILABLE");
+    await prisma.postageJob.updateMany({
+      where: claim,
+      data: {
+        status: "QUEUED",
+        nextAttempt: new Date(Date.now() + 10000 * 2 ** (job.attempts - 1)),
+      },
+    });
+  }
+}
+export async function runPostageQueue() {
+  if (!live()) return;
+  const due = await prisma.postageJob.findMany({
+    where: {
+      status: { in: waiting },
+      nextAttempt: { lte: new Date() },
+      record: { status: { in: allowed } },
+    },
+    select: { returnKey: true },
+    orderBy: { nextAttempt: "asc" },
+    take: 4,
+  });
+  await Promise.all(due.map((j) => processPostage(j.returnKey)));
+}
+
+export function startPostageQueue() {
+  if (!live()) return;
+  const tick = async () => {
+    try {
+      await runPostageQueue();
+    } catch {
+      console.warn("postage_queue_unavailable");
+    } finally {
+      setTimeout(tick, 10000).unref();
+    }
+  };
+  setTimeout(tick, 1000).unref();
+}
+
+export async function assistantShipping(
+  shop: string,
+  quoteId: string,
+  subject: string,
+  fulfil = false,
+  io: IO = production,
+) {
+  if (!live()) return [];
+  const jobs = await prisma.postageJob.findMany({
+    where: {
+      record: {
+        shop,
+        customerSubjectHash: subject,
+        OR: [
+          { idempotencyKey: quoteId },
+          { idempotencyKey: { startsWith: quoteId + ":" } },
+        ],
+        status: { in: SHIPPABLE },
+        itemReceivedAt: null,
+      },
+    },
+    select: {
+      returnKey: true,
+      status: true,
+      record: { select: { orderId: true } },
+    },
+  });
+  const summary = jobs.map((j) => ({
+    orderId: j.record.orderId,
+    status: j.status,
+  }));
+  if (!fulfil || !jobs.length) return summary;
+  // Try to return the printable link in the same MCP reply. The durable
+  // worker finishes slow jobs independently of the chat transport.
+  const prepare = async () => {
+    await Promise.all(
+      jobs
+        .filter((j) => j.status === "QUEUED")
+        .map((j) => processPostage(j.returnKey, io)),
+    );
+    const shipping = await returnShippingFor(
+      { shop, customerSubjectHash: subject },
+      await io.admin(shop),
+      jobs.map((j) => j.returnKey),
+    );
+    return jobs.map((j) => {
+      const result = shipping.find((r) => r.agentReturnId === j.returnKey);
+      return {
+        orderId: j.record.orderId,
+        status: result?.automaticLabelStatus || j.status,
+        labelUrl: result?.labelUrl || null,
+        trackingNumber: result?.trackingNumber || null,
+      };
+    });
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      prepare().catch(() => summary),
+      new Promise<typeof summary>((resolve) => {
+        timer = setTimeout(() => resolve(summary), 4500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }

@@ -397,7 +397,19 @@ model AgentStoreLinkRequest {
   @@index([expiresAt])
 }
 
+model PostageJob {
+  returnKey String @id
+  record AgentReturn @relation(fields: [returnKey], references: [id], onDelete: Cascade)
+  revision String
+  status String @default("QUEUED")
+  nextAttempt DateTime @default(now())
+  attempts Int @default(0)
+  createdAt DateTime @default(now())
+  @@index([status, nextAttempt])
+}
+
 model AgentReturn {
+  postageJob PostageJob?
   postage             ReturnPostage?
   id                  String    @id @default(cuid())
   shop                String

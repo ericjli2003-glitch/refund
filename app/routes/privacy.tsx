@@ -99,10 +99,9 @@ export default function Privacy() {
 
         <h2>Sharing and service providers</h2>
         <p>
-          When a merchant requests a postage quote, Gooper.io shares the
+          When a shopper confirms an eligible return with automatic labels enabled, Gooper.io shares the
           sender and destination contact details, package measurements and any
-          customs declaration with EasyPost and its carriers. The merchant
-          controls purchases. Shopify receives the label and tracking for delivery
+          customs declaration with EasyPost and its carriers. Merchants authorize automatic purchases under their shipping rules. Shopify receives the label and tracking for delivery
           to the customer. We store the merchant’s encrypted connection and
           return address until disconnection or store deletion, and shipment
           references with the return. Carrier records follow the provider’s own

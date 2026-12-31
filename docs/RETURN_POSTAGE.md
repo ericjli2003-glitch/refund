@@ -1,29 +1,34 @@
-# Merchant-paid return postage
+# Automatic return postage
 
-Open **Return labels** in Gooper's authenticated Shopify dashboard. Enter the merchant's own EasyPost key and receiving address. Use synthetic details and a test key for a rehearsal. Gooper encrypts both values, scoped to this store. The key never goes to the assistant or back to the browser in dashboard data. The first rate request verifies the key. Finish existing purchases before switching accounts.
+A merchant authorizes shipping once. Gooper checks the authorization and buys postage for qualifying shopper-confirmed MCP returns. There is no merchant approval screen for an individual shipment. The merchant's EasyPost account pays for the label, and the shopper's existing refund quote stays unchanged.
 
-## One parcel per return
+## Setup
 
-1. Open an approved return and choose **Prepare return label**. Confirm the shopper's actual mailing address and enter packed dimensions in inches and weight in ounces.
-2. For cross-border parcels, provide each kind of goods, quantity, country of manufacture, HS code, total line value in USD and total line weight in ounces. Include any applicable filing reference. An authorized person must check and certify these details. Select the customs option for domestic routes that also require declarations.
-3. **Get rates** sends the shipment to EasyPost. Review the route, service, amount and currency. Each quote is valid in Gooper for ten minutes. A test key produces preview labels only. A live purchase requires a separate confirmation.
-4. Inspect the PDF, verify the carrier accepts the parcel and provide any separate customs forms to the customer. **Attach label and notify customer** adds the label and tracking to Shopify and requests notification. Shopify controls email delivery. The signed-in portal and authorized assistant status checks use Shopify's hosted label.
-5. The shopper prints the label, covers previous labels and keeps the drop-off receipt. Receipt and refund stay independent of postage.
+1. Configure a Shopify App Pricing plan for automatic labels. Put its exact active subscription name in the comma-separated `GOOPER_POSTAGE_PLANS` allowlist. Leave the list empty to deny all plans. Test subscriptions and free development plans are excluded. This code does not publish plans or create Shopify charges.
+2. In **Automatic labels**, save the store's EasyPost API key, warehouse, origin countries, approved carrier and service pairs, currency, maximum quoted rate per label, box dimensions, empty packaging weight, maximum packed weight and unit limit. Include only unrestricted goods and routes the account supports. A standard prepaid label can cost money even if unused. Carrier fees, adjustments and duties can apply separately.
+3. Authorize automatic purchases. For international shipments, authorize only paperless routes with accurate catalog details and an authorized customs signer. The app requires a phone, USD line values, HS codes, country of origin and weight for these returns. Exclude routes that require special filings, tax IDs, physical paperwork or restricted goods handling.
+4. Confirm that ordinary shipping instructions work for unsupported parcels. Choose the existing refund timing separately. Refunds on receipt still require a receipt event.
 
-Use Shopify's existing manual upload for multiple shipments, unsupported carriers, goods requiring special handling or declarations this form cannot capture. Never buy a replacement when a purchase is uncertain. Check the shipment ID in EasyPost and use **Check existing shipment** to retrieve an existing label. After an ambiguous Shopify response Gooper checks the existing delivery and never automatically sends again. If unresolved, reconcile in both dashboards. Voids and carrier adjustments are handled in EasyPost.
+The connection and rules are encrypted and bound to the store. Disconnecting invalidates the prior authorization. Finish any active shipments before rotating credentials. Only the backend can reach the postage provider. The assistant never receives the account key or editable shipping parameters.
 
-## Design and rollout
+## Shopper flow
 
-The API creates an ordinary prepaid parcel with the customer as origin and the merchant as destination. Carrier-specific return services can reverse addresses or ignore the return flag. A prepaid label can cost money even if unused. No shopper fee is added, no postage is deducted from a refund, and Gooper does not resell postage or pool merchant accounts.
+The quote describes address use and the potential label. Only after confirmation does the app save a job with the return. The job is bound to the approved rules revision. A return still awaiting approval cannot buy postage. When the return qualifies, Gooper uses the order address, confirmed line quantities and Shopify inventory weights to prepare one parcel. It chooses the least expensive permitted rate in the exact approved currency. The original checkout address is the only supported origin.
 
-- Apply the additive Prisma migration. A store's connection is removed with its policy. Shipment references are removed on customer redaction and cascade with deleted returns. The app does not persist the shopper's mailing address or the provider PDF.
-- Leave `GOOPER_LIVE_POSTAGE` unset or false during testing. This blocks production purchases and shopper notifications. Rate requests still reach the merchant's provider. Use test credentials and synthetic addresses.
-- Before enabling live use, verify carrier terms and account fees, privacy disclosures, PDF hosting, customs forms and tracking on representative routes. Rehearse a domestic parcel, an international parcel and an unavailable route using a development store. Verify the downloaded test PDF has the correct direction. Separately test attaching a sample PDF, Shopify notification and authenticated status on disposable QA. Test mode never attaches a provider test label. Only enable production with explicit authorization.
-- Disconnect removes the encrypted account data. Data shared with EasyPost and carriers follows their own retention rules.
+On success Shopify receives the label and tracking and is asked to notify the shopper. The MCP confirmation can return a print link immediately. When a provider takes longer, the background worker continues independently. The shopper can check status in chat or the portal. The shopper prints the label, covers old labels, attaches it to the box and keeps the drop-off receipt.
+
+A blocked route, over-budget rate or incomplete data falls back to the store's instructions. After a purchase reservation Gooper can retrieve that shipment but never retries the purchase. An uncertain Shopify notification is reconciled from the reverse delivery. An unresolved transaction requires investigation instead of another purchase. There is no automatic refund or void of a carrier charge.
+
+## Release checks
+
+- Leave `GOOPER_LIVE_POSTAGE=false` until release authorization. The worker and quote enrollment are disabled by default. Apply both additive Prisma migrations.
+- Verify Shopify protected customer data access, inventory and order fields, plan matching, carrier credentials, rates, sample PDFs and customs behavior on representative domestic and international lanes. Check the original address and one-box assumption. Review provider and privacy requirements before enabling live purchases.
+- Exercise the provider and Shopify integrations separately with synthetic data. The automated suite simulates external APIs and concurrent submissions. Test-mode carrier responses cannot purchase or attach labels in this service. A real end-to-end purchase requires separate explicit authorization.
+- Use the production HTTP entrypoint for the automatic recovery loop. Customer redaction deletes job and shipment references. Store removal cascades to account credentials. EasyPost and carrier records follow their own retention policies.
 
 ## Guided setup
 
-Open **Return automation → Set up with Claude or ChatGPT**. Review and copy the interview. Paste the assistant's JSON reply back into the same store to compare proposed terms. Only window, limit, refund timing, shipping fee and restocking percentage can populate the editor. Saving, authorization, directory visibility, collection choices and carrier setup remain separate merchant decisions. No merchant tools are exposed on the shopper connector.
+**Return automation → Set up with Claude or ChatGPT** provides a store-specific interview. Paste the proposed JSON into Gooper to compare and fill return policy settings. The merchant still controls saving, billing, directory visibility, shipment rules and spending authorization.
 
 ## References
 

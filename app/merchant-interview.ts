@@ -34,7 +34,7 @@ export function setupPrompt(c: InterviewContext) {
       " " +
       c.currency +
       "), and whether to refund after arrival (ON_RECEIPT) or immediately on shopper confirmation (IMMEDIATE). Explain the risk of paying before receipt. Never stretch a shorter policy to the maximum.",
-    "Confirm the flat return fee (shipping, 0–1000 in store currency) and restocking percentage (0–100). Postage cost is separate from any shopper deduction. Ask whether to add labels manually in Shopify (SHOPIFY) or review prepaid rates per parcel with our own EasyPost account (EASYPOST). Carrier support varies. Mention customs for cross-border parcels.",
+    "Confirm the flat return fee (shipping, 0–1000 in store currency) and restocking percentage (0–100). Postage cost is separate from any shopper deduction. Ask whether to use existing return instructions (SHOPIFY) or enable automatic prepaid labels once with our own EasyPost account (EASYPOST). Ask about a per-label budget, currency, supported routes, carriers and standard parcel limits. These are configured separately in Automatic labels. Carrier support varies. Mention customs for cross-border parcels.",
     "Check final-sale exceptions, warehouse routing and directory visibility (currently " +
       (c.listed ? "listed" : "hidden") +
       "). These are manual dashboard checks. Ask for confirmation of your summary before returning the complete JSON object alone. Keep shop and currency unchanged. Never switch on refunds, certify policy compliance or purchase postage.",

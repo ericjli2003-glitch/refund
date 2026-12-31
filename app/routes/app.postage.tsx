@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   Form,
   useActionData,
@@ -9,24 +8,24 @@ import {
   type ActionFunctionArgs,
 } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { authenticatePlanAdmin } from "../services/app-plan.server";
-import { postagePage, postageAction } from "../services/postage.server";
+import {
+  authenticatePlanAdmin,
+  planSelectionUrl,
+} from "../services/app-plan.server";
+import { postagePage, configurePostage } from "../services/postage.server";
 import type { Address } from "../services/easypost.server";
 
-const returnKey = (request: Request) =>
-  new URL(request.url).searchParams.get("return") || "";
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { session } = await authenticatePlanAdmin(request);
-  return postagePage(session.shop, returnKey(request));
+  const { session, plan, appHandle } = await authenticatePlanAdmin(request);
+  return {
+    ...(await postagePage(session.shop, plan)),
+    plans: planSelectionUrl(session.shop, appHandle),
+  };
 }
 export async function action({ request }: ActionFunctionArgs) {
-  const { session, admin } = await authenticatePlanAdmin(request);
+  const { session, plan } = await authenticatePlanAdmin(request);
   if (request.method !== "POST") throw new Response(null, { status: 405 });
-  return postageAction(
-    { shop: session.shop, admin },
-    returnKey(request),
-    await request.formData(),
-  );
+  return configurePostage(session.shop, plan, await request.formData());
 }
 export const headers: HeadersFunction = (args) => {
   const h = new Headers(boundary.headers(args));
@@ -35,13 +34,7 @@ export const headers: HeadersFunction = (args) => {
   return h;
 };
 
-function Fields({
-  defaults,
-  onCountry,
-}: {
-  defaults?: Address | null;
-  onCountry?: (value: string) => void;
-}) {
+function Fields({ defaults }: { defaults?: Address | null }) {
   return (
     <div className="pl-grid">
       {(
@@ -65,381 +58,228 @@ function Fields({
             type={key === "email" ? "email" : "text"}
             maxLength={key === "country" ? 2 : 100}
             defaultValue={defaults?.[key] || ""}
-            onChange={
-              key === "country"
-                ? (e) => onCountry?.(e.currentTarget.value.trim().toUpperCase())
-                : undefined
-            }
           />
         </label>
       ))}
     </div>
   );
 }
-function Customs() {
-  const [lines, change] = useState(1);
-  return (
-    <fieldset>
-      <legend>Customs · returned goods</legend>
-      <p>
-        Enter actual totals for each type of item. Use the manual option for
-        restricted goods, special filings or tax IDs this form cannot capture.
-      </p>
-      {Array.from({ length: lines }, (_, i) => (
-        <div key={i}>
-          <strong>Item {i + 1}</strong>
-          <div className="pl-grid">
-            {(
-              [
-                ["description", "Specific description"],
-                ["quantity", "Quantity"],
-                ["origin_country", "Made in (country code)"],
-                ["hs_tariff_number", "HS code (6–12 digits)"],
-                ["value", "Line value (USD)"],
-                ["itemWeight", "Line weight (oz)"],
-              ] as const
-            ).map(([key, title]) => (
-              <label key={key}>
-                {title}
-                <input
-                  name={key}
-                  required
-                  maxLength={key === "origin_country" ? 2 : 100}
-                />
-              </label>
-            ))}
-          </div>
-        </div>
-      ))}
-      <div className="pl-row">
-        <button
-          type="button"
-          disabled={lines === 50}
-          onClick={() => change(lines + 1)}
-        >
-          Add another item
-        </button>
-        {lines > 1 && (
-          <button type="button" onClick={() => change(lines - 1)}>
-            Remove last
-          </button>
-        )}
-      </div>
-      <div className="pl-grid">
-        <label>
-          Authorized signer
-          <input name="signer" required />
-        </label>
-        <label>
-          Export filing reference or exemption, if applicable
-          <input name="filing" />
-        </label>
-      </div>
-      <label>
-        <input name="certify" type="checkbox" value="yes" required /> I am
-        authorized to certify this declaration. These details are accurate and
-        complete. I have checked restrictions, duties and required documents for
-        this route.
-      </label>
-    </fieldset>
-  );
-}
 
 export default function Postage() {
-  const { shop, id, order, destination, enabled, connected } =
+  const { shop, rules, connected, enabled, eligible, plans } =
     useLoaderData<typeof loader>();
-  const data = useActionData<typeof action>();
+  const result = useActionData<typeof action>();
   const busy = useNavigation().state !== "idle";
-  const [country, setCountry] = useState("");
-  const [extra, setExtra] = useState(false);
-  const international =
-    country.length === 2 && country !== destination?.country;
-  const [changed, setChanged] = useState<typeof data>();
-  const quote = data !== changed ? data?.quote : undefined;
-  const label = data?.label;
-  const pending = order?.state === "BUYING" || order?.state === "SENDING";
   return (
-    <s-page heading={order ? "Return label · " + order.name : "Return labels"}>
+    <s-page heading="Automatic return labels">
       <s-button slot="secondary-actions" href="/app">
         Back to returns
       </s-button>
-      <div className="pl" key={id}>
+      <div className="pl">
         <style>{styles}</style>
         <header>
           <strong>{shop}</strong>
           <span>
-            {enabled ? "Live purchases available" : "Test purchases only"}
+            {connected && enabled && eligible && rules
+              ? "Automatic labels on"
+              : "Automatic labels off"}
           </span>
         </header>
-        {data?.error && (
-          <s-banner tone="critical" heading="Check the return">
-            {data.error}
-          </s-banner>
-        )}
-        {data?.notice && <s-banner tone="success">{data.notice}</s-banner>}
-        {id && !order && (
-          <s-banner tone="warning">Return unavailable for this store.</s-banner>
-        )}
-        {order?.state === "SENT" && (
-          <s-banner tone="success">
-            Label attached in Shopify. Customers can check their return status
-            for the label.
-          </s-banner>
-        )}
-        {order?.shipment && (
-          <section>
-            <h2>Existing shipment</h2>
-            <p>EasyPost · {order.shipment}</p>
-            {pending && (
-              <p>
-                Confirmation pending. Check this shipment before taking further
-                action. Gooper will never buy a second label for it.
-              </p>
-            )}
-            {!label && destination && order.state !== "SENT" && (
-              <Form method="post">
-                <button name="intent" value="review" disabled={busy}>
-                  Check existing shipment
-                </button>
-              </Form>
-            )}
-          </section>
-        )}
-        {label && (
-          <section>
-            <h2>
-              {label.test
-                ? "Test label · do not ship"
-                : "Check the label before sending"}
-            </h2>
-            <p>Tracking · {label.tracking}</p>
-            <a target="_blank" rel="noreferrer" href={label.url}>
-              Open printable PDF ↗
-            </a>
-            {label.documents.map((d, i) => (
-              <p key={i}>
-                {d.url ? (
-                  <a target="_blank" rel="noreferrer" href={d.url}>
-                    {d.name} ↗
-                  </a>
-                ) : (
-                  d.name + " · open in EasyPost"
-                )}
-              </p>
-            ))}
-            {label.test ? (
-              <p>
-                No customer notification or live postage. Test labels are for
-                preview only.
-              </p>
-            ) : (
-              <Form method="post">
-                <input type="hidden" name="shipment" value={label.shipment} />
-                <p>
-                  Shopify sends the label and tracking. Send any separate
-                  paperwork to the customer yourself before continuing.
-                </p>
-                <label>
-                  <input type="checkbox" name="reviewed" value="yes" required />{" "}
-                  I checked both addresses, the parcel and the label, and
-                  provided all required customs documents.
-                </label>
-                <button
-                  className="primary"
-                  name="intent"
-                  value="send"
-                  disabled={busy || !enabled}
-                >
-                  Attach label and notify customer
-                </button>
-              </Form>
-            )}
-          </section>
-        )}
-        {quote && (
-          <section>
-            <h2>Choose a prepaid service</h2>
-            <p>From {quote.from}</p>
-            <p>To {quote.to}</p>
-            <p>{quote.parcel}</p>
-            <p>
-              {quote.test
-                ? "Test rates only. No charge or notification."
-                : "EasyPost charges your account. Carrier adjustments, duties and account fees may apply. The shopper’s refund stays unchanged."}{" "}
-              Rates expire in 10 minutes.
-            </p>
-            <Form method="post">
-              {quote.rates.map(({ rate, token }) => (
-                <label key={rate.id} className="pl-rate">
-                  <input type="radio" name="token" required value={token} />
-                  <span>
-                    {rate.carrier} · {rate.service}
-                  </span>
-                  <strong>
-                    {rate.currency} {rate.rate}
-                  </strong>
-                </label>
-              ))}
-              <label>
-                <input type="checkbox" required name="confirm" value="yes" />{" "}
-                {quote.test
-                  ? "Use the selected test rate."
-                  : "I confirm these shipment details and authorize this postage purchase at the selected rate."}
-              </label>
-              <button
-                name="intent"
-                value="buy"
-                className="primary"
-                disabled={busy || (!enabled && !quote.test)}
-              >
-                {quote.test ? "Create test PDF" : "Buy selected label"}
-              </button>
-              {!enabled && !quote.test && (
-                <p>
-                  Live purchases are off. Use an EasyPost test account for
-                  previews.
-                </p>
-              )}
-            </Form>
-          </section>
-        )}
-        {order && !order.state && destination && (
-          <section>
-            <h2>Send a parcel back to {destination.name}</h2>
-            <p>
-              {[
-                destination.street1,
-                destination.street2,
-                destination.city,
-                destination.state,
-                destination.zip,
-                destination.country,
-              ]
-                .filter(Boolean)
-                .join(", ")}
-            </p>
-            <Form
-              method="post"
-              autoComplete="off"
-              onChange={() => setChanged(data)}
-            >
-              <fieldset>
-                <legend>Shopper’s shipping address</legend>
-                <p>
-                  Confirm where the customer will mail the parcel. Only use
-                  details authorized for this return.
-                </p>
-                <Fields onCountry={setCountry} />
-              </fieldset>
-              <fieldset>
-                <legend>One packed box</legend>
-                <div className="pl-grid">
-                  {["length", "width", "height", "weight"].map((k) => (
-                    <label key={k}>
-                      {k[0].toUpperCase() + k.slice(1)} (
-                      {k === "weight" ? "oz" : "in"})
-                      <input
-                        name={k}
-                        type="number"
-                        min="0.001"
-                        step="0.001"
-                        required
-                      />
-                    </label>
-                  ))}
-                </div>
-                <label>
-                  <input type="checkbox" name="ordinary" required value="yes" />{" "}
-                  These goods can travel as a standard parcel with no special
-                  handling.
-                </label>
-                {!international && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      name="customs"
-                      value="yes"
-                      checked={extra}
-                      onChange={(e) => setExtra(e.currentTarget.checked)}
-                    />{" "}
-                    This domestic route requires customs paperwork.
-                  </label>
-                )}
-              </fieldset>
-              {(international || extra) && <Customs />}
-              <p>
-                Requesting rates shares the addresses and package details with
-                EasyPost and its carriers. No postage is purchased yet.
-              </p>
-              <button
-                className="primary"
-                name="intent"
-                value="quote"
-                disabled={busy}
-              >
-                Get rates
-              </button>
-            </Form>
-          </section>
-        )}
+        {result?.error && <s-banner tone="critical">{result.error}</s-banner>}
+        {result?.notice && <s-banner tone="success">{result.notice}</s-banner>}
         <section>
-          <details key={JSON.stringify(destination)} open={!destination || !id}>
-            <summary>
-              <strong>
-                {connected ? "Manage EasyPost connection" : "Set up EasyPost"}
-              </strong>
-            </summary>
-            <p>
-              Buy prepaid return labels on your own account for supported
-              domestic and international routes. Use a test key with sample data
-              first. Never paste a key into chat.
-            </p>
-            <Form method="post" autoComplete="off">
+          <h2>One setup for future returns</h2>
+          <p>
+            After the shopper confirms a return in chat and Shopify approves it,
+            Gooper selects the lowest eligible rate, purchases the label and
+            asks Shopify to email it. The shopper can also get the printable
+            label by checking status in chat.
+          </p>
+          <p>
+            If a shipment falls outside your rules, the shopper follows your
+            existing shipping instructions. Refund timing and shopper fees stay
+            unchanged.
+          </p>
+          {connected && (
+            <Form method="post">
+              <button name="intent" value="disconnect" disabled={busy}>
+                Turn off and disconnect
+              </button>
+            </Form>
+          )}
+        </section>
+        {!enabled && (
+          <s-banner tone="info">
+            Live postage is currently disabled. No postage will be purchased.
+          </s-banner>
+        )}
+        {!eligible ? (
+          <section>
+            <h2>Plan with automatic labels required</h2>
+            <p>Carrier postage is billed separately by EasyPost.</p>
+            <s-link href={plans} target="_top">
+              View plans in Shopify
+            </s-link>
+          </section>
+        ) : (
+          <Form
+            method="post"
+            autoComplete="off"
+            key={JSON.stringify(rules) + (result?.notice || "")}
+          >
+            <section>
+              <h2>1. Connect your EasyPost account</h2>
+              <p>
+                Use your own account. The API key stays encrypted in Gooper and
+                never goes into chat. Re-enter it to change rules.
+              </p>
               <label>
-                EasyPost API key
+                Production API key
                 <input
-                  key={data?.notice ?? "new"}
                   name="apiKey"
                   type="password"
-                  required
                   autoComplete="new-password"
+                  required
                   maxLength={160}
                 />
               </label>
               <fieldset>
-                <legend>Where returns go</legend>
-                <Fields defaults={destination} />
+                <legend>Where all returns go</legend>
+                <Fields defaults={rules?.destination} />
               </fieldset>
+            </section>
+            <section>
+              <h2>2. Set spending and routing rules</h2>
+              <p>
+                The shopper ships from their original order address. Gooper only
+                buys a matching service within your cap. The cap covers the
+                quoted rate for one parcel per approved return. Duties,
+                adjustments and account fees may apply separately.
+              </p>
+              <div className="pl-grid">
+                <label>
+                  Maximum per label
+                  <input
+                    required
+                    name="limit"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    defaultValue={rules?.limit}
+                  />
+                </label>
+                <label>
+                  Rate currency
+                  <input
+                    required
+                    name="currency"
+                    placeholder="USD"
+                    maxLength={3}
+                    defaultValue={rules?.currency}
+                  />
+                </label>
+                <label>
+                  Ship from countries
+                  <input
+                    required
+                    name="origins"
+                    placeholder="US, CA"
+                    defaultValue={rules?.origins.join(", ")}
+                  />
+                </label>
+                <label>
+                  Allowed carrier and service pairs
+                  <input
+                    required
+                    name="services"
+                    placeholder="USPS:GroundAdvantage, UPS:Ground"
+                    defaultValue={rules?.services.join(", ")}
+                  />
+                </label>
+              </div>
+              <p>
+                Use comma-separated two-letter country codes and exact EasyPost
+                carrier and service names. Only include lanes and goods your
+                account supports.
+              </p>
+            </section>
+            <section>
+              <h2>3. Standard return box</h2>
+              <p>
+                Gooper combines Shopify item weights with your packaging weight.
+                Set limits for what fits in one box. Missing weights or
+                oversized returns skip automatic postage.
+              </p>
+              <div className="pl-grid">
+                {(
+                  [
+                    ["length", "Length (in)"],
+                    ["width", "Width (in)"],
+                    ["height", "Height (in)"],
+                    ["tare", "Empty packaging (oz)"],
+                    ["maxWeight", "Maximum packed weight (oz)"],
+                    ["maxItems", "Maximum units per box"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key}>
+                    {label}
+                    <input
+                      type="number"
+                      min={key === "maxItems" ? 1 : 0.001}
+                      step={key === "maxItems" ? 1 : 0.001}
+                      required
+                      name={key}
+                      defaultValue={rules?.[key]}
+                    />
+                  </label>
+                ))}
+              </div>
+            </section>
+            <section>
+              <h2>4. International returns</h2>
+              <p>
+                Leave blank for domestic routes. International automation
+                requires accurate product titles, HS codes, country of
+                manufacture, phone and USD line values in Shopify. Only
+                authorize paperless routes that require no additional
+                declarations or separate forms.
+              </p>
+              <label>
+                Authorized customs signer
+                <input name="signer" defaultValue={rules?.signer} />
+              </label>
+              <label>
+                <input name="certify" type="checkbox" value="yes" /> I authorize
+                certification of returned goods using this catalog and these
+                order values for my approved international routes.
+              </label>
+            </section>
+            <section>
+              <h2>Authorize automatic purchases</h2>
+              <label>
+                <input type="checkbox" required name="authorize" value="yes" />{" "}
+                I authorize Gooper to share shipping details and purchase
+                prepaid labels on this EasyPost account without further approval
+                under these rules. All eligible products are ordinary
+                unrestricted goods and fit the configured package limits.
+              </label>
+              <p>
+                Keep your shipping instructions current for shipments outside
+                these rules.
+              </p>
               <button
-                className="primary"
                 name="intent"
-                value="connect"
+                value="enable"
                 disabled={busy}
+                className="primary"
               >
                 {connected
-                  ? "Update account and address"
-                  : "Save account and address"}
+                  ? "Update automatic label rules"
+                  : "Enable automatic labels"}
               </button>
-            </Form>
-            {connected && (
-              <Form method="post">
-                <p>
-                  Changing accounts or disconnecting may prevent access to
-                  pending shipments. Finish those first.
-                </p>
-                <button name="intent" value="disconnect" disabled={busy}>
-                  Disconnect EasyPost
-                </button>
-              </Form>
-            )}
-          </details>
-        </section>
-        <p role="status">
-          {busy
-            ? "Checking details…"
-            : "For multiple boxes, restricted goods or unsupported routes, add a label directly in Shopify. Check for existing postage first."}
-        </p>
-        <s-link href="/app">Back to returns</s-link>
+            </section>
+          </Form>
+        )}
       </div>
     </s-page>
   );

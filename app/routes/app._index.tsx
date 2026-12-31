@@ -814,7 +814,7 @@ function Dashboard() {
               >
                 Open your return portal
               </s-button>
-              {!appStoreShot && <s-button href="/app/postage">Return labels</s-button>}
+              {!appStoreShot && <s-button href="/app/postage">Automatic labels</s-button>}
               {fundedSandbox && (
                 <s-button href="/app/funded-returns">
                   Funded returns sandbox
@@ -1152,14 +1152,10 @@ function Dashboard() {
                                 <s-link
                                   href={`shopify:admin/orders/${agentReturn.orderId.split("/").pop()}`}
                                 >
-                                  Add a return label or tracking
+                                  View return in Shopify
                                 </s-link>
                               )}
                           </s-stack>
-                          {!preview && !showArchived && agentReturn.returnId && !agentReturn.itemReceivedAt &&
-                            ["RETURN_OPEN", "AWAITING_ITEM", "REFUND_SUBMITTED", "REFUND_RECORDED"].includes(agentReturn.status) && (
-                            <s-button href={`/app/postage?return=${encodeURIComponent(agentReturn.id)}`}>Prepare return label</s-button>
-                          )}
                           {preview ? (
                             preview.actionLabel && (
                               <s-box>
