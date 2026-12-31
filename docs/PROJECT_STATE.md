@@ -367,8 +367,10 @@ been exercised.
 
 ### 7. Return labels and tracking (decided and implemented)
 
-Gooper.io uses Shopify's own return labels rather than buying labels from a
-carrier, so there is no carrier account, per-label cost or off-platform billing.
+Shopify remains the source of shopper-visible labels. Merchants can also
+connect their own EasyPost account for prepaid parcels. Live purchases are
+disabled by default. See [Return postage](RETURN_POSTAGE.md) for supported
+workflows, custody of credentials and release checks.
 
 - Merchants create or upload a return label on the return in Shopify admin;
   the dashboard links each open return's order there. Shopify stores it as a

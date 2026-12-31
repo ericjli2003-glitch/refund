@@ -155,6 +155,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         where: { shop, customerSubjectHash },
       }),
       prisma.returnDraft.deleteMany({ where: { shop, OR:[{customerSubjectHash},{id:{in:sharedDrafts}}] } }),
+      prisma.postageJob.deleteMany({ where: { record: { shop, ...returnScope } } }),
+      prisma.returnPostage.deleteMany({ where: { record: { shop, ...returnScope } } }),
       prisma.agentReturn.deleteMany({
         where:{shop,AND:[returnScope,FINISHED_RETURN]},
       }),
@@ -186,6 +188,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         orderId: true,
         orderName: true,
         returnId: true,
+        postage: { select: { shipment: true, state: true } },
         refundId: true,
         status: true,
         returnStatus: true,

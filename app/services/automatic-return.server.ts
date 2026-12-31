@@ -1159,6 +1159,7 @@ export async function executeAutomaticReturn({
   expectedRefund,
   refundTiming,
   quotedAt = new Date(),
+  postageRevision,
   checkPayment = assertOriginalPayment,
   lookupReturnReason = (store) => otherReturnReasonId(store),
 }: {
@@ -1171,6 +1172,7 @@ export async function executeAutomaticReturn({
   expectedRefund: Money;
   refundTiming: RefundTiming;
   quotedAt?: Date;
+  postageRevision?: string;
   checkPayment?: typeof assertOriginalPayment;
   lookupReturnReason?: (shop: string) => Promise<string>;
 }) {
@@ -1283,7 +1285,10 @@ export async function executeAutomaticReturn({
         refundTiming,
       };
       const record = await tx.agentReturn.create({
-        data: { ...data, shop, orderId, idempotencyKey, requestedLineItems: items },
+        data: { ...data, shop, orderId, idempotencyKey, requestedLineItems: items,
+          ...(postageRevision && !isWixStore(shop)
+            ? { postageJob: { create: { revision: postageRevision } } } : {}),
+        },
       });
       return { record, quote, order };
     });

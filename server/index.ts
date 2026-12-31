@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createOAuthRouter } from "./oauth";
 import { createPublicRateLimiter, trustedProxyHops } from "./public-rate-limit";
+import { startPostageQueue } from "../app/services/postage.server";
 import { startMerchantMaintenance } from "../app/services/merchant-maintenance.server";
 
 const app = express();
@@ -70,4 +71,5 @@ app.use(((error, _req, res, _next) => {
 app.listen(Number(process.env.PORT || 3000), "0.0.0.0", () => {
   console.log("Gooper.io HTTP server ready");
   startMerchantMaintenance();
+  startPostageQueue();
 });

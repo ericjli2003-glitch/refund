@@ -35,7 +35,27 @@ model Session {
   lastAuthenticatedAt DateTime? @default(now())
 }
 
+model PostageAccount {
+  shop       String      @id
+  policy     StorePolicy @relation(fields: [shop], references: [shop], onDelete: Cascade)
+  credentials String
+  revision   String
+}
+
+// One durable purchase reservation per return. Never retry a purchase on a
+// lost reply. Retrieve the same EasyPost shipment for reconciliation.
+model ReturnPostage {
+  returnKey String      @id
+  record    AgentReturn @relation(fields: [returnKey], references: [id], onDelete: Cascade)
+  shipment  String      @unique
+  rate      String
+  fulfillment String
+  state     String
+  createdAt DateTime    @default(now())
+}
+
 model StorePolicy {
+  postageAccount          PostageAccount?
   shop                    String    @id
   automaticRefundsEnabled Boolean   @default(false)
   returnWindowDays        Int       @default(30)
@@ -377,7 +397,20 @@ model AgentStoreLinkRequest {
   @@index([expiresAt])
 }
 
+model PostageJob {
+  returnKey String @id
+  record AgentReturn @relation(fields: [returnKey], references: [id], onDelete: Cascade)
+  revision String
+  status String @default("QUEUED")
+  nextAttempt DateTime @default(now())
+  attempts Int @default(0)
+  createdAt DateTime @default(now())
+  @@index([status, nextAttempt])
+}
+
 model AgentReturn {
+  postageJob PostageJob?
+  postage             ReturnPostage?
   id                  String    @id @default(cuid())
   shop                String
   orderId             String

@@ -1,3 +1,4 @@
+import { MerchantInterview } from "../components/MerchantInterview";
 import { displayPolicy, refundLimits } from "../refund-limits";
 import {orderWindowLimit} from "../services/order-window.server";
 import { useEffect, useState, type ReactNode } from "react";
@@ -171,6 +172,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     archivedOne: url.searchParams.get("archived_one") === "true",
     restored: url.searchParams.get("restored") === "true",
     listingSaved: url.searchParams.get("listingSaved") === "true",
+    interviewShop: session.shop,
     returnPortalUrl: `${appOrigin()}/returns/${session.shop}`,
     listingAvailable: canListShop(session.shop),
     listed: merchant.discoveryPublished && canListShop(session.shop),
@@ -584,6 +586,7 @@ function Dashboard() {
     privacyResolved,
     policy,
     siteToolsActivationUrl,
+    interviewShop,
     returnPortalUrl,
     merchantProfileUrl,
     instructionsMaxLength,
@@ -632,6 +635,7 @@ function Dashboard() {
       window.removeEventListener("focus", check);
     };
   }, [bridge]);
+  const [imported, setImported] = useState(false);
   const [confirmRules, setConfirmRules] = useState(false);
   const [automaticRefundsEnabled, setAutomaticRefundsEnabled] = useState(
     policy.automaticRefundsEnabled,
@@ -810,6 +814,7 @@ function Dashboard() {
               >
                 Open your return portal
               </s-button>
+              {!appStoreShot && <s-button href="/app/postage">Automatic labels</s-button>}
               {fundedSandbox && (
                 <s-button href="/app/funded-returns">
                   Funded returns sandbox
@@ -1147,7 +1152,7 @@ function Dashboard() {
                                 <s-link
                                   href={`shopify:admin/orders/${agentReturn.orderId.split("/").pop()}`}
                                 >
-                                  Add a return label or tracking
+                                  View return in Shopify
                                 </s-link>
                               )}
                           </s-stack>
@@ -1356,7 +1361,21 @@ function Dashboard() {
           {maxDays===59 && <s-banner tone="warning" heading="Order history is limited">
             Automatic returns are limited to 59 days until Shopify grants older order access.
           </s-banner>}
-          <details className="gooper-policy-editor" open={policy.currencyChanged || policyOpen || actionData?.heading==="Policy not saved"}>
+          {!appStoreShot && <MerchantInterview
+            context={{shop:interviewShop,currency:policy.currencyCode ?? "",maxDays,listed,
+              days:returnWindowDays,limit:maxAutoRefundAmount,timing:refundTiming,
+              shipping:returnShippingFee,restocking:restockingFeePercent}}
+            onApply={draft=>{
+              setReturnWindowDays(String(draft.days));
+              setMaxAutoRefundAmount(draft.limit.toFixed(2));
+              setRefundTiming(draft.timing);
+              setReturnShippingFee(draft.shipping.toFixed(2));
+              setRestockingFeePercent(String(draft.restocking));
+              setConfirmRules(false);
+              setImported(true);
+            }}
+          />}
+          <details className="gooper-policy-editor" open={imported || policy.currencyChanged || policyOpen || actionData?.heading==="Policy not saved"}>
             <summary>
               <s-text type="strong">Edit automation and return policy</s-text>
             </summary>

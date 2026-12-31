@@ -55,6 +55,7 @@ const shipping = (deliverable: Record<string, unknown> | null) => () => ({
 const noErrors = (field: string) => () => ({ [field]: { reverseDelivery: { id: DELIVERY }, userErrors: [] } });
 
 function ownReturn(t: TestContext, record: Record<string, unknown> | null = {}) {
+  mockDelegate(t, prisma.returnPostage, "findUnique", async () => null);
   mockDelegate(t,prisma.agentReturn,"updateMany",async()=>({count:1}));
   return mockDelegate(t, prisma.agentReturn, "findFirst", async () =>
     record && {
@@ -181,4 +182,12 @@ test("tracking uses the verified address that owns the return", async (t) => {
     /Tracking changed or is being updated/,
   );
   assert.equal(api.calls.length, 0);
+});
+
+test("a label reserved while tracking waited prevents a competing delivery", async (t) => {
+  ownReturn(t);
+  mockDelegate(t, prisma.returnPostage, "findUnique", async () => ({ state: "BUYING" }));
+  const api = fakeShopify({ ReturnShipping: shipping(null) });
+  await assert.rejects(addReturnTracking(CUSTOMER, TRACKING, api.admin), /preparing/);
+  assert.deepEqual(api.names(), []);
 });

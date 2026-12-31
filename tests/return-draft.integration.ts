@@ -30,12 +30,12 @@ const context = {
   shop,
   customerSubjectHash: customerIdentityHash("gid://shopify/Customer/4"),
 };
-function quote(number: string,lifetime=600_000) {
+function quote(number: string,lifetime=600_000, postageRevision?:string) {
   const expiresAt = Date.now() + lifetime;
   const items = [{ lineItemId: `gid://shopify/LineItem/${number}`, quantity: 1 }];
   const expectedRefund = { amount: number, currencyCode: "CAD" };
   const value = {
-    version: 1, id: randomUUID(), shop, subject: context.customerSubjectHash, submissionAvailable: true,
+    version: 1, id: randomUUID(), shop, postageRevision, subject: context.customerSubjectHash, submissionAvailable: true,
     orderId: `gid://shopify/Order/${number}`, items,
     orders: [{ orderId: `gid://shopify/Order/${number}`, items, expectedRefund }],
     expectedRefund, expiresAt,
@@ -207,13 +207,19 @@ async function checkFreshConfirmation() {
     assert.equal(payments, 0);
     assert.equal((await getReturnSession(context)).quoteValid, false);
     Date.now = () => now + 60_000;
-    const fresh = await saveReturnQuote(context, quote("14"));
+    const revision=randomUUID();
+    const fresh = await saveReturnQuote(context, quote("14",600_000,revision));
+    assert.equal(await prisma.postageJob.count({where:{record:{shop}}}),0);
     assert.notEqual(fresh.quoteId, first.quoteId);
     await confirm(await sealedQuoteFor(context, fresh.quote.quoteId));
     assert.equal(payments, 1);
     await assert.rejects(sealedQuoteFor(context, first.quoteId), /replaced/);
     await assert.rejects(confirm(first.quoteToken), /new quote/);
     await confirm(fresh.quote.quoteToken);
+    const jobs=await prisma.postageJob.findMany({where:{record:{shop}}});
+    assert.equal(jobs.length,1);
+    assert.equal(jobs[0].revision,revision);
+    assert.equal(jobs[0].status,"QUEUED");
     assert.equal(requests, 2);
     assert.equal(payments, 1);
     console.log(
