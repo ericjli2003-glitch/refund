@@ -759,3 +759,37 @@ test("automatic payment eligibility rejects hand payments and depleted captures"
   discrepancy = "unknown";
   await assert.rejects(check(transaction), /original payment/);
 });
+
+test("an amount-only refund that matches one returned item stops a bigger return", async () => {
+  const money = (amount: string) => ({ presentmentMoney: { amount, currencyCode: "CAD" } });
+  const lamp = "gid://shopify/LineItem/1", chair = "gid://shopify/LineItem/2";
+  const check = (sent: string, items: Array<[string, number]>, refund = "250.00") => {
+    let ids: unknown;
+    return assertOriginalPayment("shop.myshopify.com", "order", { amount: refund, currencyCode: "CAD" }, {
+      graphql: async (_query: string, options?: { variables?: Record<string, unknown> }) => {
+        ids = options?.variables?.lineIds;
+        assert.deepEqual(ids, items.map(([id]) => id));
+        return Response.json({ data: {
+          order: {
+            totalOutstandingSet: money("0.00"), refundDiscrepancySet: money(`-${sent}`),
+            transactions: [{ manualPaymentGateway: false, gateway: "card", kind: "SALE", status: "SUCCESS", amountSet: money("900.00") }],
+          },
+          nodes: [
+            { id: lamp, discountedUnitPriceAfterAllDiscountsSet: money("100.00") },
+            { id: chair, discountedUnitPriceAfterAllDiscountsSet: money("150.00") },
+          ],
+        } });
+      },
+    }, items.map(([lineItemId, quantity]) => ({ lineItemId, quantity })));
+  };
+  const both: Array<[string, number]> = [[lamp, 1], [chair, 1]];
+  for (const sent of ["100.00", "90.00", "113.00"])
+    await assert.rejects(check(sent, both), /without saying which item/, sent);
+  // Both lamps, refunded by hand as one amount.
+  await assert.rejects(check("200.00", [[lamp, 2], [chair, 2]], "500.00"), /without saying which item/);
+  // Goodwill that matches nothing being returned.
+  await check("20.00", both);
+  await check("100.00", [[chair, 2]], "300.00");
+  // Goodwill on a line of many units.
+  await check("250.00", [[lamp, 9]], "900.00");
+});

@@ -97,6 +97,19 @@ try {
   const shop = shops[1];
   const getPolicy = () =>
     prisma.storePolicy.findUniqueOrThrow({ where: { shop } });
+  // Saving one store's settings must leave every other store's alone.
+  const neighbour = () =>
+    prisma.storePolicy.findUniqueOrThrow({ where: { shop: shops[0] } });
+  const neighbourBefore = await neighbour();
+  const instructions = new FormData();
+  instructions.set("returnInstructions", "Use the blue door");
+  await savePolicyEdits(shop, policyEdits(await getPolicy(), instructions), {
+    currency: async () => "CAD",
+    hosts: async () => [shop],
+    collections: async () => {},
+  });
+  assert.equal((await getPolicy()).returnInstructions, "Use the blue door");
+  assert.deepEqual(await neighbour(), neighbourBefore);
   const previous = await getPolicy();
   const reviewed = displayPolicy(previous, "VND");
   const form = new FormData();

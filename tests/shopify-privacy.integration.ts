@@ -694,3 +694,263 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
     assert.equal(await prisma.session.count({ where: { shop: b, state: "reinstalled" } }), 1);
   });
 });
+
+// Two stores with the same two shoppers. Every row that a request about one
+// store or one shopper must leave alone belongs to someone else here.
+test("a request about one store or shopper never touches another's records", async (t) => {
+  const run = randomUUID().slice(0, 8);
+  const mine = `mine-${run}.myshopify.com`;
+  const other = `other-${run}.myshopify.com`;
+  const both = { shop: { in: [mine, other] } };
+  const ann = { id: 201, email: `ann-${run}@example.test` };
+  const bob = { id: 202, email: `bob-${run}@example.test` };
+  const hashOf = (email: string) => customerIdentityHashes(emailSubject(email))[0];
+  const connections: string[] = [];
+  const orderFor = (shop: string, person: typeof ann) =>
+    `gid://shopify/Order/${shop === mine ? person.id : person.id + 100}`;
+
+  async function fill(shop: string) {
+    await prisma.session.create({
+      data: {
+        id: `offline_${shop}`, shop, isOnline: false, state: "synthetic",
+        accessToken: "unused-fixture", lastAuthenticatedAt: null,
+      },
+    });
+    await prisma.storePolicy.create({ data: { shop } });
+    await prisma.merchantDirectory.create({
+      data: { shop, primaryDomain: shop, name: `Store ${shop}` },
+    });
+    await prisma.merchantOpportunity.create({
+      data: { id: shop, knownShop: shop, merchantLabel: shop, kind: "ci", source: "ci", expiresAt },
+    });
+    await prisma.webhookReceipt.create({ data: { id: `receipt-${shop}`, shop, topic: "ci" } });
+    await prisma.fundedReturnSandbox.create({ data: { shop, id: "case", snapshot: {} } });
+    await prisma.fundedEntitlement.create({
+      data: { id: `unit-${shop}`, shop, caseId: "case", orderId: "gid://shopify/Order/1", lineItemId: "gid://shopify/LineItem/1", quantity: 1 },
+    });
+    await prisma.fundedPaymentIntent.create({
+      data: { id: `intent-${shop}`, shop, caseId: "case", operation: "PAYOUT", attempt: 1, amountMinor: 1, currency: "CAD", provider: "ci" },
+    });
+    await prisma.fundedPaymentEvent.create({
+      data: { provider: "ci", providerEventId: shop, source: "LOOKUP", shop, status: "ci", disposition: "ci", payload: {} },
+    });
+    await prisma.fundedSandboxProviderPayment.create({
+      data: { idempotencyKey: `payment-${shop}`, shop, operation: "PAYOUT", amountMinor: 1, currency: "CAD", scenario: "ci" },
+    });
+    for (const person of [ann, bob]) {
+      const customerSubjectHash = hashOf(person.email);
+      const sessionId = randomUUID();
+      const connection = await prisma.agentConnection.create({
+        data: { clientId: `${person.id}-${shop}`, scopes: [], browserHash: run, expiresAt },
+      });
+      connections.push(connection.id);
+      const email = await prisma.connectionEmail.create({
+        data: {
+          connectionId: connection.id, sealedEmail: "sealed", emailHash: customerSubjectHash,
+          source: "CHAT", sourceShop: shop,
+        },
+      });
+      await prisma.customerReturnSession.create({
+        data: { id: sessionId, shop, customerSubjectHash, csrfToken: "fixture", expiresAt },
+      });
+      await prisma.agentStoreLink.create({
+        data: { connectionId: connection.id, shop, customerSubjectHash, connectionEmailId: email.id },
+      });
+      await prisma.agentStoreLinkRequest.create({
+        data: { id: randomUUID(), connectionId: connection.id, shop, csrfToken: "fixture", expiresAt },
+      });
+      await prisma.emailVerification.create({
+        data: {
+          id: randomUUID(), connectionId: connection.id, shop, sealedEmail: "sealed",
+          emailHash: customerSubjectHash, matchNumber: 1, csrfToken: "fixture", expiresAt,
+        },
+      });
+      await prisma.agentAccessGrant.create({
+        data: {
+          tokenHash: randomUUID(), publicId: randomUUID(), sessionId, shop, customerSubjectHash,
+          clientId: `${person.id}-${shop}`, resource: "ci", scopes: [], expiresAt,
+        },
+      });
+      await prisma.agentOAuthRequest.create({
+        data: {
+          id: randomUUID(), clientId: `${person.id}-${shop}`, shop, resource: "ci", redirectUri: "ci",
+          scopes: [], codeChallenge: "ci", browserHash: run, csrfToken: "fixture", sessionId, expiresAt,
+        },
+      });
+      await prisma.returnDraft.create({ data: { shop, customerSubjectHash, expiresAt } });
+      await prisma.privacyRequest.create({
+        data: { id: randomUUID(), shop, type: "ci", customerSubjectHash, reportData: {} },
+      });
+      await prisma.personalDataAccess.create({
+        data: {
+          shop, actor: "CUSTOMER", source: "ASSISTANT", action: "READ_CUSTOMER_ORDERS",
+          customerSubjectHash, resource: orderFor(shop, person), expiresAt,
+        },
+      });
+      for (const [suffix, state] of [
+        ["a", { status: "AWAITING_ITEM", returnStatus: "OPEN", refundId: null, refundStatus: null }],
+        ["b", { status: "REFUND_SUBMITTED", returnStatus: "OPEN", refundId: `refund-${person.id}-${shop}`, refundStatus: "PENDING" }],
+      ] as const)
+        await prisma.agentReturn.create({
+          data: {
+            shop, customerSubjectHash, orderId: orderFor(shop, person), orderName: `#${person.id}`,
+            returnId: `gid://shopify/Return/${person.id}${suffix === "a" ? 1 : 2}${shop === mine ? 1 : 2}`,
+            idempotencyKey: randomUUID(), requestedLineItems: [], ...state,
+          },
+        });
+    }
+  }
+  // Everything held for one store, optionally for one shopper only.
+  async function held(shop: string, customerSubjectHash?: string) {
+    const where = { shop, ...(customerSubjectHash ? { customerSubjectHash } : {}) };
+    const byEmail = { shop, ...(customerSubjectHash ? { emailHash: customerSubjectHash } : {}) };
+    const order = { orderBy: { createdAt: "asc" } } as const;
+    return {
+      returns: await prisma.agentReturn.findMany({ where, orderBy: { returnId: "asc" } }),
+      drafts: await prisma.returnDraft.findMany({ where, ...order }),
+      sessions: await prisma.customerReturnSession.findMany({ where, ...order }),
+      links: await prisma.agentStoreLink.findMany({ where, ...order }),
+      grants: await prisma.agentAccessGrant.findMany({ where, ...order }),
+      requests: await prisma.privacyRequest.findMany({ where, ...order }),
+      log: await prisma.personalDataAccess.findMany({ where, orderBy: { id: "asc" } }),
+      checks: await prisma.emailVerification.findMany({ where: byEmail, ...order }),
+      emails: await prisma.connectionEmail.findMany({
+        where: { sourceShop: shop, ...(customerSubjectHash ? { emailHash: customerSubjectHash } : {}) },
+        orderBy: { id: "asc" },
+      }),
+      ...(customerSubjectHash ? {} : {
+        installs: await prisma.session.findMany({ where }),
+        policy: await prisma.storePolicy.findMany({ where }),
+        directory: await prisma.merchantDirectory.findMany({ where }),
+        opportunities: await prisma.merchantOpportunity.findMany({ where: { knownShop: shop } }),
+        linkRequests: await prisma.agentStoreLinkRequest.findMany({ where, ...order }),
+        signIns: await prisma.agentOAuthRequest.findMany({ where, ...order }),
+        receipts: await prisma.webhookReceipt.findMany({ where: { shop, topic: "ci" } }),
+        cases: await prisma.fundedReturnSandbox.findMany({ where }),
+        units: await prisma.fundedEntitlement.findMany({ where }),
+        intents: await prisma.fundedPaymentIntent.findMany({ where }),
+        events: await prisma.fundedPaymentEvent.findMany({ where }),
+        payments: await prisma.fundedSandboxProviderPayment.findMany({ where }),
+      }),
+    };
+  }
+  async function empty() {
+    await prisma.agentConnection.deleteMany({ where: { id: { in: connections.splice(0) } } });
+    await prisma.merchantOpportunity.deleteMany({ where: { knownShop: { in: [mine, other] } } });
+    await prisma.personalDataAccess.deleteMany({
+      where: { OR: [both, { resource: { in: [mine, other].flatMap((shop) => [ann, bob].map((p) => orderFor(shop, p))) } }] },
+    });
+    await prisma.agentAccessGrant.deleteMany({ where: both });
+    await prisma.agentOAuthRequest.deleteMany({ where: both });
+    await prisma.customerReturnSession.deleteMany({ where: both });
+    await prisma.returnDraft.deleteMany({ where: both });
+    await prisma.agentReturn.deleteMany({ where: both });
+    await prisma.privacyRequest.deleteMany({ where: both });
+    await prisma.webhookReceipt.deleteMany({ where: both });
+    await prisma.fundedReturnSandbox.deleteMany({ where: both });
+    await prisma.fundedEntitlement.deleteMany({ where: both });
+    await prisma.fundedPaymentIntent.deleteMany({ where: both });
+    await prisma.fundedPaymentEvent.deleteMany({ where: both });
+    await prisma.fundedSandboxProviderPayment.deleteMany({ where: both });
+    await prisma.merchantDirectory.deleteMany({ where: both });
+    await prisma.storePolicy.deleteMany({ where: both });
+    await prisma.session.deleteMany({ where: both });
+  }
+  async function signed(path: string, topic: string, payload: Record<string, unknown>) {
+    const body = JSON.stringify(payload);
+    const { action } = path === "returns"
+      ? await import("../app/routes/webhooks.returns")
+      : path === "refunds"
+        ? await import("../app/routes/webhooks.refunds")
+        : { action: compliance };
+    const request = new Request(`https://refund.test/webhooks/${path}`, {
+      method: "POST", body, headers: {
+        "Content-Type": "application/json", "X-Shopify-Shop-Domain": mine,
+        "X-Shopify-Topic": topic, "X-Shopify-API-Version": "2026-07",
+        "X-Shopify-Webhook-Id": randomUUID(),
+        "X-Shopify-Triggered-At": new Date(Date.now() + 1000).toISOString(),
+        "X-Shopify-Hmac-Sha256": createHmac("sha256", "synthetic-signing-key").update(body).digest("base64"),
+      },
+    });
+    const response = await action({
+      request, url: new URL(request.url), pattern: `/webhooks/${path}`, params: {}, context: {},
+    });
+    assert.equal(response.status, 200);
+  }
+  t.after(empty);
+  async function start() {
+    await empty();
+    await fill(mine);
+    await fill(other);
+  }
+
+  await t.test("erasing a store empties it and leaves every other store as it was", async () => {
+    await start();
+    const before = await held(other);
+    await signed("compliance", "shop/redact", { shop_domain: mine });
+    assert.deepEqual(await held(other), before);
+    for (const [name, rows] of Object.entries(await held(mine)))
+      assert.equal(rows.length, 0, `${name} of the erased store are gone`);
+  });
+
+  await t.test("erasing one shopper leaves the store's other shoppers and other stores as they were", async () => {
+    await start();
+    const [bobBefore, otherBefore] = [await held(mine, hashOf(bob.email)), await held(other)];
+    await signed("compliance", "customers/redact", {
+      shop_domain: mine, customer: ann, orders_to_redact: [ann.id],
+    });
+    assert.deepEqual(await held(mine, hashOf(bob.email)), bobBefore);
+    assert.deepEqual(await held(other), otherBefore);
+    for (const [name, rows] of Object.entries(await held(mine, hashOf(ann.email))))
+      assert.equal(rows.length, 0, `${name} of the erased shopper are gone`);
+  });
+
+  await t.test("a data request reports one shopper at one store", async () => {
+    await start();
+    await signed("compliance", "customers/data_request", { shop_domain: mine, customer: ann });
+    const { reportData } = await prisma.privacyRequest.findFirstOrThrow({
+      where: { shop: mine, type: "CUSTOMERS_DATA_REQUEST" },
+    });
+    const report = reportData as Record<string, Array<Record<string, unknown>>>;
+    assert.deepEqual(report.returns.map((row) => row.orderId), [orderFor(mine, ann), orderFor(mine, ann)]);
+    assert.equal(report.returnDrafts.length, 1);
+    for (const name of ["assistantAuthorizations", "assistantAccess", "assistantStoreLinks", "assistantConfirmedEmails"])
+      assert.deepEqual(report[name].map((row) => row.clientId), [`${ann.id}-${mine}`], name);
+  });
+
+  await t.test("a return event changes only its own return", async () => {
+    await start();
+    const all = () => prisma.agentReturn.findMany({ where: both, orderBy: { returnId: "asc" } });
+    for (const [topic, status] of [["returns/process", "PROCESSED"], ["returns/cancel", "CANCELLED"]]) {
+      const before = await all();
+      const target = before.find((row) =>
+        row.shop === mine && row.orderId === orderFor(mine, topic === "returns/process" ? ann : bob) && !row.refundId,
+      )!;
+      await signed("returns", topic, { admin_graphql_api_id: target.returnId });
+      const after = await all();
+      const changed = after.find((row) => row.id === target.id)!;
+      assert.equal(changed.returnStatus, status);
+      assert.equal(changed.status, "NEEDS_ATTENTION");
+      assert.deepEqual(after.filter((row) => row.id !== target.id), before.filter((row) => row.id !== target.id));
+    }
+  });
+
+  await t.test("a refund event changes only its own refund", async () => {
+    await start();
+    const all = () => prisma.agentReturn.findMany({ where: both, orderBy: { returnId: "asc" } });
+    for (const [transaction, status] of [["success", "REFUND_RECORDED"], ["failure", "NEEDS_ATTENTION"]]) {
+      const before = await all();
+      const target = before.find((row) => row.refundId === `refund-${ann.id}-${mine}`)!;
+      await signed("refunds", "refunds/create", {
+        admin_graphql_api_id: target.refundId,
+        transactions: [{ kind: "refund", status: transaction }],
+      });
+      const after = await all();
+      assert.equal(after.find((row) => row.id === target.id)!.status, status);
+      assert.deepEqual(after.filter((row) => row.id !== target.id), before.filter((row) => row.id !== target.id));
+      await prisma.agentReturn.update({
+        where: { id: target.id }, data: { status: "REFUND_SUBMITTED", refundStatus: "PENDING" },
+      });
+    }
+  });
+});

@@ -1,4 +1,4 @@
-import { earlierRefundNote } from "./services/return-order-guard.server";
+import { earlierRefundNote, recentReturnsNote } from "./services/return-order-guard.server";
 import {
   errorForLog,
   ShopperError,
@@ -696,17 +696,43 @@ export function createCustomerReturnsMcpServer({
         const partial = (byOrder.length ? byOrder : eligible).filter(
           (order) => order.lineItems?.pageInfo?.hasNextPage,
         );
+        const sentBack =
+          only || !matches.length
+            ? ""
+            : await recentReturnsNote(
+                shop,
+                // A search never names what another confirmed email sent back.
+                groups
+                  .filter((group) =>
+                    !query || group.orders.some((o) => matches.some((m) => m.orderId === o.id)),
+                  )
+                  .flatMap((group) =>
+                    group.orders.map((o) =>
+                      several ? { ...o, name: `${o.name}, under ${group.email}` } : o,
+                    ),
+                  ),
+              );
+        // They did buy it, so "couldn't find it" would be wrong. A typo guess
+        // isn't proof of that.
+        const refused =
+          query && !byOrder.length && !matches.length && !partial.length
+            ? matchingItems(products, query).slice(0, 3)
+            : [];
+        const followUp = purchaseFollowUp(
+          several
+            ? matches.map((o) => ({
+                ...o,
+                orderName: `${o.orderName}, under ${emailOf(o.orderId)}`,
+              }))
+            : matches,
+          input.query,
+        );
         const result = {
           orders: matches,
-          ...purchaseFollowUp(
-            several
-              ? matches.map((o) => ({
-                  ...o,
-                  orderName: `${o.orderName}, under ${emailOf(o.orderId)}`,
-                }))
-              : matches,
-            input.query,
-          ),
+          ...followUp,
+          ...(sentBack && followUp.question
+            ? { question: `${sentBack} ${followUp.question}` }
+            : {}),
           ...(only
             ? {
                 selectionRequired: true,
@@ -733,6 +759,12 @@ export function createCustomerReturnsMcpServer({
                 question: null,
                 nextStep:
                   "No eligible items remain on this order. Check return status before trying again. Never substitute another order.",
+              }
+            : {}),
+          ...(refused.length
+            ? {
+                question: null,
+                nextStep: `The shopper bought ${refused.map((item) => `${merchantLabel(item.title)}${several ? `, under ${emailOf(item.orderId)}` : ""}`).join(", ")}, but it can't be returned here. Say so. It may already be returned, not have shipped yet, be past the return window, or be something the store doesn't take back, such as a gift card or final sale. Check return status, or suggest asking the store. Never substitute another product.`,
               }
             : {}),
           ...(partial.length
