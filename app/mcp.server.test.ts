@@ -281,6 +281,9 @@ test("returnable order discovery accepts Shopify's null non-returnable summary",
   const savedPolicy=db.storePolicy.findUnique;
   Reflect.set(db.storePolicy,"findUnique",async()=>null);
   t.after(()=>Reflect.set(db.storePolicy,"findUnique",savedPolicy));
+  const savedReturns=db.agentReturn.findMany;
+  Reflect.set(db.agentReturn,"findMany",async()=>[]);
+  t.after(()=>Reflect.set(db.agentReturn,"findMany",savedReturns));
   const { createCustomerReturnsMcpServer } = await import("./mcp.server");
   t.mock.method(
     globalThis,

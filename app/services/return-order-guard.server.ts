@@ -83,13 +83,20 @@ export async function earlierRefundNote(
     where: {
       shop,
       orderId: { in: orders.map(({ orderId }) => orderId) },
-      status: { in: ["REFUND_SUBMITTED", "REFUND_RECORDED"] },
       refundId: { not: null },
-      refundStatus: "SUCCESS",
+      OR: [
+        {
+          status: { in: ["REFUND_SUBMITTED", "REFUND_RECORDED"] },
+          refundStatus: "SUCCESS",
+        },
+        { status: "RESOLVED" },
+      ],
       updatedAt: { gt: new Date(Date.now() - 86_400_000) },
     },
-    select: { orderId: true, requestedLineItems: true },
+    select: { orderId: true, requestedLineItems: true, refundStatus: true },
   });
+  // The store can settle a refund that failed, so don't call that one issued.
+  const paid = rows.every((row) => row.refundStatus === "SUCCESS");
   const again = orders.flatMap((order) =>
     order.items
       .filter(({ lineItemId }) =>
@@ -106,6 +113,51 @@ export async function earlierRefundNote(
       .map(({ title }) => `${merchantLabel(title)} on order ${merchantLabel(order.orderName)}`),
   );
   return again.length
-    ? `A refund was already issued for ${again.join(", ")}. This quote is for another one. Say so and ask whether they want to return one more. `
+    ? `${paid ? "A refund was already issued" : "The store already settled an earlier return"} for ${again.join(", ")}. This quote is for another one. Say so and ask whether they want to return one more. `
+    : "";
+}
+
+// A shopper who lists everything, or an order by number, isn't quoting yet, so
+// tell the assistant what was just sent back before they pick its twin.
+export async function recentReturnsNote(
+  shop: string,
+  orders: Array<{
+    id: string;
+    name: string;
+    lineItems?: { nodes: Array<{ id: string; presentmentTitle: string }> };
+  }>,
+) {
+  const rows = await prisma.agentReturn.findMany({
+    where: {
+      shop,
+      orderId: { in: orders.map(({ id }) => id) },
+      returnId: { not: null },
+      createdAt: { gt: new Date(Date.now() - 86_400_000) },
+      AND: [
+        { OR: [{ status: { notIn: ["NOT_SUBMITTED", "RESOLVED"] } }, { refundId: { not: null } }] },
+        // Turned down or called off: nothing is on its way back.
+        { OR: [{ returnStatus: null }, { returnStatus: { notIn: ["DECLINED", "CANCELLED", "CANCELED"] } }] },
+      ],
+    },
+    select: { orderId: true, requestedLineItems: true },
+  });
+  const sent = orders.flatMap((order) =>
+    (order.lineItems?.nodes ?? [])
+      .filter(({ id }) =>
+        rows.some(
+          (row) =>
+            row.orderId === order.id &&
+            Array.isArray(row.requestedLineItems) &&
+            row.requestedLineItems.some(
+              (item) => item && typeof item === "object" && !Array.isArray(item) &&
+                item.lineItemId === id,
+            ),
+        ),
+      )
+      .map(({ presentmentTitle }) =>
+        `${merchantLabel(presentmentTitle)} on order ${merchantLabel(order.name)}`),
+  );
+  return sent.length
+    ? `A return was already sent in for ${sent.slice(0, 5).join(", ")}${sent.length > 5 ? " and more" : ""} in the last day.`
     : "";
 }

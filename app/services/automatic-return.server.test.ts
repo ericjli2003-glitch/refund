@@ -267,21 +267,16 @@ test("an immediate refund disposes nothing and records the refund while the retu
   });
 });
 
-test("a refund on receipt still requires Shopify to close the return", async (t) => {
+test("a refund on receipt is recorded even when Shopify closes the return a moment later", async (t) => {
   const updates = mockRecords(t);
   const shopify = fakeShopify({
     ReturnDetailsForProcessing: details,
     SuggestedReturnOutcome: outcome("12.60"),
-    // Disposing in the same call should close the return; OPEN means it didn't.
     ProcessAutomaticReturn: processedAs("OPEN"),
     OrderRefundsForReturn: () => ({ order: { refunds: [refund(RETURN)] } }),
   });
-  await assert.rejects(
-    approvedReturn(shopify.admin, true),
-    /Shopify did not confirm that this return was processed/,
-  );
-  assert.equal(shopify.names().includes("OrderRefundsForReturn"), false);
-  assert.equal(updates.some((update) => "refundId" in update), false);
+  await approvedReturn(shopify.admin, true);
+  assert.equal(updates.some((update) => "refundId" in update), true);
 });
 
 test("an immediate refund still rejects a response for a different return", async (t) => {
@@ -1245,5 +1240,39 @@ test("extra money in a tax-included refund still blocks a receipt", async (t) =>
   for (const subtotal of ["120.00", "100.00"]) {
     assert.equal((await receive("120.00", subtotal)).status, "AWAITING_ITEM");
     await assert.rejects(receive("135.00", subtotal), /refunded in Shopify after/);
+  }
+});
+
+test("a payment is sent only by the request that claims an open, unpaid return", async (t) => {
+  mockRecords(t);
+  let row: Record<string, unknown> = {};
+  // Apply the claim's own conditions to the stored row, as the database does.
+  const holds = (value: unknown, rule: unknown) =>
+    rule && typeof rule === "object" && "in" in rule
+      ? (rule.in as unknown[]).includes(value)
+      : value === rule;
+  mockDelegate(t, prisma.agentReturn, "updateMany", async ({ where, data }: Record<string, Record<string, unknown>>) => {
+    if (!Object.entries(where).every(([field, rule]) => holds(row[field], rule))) return { count: 0 };
+    Object.assign(row, data);
+    return { count: 1 };
+  });
+  const open = {
+    id: "agent-return-1", shop: SHOP, orderId: ORDER, returnId: RETURN, refundId: null,
+    refundAttemptedAt: null, status: "RETRYING", returnStatus: "OPEN",
+  };
+  for (const change of [
+    { refundAttemptedAt: new Date() },
+    { refundId: REFUND },
+    { returnStatus: "PROCESSED" },
+    { status: "RESOLVED" },
+  ]) {
+    row = { ...open, ...change };
+    const shopify = fakeShopify({
+      ReturnDetailsForProcessing: details,
+      SuggestedReturnOutcome: outcome("12.60"),
+      ProcessAutomaticReturn: processed,
+    });
+    await assert.rejects(approvedReturn(shopify.admin, true), /payment may already have started/);
+    assert.equal(shopify.names().includes("ProcessAutomaticReturn"), false);
   }
 });

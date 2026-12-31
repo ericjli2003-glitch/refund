@@ -14,6 +14,7 @@ import {
   StoreLinkRequiredError,
   authorizeConnection,
   connectionStore,
+  endConnection,
   listAgentGrants,
   listConnectionStores,
   pruneExpiredCustomerAccess,
@@ -1502,4 +1503,114 @@ test("direct assistant OAuth works through SDK HTTP handlers and PostgreSQL", as
     },
   );
   assert.equal(await prisma.agentReturn.count({ where: { shop } }), 0);
+});
+
+test("cleanup and disconnecting leave everyone else's access and history alone", async (t) => {
+  const run = randomUUID();
+  const shop = `keep-${run.slice(0, 8)}.myshopify.com`;
+  const later = new Date(Date.now() + 86_400_000);
+  const past = new Date(Date.now() - 1_000);
+  t.after(async () => {
+    await prisma.agentConnection.deleteMany({ where: { browserHash: run } });
+    await prisma.agentAccessGrant.deleteMany({ where: { clientId: run } });
+    await prisma.agentOAuthRequest.deleteMany({ where: { clientId: run } });
+    await prisma.customerReturnSession.deleteMany({ where: { shop } });
+    await prisma.returnDraft.deleteMany({ where: { shop } });
+    await prisma.agentReturn.deleteMany({ where: { shop } });
+    await prisma.emailSendWindow.deleteMany({ where: { key: { startsWith: run } } });
+    await prisma.$disconnect();
+  });
+  async function connect(expiresAt = later) {
+    const { id: connectionId } = await prisma.agentConnection.create({
+      data: { clientId: run, scopes: ["returns:read"], browserHash: run, expiresAt: later },
+    });
+    const common = { connectionId, shop, csrfToken: "ci", expiresAt };
+    await prisma.connectionEmail.create({
+      data: { connectionId, sealedEmail: "sealed", emailHash: randomUUID(), source: "ONBOARDING" },
+    });
+    await prisma.agentStoreLink.create({ data: { connectionId, shop, customerSubjectHash: "ci" } });
+    await prisma.agentStoreLinkRequest.create({ data: { id: randomUUID(), ...common } });
+    await prisma.emailVerification.create({
+      data: { id: randomUUID(), sealedEmail: "sealed", emailHash: "ci", matchNumber: 1, ...common },
+    });
+    await prisma.agentAccessGrant.create({
+      data: {
+        tokenHash: randomUUID(), publicId: randomUUID(), connectionId, clientId: run,
+        resource: "ci", scopes: ["returns:read"], expiresAt,
+      },
+    });
+    return connectionId;
+  }
+  const access = async (connectionId: string) => {
+    const where = { connectionId };
+    return {
+      ended: Boolean((await prisma.agentConnection.findUniqueOrThrow({ where: { id: connectionId } })).revokedAt),
+      grants: await prisma.agentAccessGrant.count({ where: { ...where, revokedAt: null } }),
+      emails: await prisma.connectionEmail.count({ where }),
+      links: await prisma.agentStoreLink.count({ where }),
+      linkRequests: await prisma.agentStoreLinkRequest.count({ where }),
+      checks: await prisma.emailVerification.count({ where }),
+    };
+  };
+  const untouched = { ended: false, grants: 1, emails: 1, links: 1, linkRequests: 1, checks: 1 };
+
+  await t.test("disconnecting one assistant ends only that connection", async () => {
+    const [ended, kept] = [await connect(), await connect()];
+    await prisma.$transaction((tx) => endConnection(tx, ended));
+    assert.deepEqual(await access(ended), {
+      ended: true, grants: 0, emails: 0, links: 0, linkRequests: 0, checks: 0,
+    });
+    assert.deepEqual(await access(kept), untouched);
+  });
+
+  await t.test("cleanup removes what expired and nothing that is still in use", async () => {
+    const [current, expired] = [await connect(), await connect(past)];
+    const record = (customerSubjectHash: string, status: string) =>
+      prisma.agentReturn.create({
+        data: {
+          shop, customerSubjectHash, status, orderId: "gid://shopify/Order/1",
+          idempotencyKey: randomUUID(), requestedLineItems: [],
+        },
+      });
+    const settled = await record("still-a-customer", "RESOLVED");
+    const owed = await record("redacted-owed", "AWAITING_ITEM");
+    const erased = await record("redacted-settled", "RESOLVED");
+    for (const [label, expiresAt] of [["current", later], ["expired", past]] as const) {
+      await prisma.customerReturnSession.create({
+        data: { id: `${run}-${label}`, shop, csrfToken: "ci", expiresAt },
+      });
+      await prisma.returnDraft.create({ data: { shop, orderName: label, expiresAt } });
+      await prisma.emailSendWindow.create({ data: { key: `${run}-${label}`, sentAt: [], expiresAt } });
+      await prisma.agentOAuthRequest.create({
+        data: {
+          id: `${run}-${label}`, clientId: run, resource: "ci", redirectUri: "ci", scopes: [],
+          codeChallenge: "ci", browserHash: run, csrfToken: "ci", expiresAt,
+        },
+      });
+    }
+    // An hour-old access token whose refresh token still works is not finished.
+    const refreshable = randomUUID();
+    await prisma.agentAccessGrant.create({
+      data: {
+        tokenHash: refreshable, publicId: randomUUID(), clientId: run, resource: "ci", scopes: [],
+        expiresAt: past, refreshTokenHash: randomUUID(), refreshExpiresAt: later,
+      },
+    });
+    await pruneExpiredCustomerAccess();
+    assert.ok(await prisma.agentAccessGrant.findUnique({ where: { tokenHash: refreshable } }));
+    assert.deepEqual(await access(current), untouched);
+    assert.deepEqual(await access(expired), {
+      ended: false, grants: 0, emails: 1, links: 1, linkRequests: 0, checks: 0,
+    });
+    const only = [`${run}-current`];
+    assert.deepEqual((await prisma.customerReturnSession.findMany({ where: { shop } })).map((row) => row.id), only);
+    assert.deepEqual((await prisma.agentOAuthRequest.findMany({ where: { clientId: run } })).map((row) => row.id), only);
+    assert.deepEqual((await prisma.emailSendWindow.findMany({ where: { key: { startsWith: run } } })).map((row) => row.key), only);
+    assert.deepEqual((await prisma.returnDraft.findMany({ where: { shop } })).map((row) => row.orderName), ["current"]);
+    assert.deepEqual(
+      (await prisma.agentReturn.findMany({ where: { shop } })).map((row) => row.id).sort(),
+      [settled.id, owed.id].sort(),
+      `only ${erased.id}, erased and settled, is deleted`,
+    );
+  });
 });

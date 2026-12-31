@@ -364,6 +364,8 @@ export async function createReturnQuote(
         refundFromReturnTotal(
           calculation.financialSummary.returnTotalSet.presentmentMoney,
         ),
+        undefined,
+        selection.items,
       );
     // A signed-in quote shows the fees and final-sale rules Shopify itself
     // applies; pause verified links if Gooper.io's saved rules would miss them.

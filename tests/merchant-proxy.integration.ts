@@ -903,6 +903,15 @@ test("merchant proxy → MCP intake → customer verification → quote → exis
       purchase.processedAt=new Date(Date.now()-31*86_400_000).toISOString();
       assert.equal((await portal("confirm",{quoteToken,customerConfirmed:true})).status,400);
       purchase.processedAt=purchasedAt;
+      // Another assistant returned the same item after this quote was shown.
+      // Two are returnable, so only our own record can stop a second refund.
+      for(const outcome of [{status:"IN_PROGRESS"},{status:"REFUND_SUBMITTED",refundStatus:"SUCCESS",refundId:"gid://shopify/Refund/998"}]){
+        const rival=await prisma.agentReturn.create({data:{shop,customerSubjectHash:String(signed.subject),orderId,
+          requestedLineItems:[{lineItemId,quantity:1}],idempotencyKey:randomUUID(),...outcome}});
+        assert.equal((await portal("confirm",{quoteToken,customerConfirmed:true})).status,400,outcome.status);
+        assert.equal(mutations.length,0);
+        await prisma.agentReturn.delete({where:{id:rival.id}});
+      }
       amount = "26.00";
       assert.equal(
         (await portal("confirm", { quoteToken, customerConfirmed: true }))

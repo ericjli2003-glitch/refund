@@ -525,15 +525,12 @@ export async function processApprovedReturn({
       data: { refundAttemptedAt: null },
     });
   throwOnUserErrors(returnProcess.userErrors, "Shopify could not process the return");
-  // Refunding on receipt disposes the items in the same call, so Shopify closes
-  // the return. An immediate refund carries no dispositions by design (decision
-  // 6 in docs/PROJECT_STATE.md): the return stays open until the item is
-  // received and disposed, so requiring CLOSED would flag a refund that
-  // succeeded. Whether money moved is read from Shopify's refund record below.
-  if (
-    returnProcess.return?.id !== returnId ||
-    (dispose && returnProcess.return.status !== "CLOSED")
-  )
+  // An immediate refund leaves the return open until the item is received
+  // (decision 6 in docs/PROJECT_STATE.md). Shopify can also answer OPEN for a
+  // fully restocked return and close it a moment later, so requiring CLOSED
+  // would flag a refund that succeeded. Whether money moved is read from
+  // Shopify's refund record below.
+  if (returnProcess.return?.id !== returnId)
     throw new Error(
       "Shopify did not confirm that this return was processed. No refund was confirmed submitted.",
     );
@@ -546,8 +543,9 @@ export async function processApprovedReturn({
   } catch {
     // The refund transferred; only locating its record failed.
   }
-  if (!refund)
-    return prisma.agentReturn.update({
+  if (!refund) {
+    // A webhook may already have saved the refund. Then leave the row as it is.
+    await prisma.agentReturn.updateMany({
       where: { id: recordId, refundId: null, status: { in: ["RECEIVING", "RETRYING", "RETURN_OPEN"] } },
       data: {
         status: "NEEDS_ATTENTION",
@@ -556,6 +554,8 @@ export async function processApprovedReturn({
           "The return was processed, but its refund record could not be located to confirm payment status.",
       },
     });
+    return prisma.agentReturn.findUniqueOrThrow({ where: { id: recordId } });
+  }
   return recordRefund(recordId, refund, confirmed);
 }
 
@@ -750,6 +750,7 @@ export async function setReturnArchived(
     where: { id: agentReturnId, shop },
   });
   if (!record) throw new Error("That return is no longer on this store.");
+  if (archived && record.archivedAt) return;
   // Unarchiving is always allowed; archiving is not, while the return still
   // needs something from the merchant.
   if (archived && !canArchiveReturn(record))
@@ -1264,7 +1265,7 @@ export async function executeAutomaticReturn({
       );
     }
 
-    await checkPayment(shop, orderId, quote);
+    await checkPayment(shop, orderId, quote, undefined, items);
     return withReturnOrderLock(shop, orderId, async (tx) => {
       const previous = await tx.agentReturn.findUnique({ where: key });
       const replay = verifyExisting(previous);
