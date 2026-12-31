@@ -33,10 +33,11 @@ export type ReturnShipping = {
   carrierName: string | null;
   canAddTracking: boolean;
   shippingUnavailable?: boolean;
+  labelPending?: boolean;
 };
 
 // Returns the customer can still ship: approved, and not yet received.
-const SHIPPABLE = [
+export const SHIPPABLE = [
   "RETURN_OPEN",
   "AWAITING_ITEM",
   "REFUND_SUBMITTED",
@@ -48,6 +49,7 @@ const SHIPPABLE = [
 const SHIPPING_QUERY = `#graphql
   query ReturnShipping($returnId: ID!) {
     return(id: $returnId) {
+      status
       reverseFulfillmentOrders(first: 10) {
         nodes {
           id
@@ -103,9 +105,10 @@ const UPDATE_TRACKING_MUTATION = `#graphql
   }
 `;
 
-async function readShipping(admin: AdminGraphql, returnId: string) {
+export async function readShipping(admin: AdminGraphql, returnId: string) {
   const { return: found } = await adminData<{
     return: {
+      status: string;
       reverseFulfillmentOrders: {
         nodes: Array<{ id: string; reverseDeliveries: { nodes: Delivery[] } }>;
       };
@@ -126,6 +129,7 @@ async function readShipping(admin: AdminGraphql, returnId: string) {
       "Multiple shipments require the store to update tracking.",
     );
   return {
+    status: found.status,
     reverseFulfillmentOrderId: orders[0]?.id ?? null,
     delivery:
       orders.flatMap((order) => order.reverseDeliveries.nodes)[0] ?? null,
@@ -193,6 +197,7 @@ export async function returnShippingFor(
     select: {
       id: true,
       returnId: true,
+      postage: { select: { state: true } },
       trackingDeliveryId: true,
       trackingNumber: true,
       trackingUrl: true,
@@ -217,11 +222,17 @@ export async function returnShippingFor(
       records.slice(offset, offset + 3).map(async (record) => {
         try {
           if (!client) throw new Error("Unavailable");
-          return describeShipping(
+          const result = describeShipping(
             record.id,
             await readShipping(client, record.returnId!),
             record,
           );
+          if (record.postage) {
+            result.canAddTracking = false;
+            if (!result.labelUrl && record.postage.state !== "SENT")
+              return { ...result, labelPending: true };
+          }
+          return result;
         } catch {
           return {
             agentReturnId: record.id,
@@ -313,6 +324,7 @@ export async function addReturnTracking(
   const claimed = await prisma.agentReturn.updateMany({
     where: {
       ...scope,
+      postage: null,
       trackingNumber: record.trackingNumber,
       OR: [
         { trackingPendingAt: null },
@@ -326,6 +338,11 @@ export async function addReturnTracking(
       "Tracking changed or is being updated. Check the return status before retrying.",
     );
   try {
+    // A tracking claim can have waited behind an uncommitted purchase.
+    // Recheck after acquiring the claim, with a fresh database snapshot.
+    if (await prisma.returnPostage.findUnique({
+      where: { returnKey: record.id }, select: { state: true },
+    })) throw new ShopperError("The store is preparing this shipment. Check its label before adding tracking.");
     const shipping = await readShipping(client, record.returnId);
     const current = describeShipping(record.id, shipping, record);
     if (!current.canAddTracking)

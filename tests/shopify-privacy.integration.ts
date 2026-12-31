@@ -372,10 +372,15 @@ test("signed Shopify requests, private merchant export and two-shop erasure", as
       const shared=await prisma.connectionEmail.findFirstOrThrow({where:{sourceShop:a,emailHash}});
       const linked=await prisma.agentStoreLink.create({data:{connectionId:shared.connectionId,connectionEmailId:shared.id,shop:b,customerSubjectHash:emailHash}});
       const [otherCheckout]=customerIdentityHashes(emailSubject(`second-${prefix}@example.test`));
-      await prisma.agentReturn.create({data:{shop:a,orderId:"gid://shopify/Order/992",customerSubjectHash:otherCheckout,
+      const activeReturn = await prisma.agentReturn.create({data:{shop:a,orderId:"gid://shopify/Order/992",customerSubjectHash:otherCheckout,
         idempotencyKey:randomUUID(),requestedLineItems:[],status:"NEEDS_ATTENTION"}});
       await prisma.returnDraft.create({data:{shop:a,customerSubjectHash:otherCheckout,expiresAt}});
+      await prisma.returnPostage.create({data:{
+        returnKey:activeReturn.id, shipment:"shp_"+randomUUID(),
+        rate:"rate_test", fulfillment:"rfo", state:"PURCHASED",
+      }});
       await deliver(a,"customers/redact",randomUUID(),undefined,{orders:[992]});
+      assert.equal(await prisma.returnPostage.count({where:{returnKey:activeReturn.id}}),0);
       const complete = await prisma.agentReturn.create({
         data: {
           shop: a,

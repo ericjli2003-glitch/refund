@@ -50,3 +50,4 @@ import "./services/wix/wix-returns.server.test";
 import "./services/wix/wix-return-flow.server.test";
 
 import "./services/mcp-safety.server.test";
+import "./services/easypost.server.test";

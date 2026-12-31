@@ -563,7 +563,7 @@ export function createCustomerReturnsMcpServer({
               submissions: session.submissions,
               shipping: result.shipping,
               nextStep: session.hasSubmissionHistory
-                ? "Report each recorded outcome separately. Check unresolved returns with the store before retrying."
+                ? "Report each recorded outcome separately. For each labelUrl, match its agentReturnId and offer a Print return label link. Tell the shopper to cover old labels, attach it flat to that package, include required customs documents and keep the drop-off receipt. If labelPending, advise waiting for the store before buying postage. Never invent a label. Check unresolved returns with the store before retrying."
                 : session.submissions.length
                   ? "The store's system turned down the listed request. Nothing was submitted and no refund was issued. To try again, get a new quote and submit it only if the shopper says yes again."
                   : "No previous submission was found. Use get_return_session to resume a draft.",
